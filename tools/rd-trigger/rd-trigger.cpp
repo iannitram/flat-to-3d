@@ -1,6 +1,7 @@
 // rd-trigger: ask a running RenderDoc-injected program to capture a frame, with no key press.
 // Built against RenderDoc 1.46's replay API headers; links the host's librenderdoc.so.
 // Usage: rd-trigger [--delay SECONDS] [--frames N] [--wait SECONDS]
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -14,15 +15,28 @@ REPLAY_PROGRAM_MARKER()
 
 static void sleep_s(double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); }
 
+// Parse a whole number in [lo, hi]; false on junk, overflow, NaN or out of range.
+static bool num(const char *s, double lo, double hi, double &out) {
+  char *end = nullptr;
+  errno = 0;
+  double v = strtod(s, &end);
+  if (end == s || *end || errno || !(v >= lo && v <= hi)) return false;
+  out = v;
+  return true;
+}
+
 int main(int argc, char **argv) {
-  double delay = 0, wait = 60;
-  uint32_t frames = 1;
-  for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "--delay") && i + 1 < argc) delay = atof(argv[++i]);
-    else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = (uint32_t)atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--wait") && i + 1 < argc) wait = atof(argv[++i]);
-    else { fprintf(stderr, "usage: rd-trigger [--delay SECONDS] [--frames N] [--wait SECONDS]\n"); return 2; }
+  double delay = 0, wait = 60, nframes = 1;
+  bool ok = true;
+  for (int i = 1; i < argc && ok; i++) {
+    if (i + 1 >= argc) ok = false;
+    else if (!strcmp(argv[i], "--delay")) ok = num(argv[++i], 0, 86400, delay);
+    else if (!strcmp(argv[i], "--frames")) ok = num(argv[++i], 1, 1000, nframes) && nframes == (uint32_t)nframes;
+    else if (!strcmp(argv[i], "--wait")) ok = num(argv[++i], 1, 86400, wait);
+    else ok = false;
   }
+  if (!ok) { fprintf(stderr, "usage: rd-trigger [--delay SECONDS] [--frames N (1-1000)] [--wait SECONDS (>= 1)]\n"); return 2; }
+  uint32_t frames = (uint32_t)nframes;
   if (delay > 0) { fprintf(stderr, "rd-trigger: capturing in %.0f s\n", delay); sleep_s(delay); }
 
   GlobalEnvironment env;
