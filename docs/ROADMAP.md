@@ -2,7 +2,7 @@
 
 Where the project stands and what comes next. The spec is [SPEC.md](../SPEC.md), the words are in [GLOSSARY.md](../GLOSSARY.md), the code map is [code-map.md](code-map.md).
 
-**1.0 scope (re-planned 2026-12-06, rulings 56-72; the spec waits for the owner's re-approval):** the Xreal One Pro glasses replace the Quest 2. Steam is the launcher: with the glasses in 3D mode, Play gives true stereo, both eyes side by side; otherwise the same Play button plays flat. Six games in this order (ruling 59): Spider-Man 2, 007 First Light, Death Stranding 2, then ACE COMBAT 7, Control, Alan Wake 2. STAR WARS Zero Company is out (finished). Out of 1.0: the Quest 2 and every other headset, the viewer, the link service, the laptop mirror, Planet of Lana, Forza Horizon 6, Steam Frame.
+**1.0 scope (re-planned 2026-12-06, rulings 56-72; re-approved by the owner the same day):** the Xreal One Pro glasses replace the Quest 2. Steam is the launcher: with the glasses in 3D mode, Play gives true stereo, both eyes side by side; otherwise the same Play button plays flat. Six games in this order (ruling 59): Spider-Man 2, 007 First Light, Death Stranding 2, then ACE COMBAT 7, Control, Alan Wake 2. STAR WARS Zero Company is out (finished). Out of 1.0: the Quest 2 and every other headset, SteamVR, the viewer, the link service, the laptop mirror, Planet of Lana, Forza Horizon 6, Steam Frame.
 
 ## The 1.0 play round trip
 
@@ -29,7 +29,7 @@ From Xreal's documentation and a tested report on the sister model (the One Pro 
 - Each mode change drops the display for about 2 seconds and it comes back with a different EDID: normal mode offers 1920x1080 and 1920x1200 at 60, 90 and 120 Hz; Full SBS offers a single 3840x1080 mode.
 - Open: the Full SBS refresh rate, whether the anchored screen and the size and distance settings work in 3D mode, and whether Game Mode picks the 3840x1080 mode by itself. X0 answers them.
 - Geo-11's side-by-side is half-width inside the game's resolution, so Control must run at 3840x1080 for full width per eye (untested).
-- UEVR has no side-by-side output of its own; VRto3D (LGPL, Linux-native OpenVR driver) gives one through SteamVR.
+- UEVR has no side-by-side output of its own, and SteamVR is not used (ruling 70), so ACE COMBAT 7's route needs research.
 
 ## Tracks
 
@@ -44,16 +44,15 @@ Every track's device steps wait for X0. Issue numbers are the existing ones wher
 | X2 | Glasses state in the engine: read the connected displays, three states, `displays/xreal-one-pro.display` (replaces `headsets/`) | M35 | *new*; supersedes #228, #394, #411's route call |
 | X3 | The wrapper decides by the glasses' state at launch; no snapshot file, no OpenXR env | M9, M40 | #306 re-cut |
 | X4 | Faces: panel and app show the glasses' state and the switches; Headset page, Auto 3D, Start/Stop, health and toasts removed | M11, M24 | #122, #131 re-cut; #405, #406, #407 closed |
-| X5 | `doctor` and setup for the new world: SteamVR and VRto3D present, the glasses' state, no WiVRn or adb checks | M24 | #315 re-cut |
-| X6 | SteamVR + VRto3D on the Z13: installs, starts under SteamOS, shows a VR mod side by side | M39 | *new* (`needs-owner-device`) |
+| X5 | `doctor` and setup for the new world: the glasses' state, no WiVRn or adb checks | M24 | #315 re-cut |
 
 ### Spider-Man 2 (ruling 69)
 
 | Step | What | Must | Issue |
 |---|---|---|---|
 | S1 | Offline check | M2 | #7 |
-| S2 | SM2VR unmodified under Proton through SteamVR + VRto3D: does its stereo core run, at what frame rate | M7, M39 | *new* (`needs-owner-device`); needs X0, X6 |
-| S3 | Only if S2 is too slow or unstable: fork SM2VR, write side by side into the game's frame, no SteamVR | M7 | *new* |
+| S2 | Fork SM2VR: build it with clang-cl + xwin, strip OpenXR and head tracking, load it under Proton and show that its two-eye rendering runs | M7 | *new*; needs S1 |
+| S3 | Write both eyes side by side into the game's frame at 3840x1080; on the glasses at the picture bar | M7 | *new* (`needs-owner-device`); needs X0 |
 | S4 | Full session | M8 | #23 re-cut |
 | S5 | Recipe at works-now, the route in the engine | M12 | #29 |
 | fallback | Our own port, Steps 2-7 of [the plan](spiderman2/plan.md), with Step 2r's research (#283) | - | #18-#23, #283 stay open, not scheduled |
@@ -78,15 +77,14 @@ F1 is done. FR (#288), F2 (#291) and F3 (#294) are unchanged. F4 (#295) now writ
 
 ### ACE COMBAT 7, Control, Alan Wake 2 (after the first three)
 
-- **ACE COMBAT 7:** A1 (#40) install and offline; A2 (#41) becomes UEVR through SteamVR + VRto3D; A3 (#42), A4 (#47).
+- **ACE COMBAT 7:** A1 (#40) install and offline; A2 (#41) becomes route research without SteamVR (Unreal's own stereo emulation as on Zero Company, or UEVR's stereo hooks with side-by-side output); A3 (#42), A4 (#47).
 - **Control:** G1 (#43) Geo-11 under Proton; G2 (#44) is closed (no viewer) and replaced by running the game at 3840x1080 so Geo-11's side by side fills the glasses; G4 (#46), G4b (#49).
 - **Alan Wake 2:** W2-W7 (#293, #289, #299-#303) unchanged except that W4 writes side by side into the game's frame and W7 is in the glasses. The Epic pieces (#356, #386, #387) stay.
 
 ## What's next
 
-1. The owner re-approves the spec.
-2. Issue housekeeping from the tables above, then X0 on the device and X1 (the deletion) in parallel.
-3. S1, S2, DR and FR can start as soon as X0 and X6 pass or, for research, at once.
+1. Issue housekeeping from the tables above, then X0 on the device and X1 (the deletion) in parallel.
+2. S1, S2, DR and FR can start at once; S3 and every other device step wait for X0.
 
 ## History: the Quest 2 plan (to 2026-11-18)
 
