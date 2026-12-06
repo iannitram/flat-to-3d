@@ -8,21 +8,72 @@ This file links up repos that are doing work similar to components of this proje
 
 ## Upstream
 
-upstream: IlyaMez/SpidyVR | GPL-3.0 | our upstream; v0.7.0 documents Proton + WiVRn wired (docs/LINUX.md, tools/spidy-wivrn.sh); watch releases, eye-pair and swapchain code
+upstream: IlyaMez/SpidyVR | GPL-3.0 | our upstream and SM2VR's; native per-eye stereo for Spider-Man Remastered (v0.8.8, 2026-11-25); watch releases for eye-pair, swapchain and stall-rule fixes
 
 ## Peers
 
-peer: lecutis7of9/HEROVR | GPL-3.0 | SpidyVR ported to Spider-Man 2 on Windows: render probe, eye hooks, FXAA/CAS on the eyes, RT off; learn only (ruling 2026-10-31), its addresses come from the closed SM2VR mod
-peer: LorenDB/kaon | GPL-3.0 | Linux UEVR manager for Proton: Steam scan, UEVR + .NET install, launch options; reference for Zero Company Z2 and the Inject engine
-peer: WiVRn/WiVRn | GPL-3.0 | our streamer; wired mode and the dashboard's adb automation are what Start 3D wraps
-peer: praydog/UEVR | NOASSERTION | the Zero Company route; watch nightlies for UE 5.6 and 2D Screen Mode depth
-peer: Blackskydk/FlatToDepth | MIT | Windows: Geo-11 per-eye output on a big OpenXR screen with a Steam scan; closest to the generic 3D TV (#9)
-peer: artumino/VRScreenCap | MIT | Rust OpenXR SBS/Katanga screen viewer; reference for the fixed-screen layer and SBS viewer
-peer: Raicuparta/rai-pal | GPL-3.0 | the model for game detection and the Inject flow
+Approved by the owner on 2026-12-06 (question tool), after the re-plan for the glasses (rulings 56-77). "learn only" means ideas, no code.
 
-### Notes moved from SPEC.md `## Prior art`
+peer: howesjamie5-code/SM2VR | GPL-3.0 | SpidyVR ported to Spider-Man 2 with full source (D3D12 renderer, eye capture, stereo probes), game build 2.810.0.0, OpenXR output only; the base of our Spider-Man 2 fork (#441, #442)
+peer: lecutis7of9/HEROVR | GPL-3.0 | another SpidyVR port to Spider-Man 2, more active than SM2VR (v0.0.83); compare hooks and fixes against it
+peer: howesjamie5-code/MilesVR | GPL-3.0 | SpidyVR port to Miles Morales; second data point for the Insomniac engine family
+peer: AndrewGaspar/threshold | MIT | same-frame true stereo for Control on DX12 under Proton with full or half SBS at 3840x1080 and per-eye DLSS, TAA and RT history; a possible Control route without Geo-11 and the model for side by side in the game's frame; untested on real glasses
+peer: AndrewGaspar/torchbearer | MIT | the same design on Alan Wake Remastered (Epic build), signature-verified hooks; groundwork for Alan Wake 2 on Northlight
+peer: oneup03/UU3D | NOASSERTION on GitHub; UEVR "All rights reserved" plus non-commercial terms; learn only | UEVR fork that outputs stereo side by side to a screen with no headset; idea source for ACE COMBAT 7's route research (#41)
+peer: praydog/UEVR | NOASSERTION on GitHub; LICENSE "All rights reserved"; learn only | Unreal stereo injection; idea source for #41, no code
+peer: OrfeasZ/ZKntSDK | GPL-3.0-or-later (its LICENSE; GitHub shows NOASSERTION) | the 007 First Light mod loader: pattern hooks on the render passes and the camera manager; base for F2 and F3 (#291, #294)
+peer: OrfeasZ/ZHMModSDK | GPL-3.0 (its LICENSE text; GitHub shows NOASSERTION) | Hitman 3 SDK with a FreeCam mod; Glacier camera code to port from for 007 First Light
+peer: ShadelessFox/odradek | GPL-3.0 | asset and type viewer for Horizon Forbidden West and Death Stranding 2; reading aid for hook research (#444)
+peer: ahvonenj/ds2-arachnophobia-mod | GPL-3.0 | Death Stranding 2 PC .asi plugin with engine hooks and a camera-distance feature; the closest open camera code for #444 and #445
+peer: cauldronloader/cauldron | GPL-3.0 | Rust mod loader for Decima games with engine types and Steam detection; Death Stranding 2 support unverified
+peer: bo3b/3Dmigoto | GPL-3.0 per its LICENSE (GitHub shows NOASSERTION) | the DX11 stereo-fix base under Geo-11; matters while Control stays on the Geo-11 route
+peer: iprjkt/3DMigoto-Linux | GPL-3.0 per its LICENSE (GitHub shows NOASSERTION) | 3DMigoto for Wine, Proton and DXVK; stereo not shown yet
+peer: nautymac/geo-11_SR | MIT per its LICENSE (GitHub shows NOASSERTION) | Geo-11 installer plus a dxgi Present hook that post-processes the side-by-side frame; reference for Control (#43)
+peer: Sparky-OS/glasses-keeper | GPL-3.0 | identifies the Xreal One Pro by EDID and tells Full SBS (3840x1080) from normal mode; what the glasses' state needs (#431); its README says no host command to switch 3D mode is known
+peer: btolfa/xreal-deck | MIT | Decky plugin for Xreal One Pro settings over the glasses' USB network channel, protocol documented; reference for the panel and for reading the glasses
+peer: MarkPronkin/unbound-protocol | MIT | Rust library and CLI for Xreal USB, HID and TCP control; candidate dependency if the engine ever talks to the glasses
+peer: Wurielle/decky-launch-options | MIT per its LICENSE (GitHub shows NOASSERTION) | Decky plugin that toggles launch options per game; reference for the wrapper install (M30)
+peer: SheffeyG/CheatDeck | GPL-3.0 | Decky launch-option and sidecar manager; reference for the wrapper install and the panel
+peer: Raicuparta/rai-pal | GPL-3.0 | the model for game detection and the app's flow
 
-Approved 2026-10-31; why each matters and what was also seen: [PEERS.md](PEERS.md).
+## What the 2026-12-06 search found
+
+- **Nobody does the whole thing** still: no project launches true stereo for 3D glasses from Game Mode with a 3D-or-flat choice at launch.
+- **SM2VR is open.** It is GPL-3.0 with full source and third-party notices (the 2026-10-31 note below called it closed; that is no longer so). It outputs through OpenXR swapchains only, so the side-by-side output is ours to write, and it makes no Proton claim for Spider-Man 2.
+- **threshold already draws Control in true stereo on DX12 under Proton** with 3840x1080 side by side. It names Xreal as a target but has not been run on a real stereo display, and its loader ("Quiver") could not be found. Whether it replaces the Geo-11 route for Control is an open question for the owner (#451).
+- **UEVR and UU3D are not open licences** ("All rights reserved"; UU3D adds non-commercial terms), so "UEVR's stereo hooks with our own side-by-side output" cannot copy their code. Unreal's own stereo emulation avoids this.
+- **No verified host command switches the One Pro into 3D mode.** glasses-keeper says none is known; raydeoliveira/xrctl claims one but was never run on glasses. Detecting the mode by EDID (ruling 68) is the safe design.
+- **Nothing found** for: an open 007 First Light camera or VR mod, an Alan Wake 2 stereo or camera hook, anything that reads Epic's own SteamOS launcher's data, or stereo patches for vkd3d-proton or dxvk beyond VKS3D.
+
+## Also seen (not scanned)
+
+Parked on 2026-12-06 (they were peers under the Quest 2 plan):
+
+- LorenDB/kaon (GPL-3.0) and Beren5556/AC7VRDLSS-Downloads (MIT): a Linux UEVR manager and an ACE COMBAT 7 UEVR profile; they matter only if #41 chooses UEVR's ideas
+- RealChrizzl/hitman-vr-foveation-fix and piepieonline/h3_vr_foveation (both MIT): notes on Glacier's VR device layout for #288
+- joeyhodge/UEVR (All rights reserved): UEVR fork with per-build Zero Company addresses; Zero Company left 1.0
+
+Dropped on 2026-12-06 (headset and viewer only): WiVRn/WiVRn, artumino/VRScreenCap, Blackskydk/FlatToDepth.
+
+Seen in the 2026-12-06 search:
+
+- oneup03/VRto3D (LGPL-3.0): OpenVR driver that outputs side by side; needs SteamVR, which ruling 70 rules out; convergence settings are a reference
+- Stereopticon-Org/wiz3D (LGPL-2.1): iZ3D-based stereo wrapper for DX7-11 and OpenGL
+- murdavs/StereoShutter (All rights reserved, freeware): manager for Geo-11 hosts and game-specific DX12 engine fixes
+- MikeNX95/REFramework-DX12-Capcom-games-Stereoscopic-3D-MOD (MIT): DX12 stereo across RE Engine games
+- wheaney/XRLinuxDriver and wheaney/decky-XRGaming (GPL-3.0): head tracking and a virtual display for XR glasses; not needed for plain side by side
+- kevindurb/xreal-linux: the Xreal 1S as a SteamVR headset; its findings on mode changes and EDIDs informed the roadmap
+- raydeoliveira/xrctl (MIT): C CLI claiming 2D/3D switching on Xreal, unverified on hardware
+- sardonyxwt/decky-depth3d-glasses (BSD-3-Clause): Decky plugin that installs ReShade depth 3D for 3840x1080 glasses; fake depth, but its game scan and install plumbing match ours
+- suidvandiewereld/BRIDGER (All rights reserved): Death Stranding 1 runtime-type framework
+- lukaazman/DS2Soundcloud (MIT): a Death Stranding 2 DLL mod, injection pattern only
+- Tkachov/Overstrike and OmenDjinn/overstrike-linux (GPL-3.0): Insomniac mod managers
+- lukedotpng/FreecamAnchor (GPL-3.0): a small Glacier camera-override example
+- Gabarsolon/texture-streaming-fixes (MIT): ReShade add-ons for Northlight games
+- xMrRFx/AW2-Steam-Bridge (licence not read): launches Epic's Alan Wake 2 from Steam on Windows
+- Cliffback/LetMeReShade (BSD-3-Clause): Decky per-game DLL install with overrides under Proton
+- moraroy/NonSteamLaunchers-On-Steam-Deck (MIT): installs Epic and other launchers under Proton
+- nautymac/GeoGamingHub (no licence), ThreeDeeJay/VKS3D (GPL-3.0): from the earlier searches, still active
 
 ## Imported code
 
@@ -30,6 +81,8 @@ Approved 2026-10-31; why each matters and what was also seen: [PEERS.md](PEERS.m
 |---|---|---|---|
 
 ## Earlier notes (kept as written)
+
+Everything below is from the Quest 2 plan (2026-10-31 to 2026-11-16) and is history; the lists above replace it. Its lines read `former peer:` so the weekly scan does not pick them up.
 
 Projects doing parts of what this one does, approved by the owner on 2026-10-31 (the Project Manager session's question tool). The `peer:` lines are copied in `SPEC.md` `## Prior art`, which the weekly peer scan reads. What we take from them: adopt (port code, only where licenses fit), learn (the idea, written fresh) or drop-ours (use or contribute instead).
 
@@ -43,25 +96,25 @@ Projects doing parts of what this one does, approved by the owner on 2026-10-31 
 
 ## Approved peers
 
-peer: IlyaMez/SpidyVR | GPL-3.0 | our upstream; pinned v0.3.8 (aed5c0c), read v0.7.0 (57537585), whose docs/LINUX.md and tools/spidy-wivrn.sh give the Proton + WiVRn path; watch releases, eye-pair and swapchain code
-peer: lecutis7of9/HEROVR | GPL-3.0 | SpidyVR ported to Spider-Man 2 on Windows: render probe, eye hooks, FXAA/CAS on the eyes, RT off; learn only (ruling 2026-10-31), its addresses come from the closed SM2VR mod
-peer: LorenDB/kaon | GPL-3.0 | Linux UEVR manager for Proton: Steam scan, UEVR + .NET install, launch options; reference for Zero Company Z2 and the Inject engine
-peer: WiVRn/WiVRn | GPL-3.0 | our streamer; wired mode and the dashboard's adb automation are what Start 3D wraps
-peer: praydog/UEVR | NOASSERTION on GitHub; LICENSE "All rights reserved"; no copying | the Zero Company route; watch nightlies for UE 5.6 and 2D Screen Mode depth
-peer: Blackskydk/FlatToDepth | MIT | Windows: Geo-11 per-eye output on a big OpenXR screen with a Steam scan; closest to the generic 3D TV (#9)
-peer: artumino/VRScreenCap | MIT | Rust OpenXR SBS/Katanga screen viewer; reference for the fixed-screen layer and SBS viewer
-peer: Raicuparta/rai-pal | GPL-3.0 | the model for game detection and the Inject flow
+former peer: IlyaMez/SpidyVR | GPL-3.0 | our upstream; pinned v0.3.8 (aed5c0c), read v0.7.0 (57537585), whose docs/LINUX.md and tools/spidy-wivrn.sh give the Proton + WiVRn path; watch releases, eye-pair and swapchain code
+former peer: lecutis7of9/HEROVR | GPL-3.0 | SpidyVR ported to Spider-Man 2 on Windows: render probe, eye hooks, FXAA/CAS on the eyes, RT off; learn only (ruling 2026-10-31), its addresses come from the closed SM2VR mod
+former peer: LorenDB/kaon | GPL-3.0 | Linux UEVR manager for Proton: Steam scan, UEVR + .NET install, launch options; reference for Zero Company Z2 and the Inject engine
+former peer: WiVRn/WiVRn | GPL-3.0 | our streamer; wired mode and the dashboard's adb automation are what Start 3D wraps
+former peer: praydog/UEVR | NOASSERTION on GitHub; LICENSE "All rights reserved"; no copying | the Zero Company route; watch nightlies for UE 5.6 and 2D Screen Mode depth
+former peer: Blackskydk/FlatToDepth | MIT | Windows: Geo-11 per-eye output on a big OpenXR screen with a Steam scan; closest to the generic 3D TV (#9)
+former peer: artumino/VRScreenCap | MIT | Rust OpenXR SBS/Katanga screen viewer; reference for the fixed-screen layer and SBS viewer
+former peer: Raicuparta/rai-pal | GPL-3.0 | the model for game detection and the Inject flow
 
 ## Found by the 2026-11-16 hook survey (awaiting owner approval; not in SPEC.md)
 
 Details: [peer-hook-survey-2026-11-16.md](docs/notes/research/peer-hook-survey-2026-11-16.md). Peer addresses are leads to verify (ruling 52), never sources.
 
-peer: oneup03/UU3D | NOASSERTION on GitHub; UEVR "All rights reserved" plus non-commercial terms (LICENSE-UU3D.md); no copying | UEVR fork that outputs stereo 3D to a screen (SBS, TAB, anaglyph, 3D TV) with no headset; carries the Zero Company UE 5.6.1 hooks (builds 197649, 199049); lead for #33 and the generic 3D TV path
-peer: joeyhodge/UEVR | NOASSERTION on GitHub; UEVR LICENSE "All rights reserved"; no copying | UEVR fork (branch ue57performance) with per-build Zero Company RVAs in src/mods/vr/SWZeroCompanyBinary.hpp; CL 199049 newest (2026-11-16); lead for #285 and Z2b
-peer: Beren5556/AC7VRDLSS-Downloads | MIT | ACE COMBAT 7 UEVR profile with cloud-material stereo workaround and camera/aircraft helpers; native sources private; lead for #286
-peer: RealChrizzl/hitman-vr-foveation-fix | MIT | Hitman 3 VR device layout and signatures (WNO flag, view count, masks); Glacier-shared lead for #288
-peer: piepieonline/h3_vr_foveation | MIT | ZHMModSDK port of the above; signatures in src/Layout.h; lead for #288
-peer: OrfeasZ/ZKntSDK | GPL-3.0-or-later (its LICENSE; GitHub shows NOASSERTION); learn only, no copying | 007 First Light mod loader: pattern hooks UpdateStreamlineConstants, SPassExecution_ExecutePass, RenderManager and CameraManagerMain globals; lead for #288
+former peer: oneup03/UU3D | NOASSERTION on GitHub; UEVR "All rights reserved" plus non-commercial terms (LICENSE-UU3D.md); no copying | UEVR fork that outputs stereo 3D to a screen (SBS, TAB, anaglyph, 3D TV) with no headset; carries the Zero Company UE 5.6.1 hooks (builds 197649, 199049); lead for #33 and the generic 3D TV path
+former peer: joeyhodge/UEVR | NOASSERTION on GitHub; UEVR LICENSE "All rights reserved"; no copying | UEVR fork (branch ue57performance) with per-build Zero Company RVAs in src/mods/vr/SWZeroCompanyBinary.hpp; CL 199049 newest (2026-11-16); lead for #285 and Z2b
+former peer: Beren5556/AC7VRDLSS-Downloads | MIT | ACE COMBAT 7 UEVR profile with cloud-material stereo workaround and camera/aircraft helpers; native sources private; lead for #286
+former peer: RealChrizzl/hitman-vr-foveation-fix | MIT | Hitman 3 VR device layout and signatures (WNO flag, view count, masks); Glacier-shared lead for #288
+former peer: piepieonline/h3_vr_foveation | MIT | ZHMModSDK port of the above; signatures in src/Layout.h; lead for #288
+former peer: OrfeasZ/ZKntSDK | GPL-3.0-or-later (its LICENSE; GitHub shows NOASSERTION); learn only, no copying | 007 First Light mod loader: pattern hooks UpdateStreamlineConstants, SPassExecution_ExecutePass, RenderManager and CameraManagerMain globals; lead for #288
 
 ## Also seen (not scanned)
 

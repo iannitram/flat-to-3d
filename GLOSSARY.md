@@ -17,6 +17,7 @@ The project's words. Rulings are in `docs/notes/DECISIONS.md`; this page only sa
 | **works-now** | A recipe status: the route passed its device check. Only works-now games get the wrapper. |
 | **store** | Where a game was bought and is launched from: Steam, or Epic through Epic's SteamOS launcher. A recipe is keyed by store. |
 | **launch decision** | The choice made when Play is pressed: 3D with the recipe's route, or flat, and why. |
+| **change journal** | The record of everything Flat to 3D changed for one game, kept so that all of it can be put back. |
 | **3D switch** | The per-game on/off setting, on by default. |
 | **3D Ready** | The Steam collection holding the works-now games whose 3D switch is on. |
 | **the wrapper** | `flat3d-run`, placed in a game's launch options. At launch it chooses 3D or flat. |
