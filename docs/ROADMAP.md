@@ -16,7 +16,7 @@ Where the project stands and what comes next. The spec is [SPEC.md](../SPEC.md),
 ## Where it stands (2026-12-06)
 
 - **The plan changed today.** A grilling session with the owner produced rulings 56-72. Nothing below has run on the glasses yet.
-- **What exists in `main`** was built for the Quest 2: the link service (adb, WiVRn, health), the OpenXR viewer, the Headset pages, and routes that hand their picture to the viewer. Rulings 61 and 64 delete those after the tag `quest-wivrn-last`. What stays: the library scans (Steam, Heroic), recipes, the per-game switches, the wrapper, launch options, the 3D Ready collection, apply and undo, `doctor`, both faces' frames, packaging, the Windows cross-build and the reverse-engineering tools.
+- **What exists in `main`** was built for the Quest 2: the link service (adb, WiVRn, health), the OpenXR viewer, the Headset pages, and routes that hand their picture to the viewer. Rulings 61 and 64 delete those after the tag `quest-wivrn-last`. What stays: the Steam library scan, recipes, the per-game switches, the wrapper, launch options, the 3D Ready collection, apply and undo, `doctor`, both faces' frames, packaging, the Windows cross-build and the reverse-engineering tools.
 - **Installed on the Z13:** Spider-Man 2 (2651280), 007 First Light (3768760), Death Stranding 2 (3280350). ACE COMBAT 7 is not.
 - **Research already done:** 007 First Light F1 (offline) and the hook tables under `docs/hooks/`; the Spider-Man 2 address map (`games/spiderman2/map.toml`); Alan Wake 2's Heroic files.
 - **Code map drift** found in today's audit is fixed in [code-map.md](code-map.md#audit-2026-12-06).
@@ -33,18 +33,30 @@ From Xreal's documentation and a tested report on the sister model (the One Pro 
 
 ## Tracks
 
-Every track's device steps wait for X0. Issue numbers are the existing ones where a step maps onto one; steps marked *new* get an issue once the spec is re-approved.
+Every track's device steps wait for X0. Issue numbers are the existing ones where a step maps onto one; steps marked *new* get an issue in the issue housekeeping.
 
 ### Glasses and engine (first)
 
 | Step | What | Must | Issue |
 |---|---|---|---|
 | X0 | Device check: the glasses in 3D mode under Game Mode and Desktop Mode; a side-by-side test picture; record refresh rate, anchoring, what gamescope does on the mode change | M34 | *new* (`needs-owner-device`) |
-| X1 | Tag `quest-wivrn-last`, then delete the Quest-only code: `link*`, `watch*`, `health`, `setup` (WiVRn), the udev rule, the adb build, the Quest Tether line, `crates/viewer`, `crates/ui-layer`, the virtual-display helpers nothing calls (`eye_view.rs`), their tests, units and packaging | - | *new*; closes or supersedes #26, #39, #44, #120, #127, #226, #305, #392, #400, #402, #403, #409 |
+| X1 | Tag `quest-wivrn-last`, then delete the Quest-only code: `link*`, `watch*`, `health`, `setup` (WiVRn), the udev rule, the adb build, the Quest Tether line, `crates/viewer`, `crates/ui-layer`, the virtual-display helpers nothing calls (`eye_view.rs`), the Heroic reader and wrapper setting (`heroic.rs`, `heroic_wrapper.rs`, ruling 76), the dead first wrapper path (`prepare`, `run`, `exec_spec`), and their tests, units and packaging (ruling 73) | - | *new*; closes or supersedes #26, #39, #44, #120, #127, #226, #305, #392, #400, #402, #403, #409 |
 | X2 | Glasses state in the engine: read the connected displays, three states, `displays/xreal-one-pro.display` (replaces `headsets/`) | M35 | *new*; supersedes #228, #394, #411's route call |
 | X3 | The wrapper decides by the glasses' state at launch; no snapshot file, no OpenXR env | M9, M40 | #306 re-cut |
 | X4 | Faces: panel and app show the glasses' state and the switches; Headset page, Auto 3D, Start/Stop, health and toasts removed | M11, M24 | #122, #131 re-cut; #405, #406, #407 closed |
 | X5 | `doctor` and setup for the new world: the glasses' state, no WiVRn or adb checks | M24 | #315 re-cut |
+
+### Architecture (ruling 77)
+
+From the architecture review of 2026-12-06. Each step deepens a part that stays; none starts before X1.
+
+| Step | What | Replaces | With |
+|---|---|---|---|
+| A1 | **One launch decision.** One module answers "3D with this route, or flat for this reason" from the glasses' state, the 3D switch and the recipe; the wrapper, the faces' rows and the 3D Ready collection all ask it | the decision made in five places (`wrapper::plan`, `check_injectable`, `prepare_with_route`, `flat_reason`, `three_d_ready_appids`, which ignores the switch) | X2, X3 |
+| A2 | **A route seam.** One interface per route (id, allowed settings, what to fetch, apply, undo), one module per route; recipes name the route with the exact `route` key (ruling 74) | 13 matches on the route across `injectors.rs`, `recipes.rs` and `wrapper.rs`, four apply shapes, substring matching of `stereo-route` | before S2, F7, D6 |
+| A3 | **One change journal.** Everything a route or store changes (files, folders, INI keys, launch options) is recorded in one journal that can undo it; the old undo format is not read (ruling 75) | `UndoRecord` plus three private rollbacks, the env file, `LaunchRecord`, `ini_patch`'s own record | after A2; M40 |
+| A4 | **A store seam.** One installed-game concept keyed by store; each store module owns scanning and putting the wrapper on a game. Steam is built; Epic waits for ER | six branches on the store, the fake Steam game with appid 0, `steam.rs`'s four jobs in one file (#390 folds in) | any time after X1 |
+| A5 | **One engine-to-faces contract.** The app calls the engine crate for everything; the panel's types are generated from `api.rs`; the command table drives dispatch; setup wording moves into the engine | `row_from_json` and `types.ts` copied by hand, the dispatch match beside `COMMANDS`, the pass-through `cli/` files | with X4 |
 
 ### Spider-Man 2 (ruling 69)
 
@@ -79,11 +91,11 @@ F1 is done. FR (#288), F2 (#291) and F3 (#294) are unchanged. F4 (#295) now writ
 
 - **ACE COMBAT 7:** A1 (#40) install and offline; A2 (#41) becomes route research without SteamVR (Unreal's own stereo emulation as on Zero Company, or UEVR's stereo hooks with side-by-side output); A3 (#42), A4 (#47).
 - **Control:** G1 (#43) Geo-11 under Proton; G2 (#44) is closed (no viewer) and replaced by running the game at 3840x1080 so Geo-11's side by side fills the glasses; G4 (#46), G4b (#49).
-- **Alan Wake 2:** W2-W7 (#293, #289, #299-#303) unchanged except that W4 writes side by side into the game's frame and W7 is in the glasses. The Epic pieces (#356, #386, #387) stay.
+- **Alan Wake 2:** W2-W7 (#293, #289, #299-#303) unchanged except that W4 writes side by side into the game's frame and W7 is in the glasses. Heroic is out (ruling 76): a new research step ER finds where Epic's SteamOS launcher lists installed games and how a game is wrapped there, before the Epic side of the store seam (A4) is built; the Heroic issues (#277, #356, #386, #387) are re-cut or closed in the housekeeping.
 
 ## What's next
 
-1. Issue housekeeping from the tables above, then X0 on the device and X1 (the deletion) in parallel.
+1. Issue housekeeping from the tables above, then X0 on the device and X1 (the deletion) in parallel; A1 and A2 follow X1.
 2. S1, S2, DR and FR can start at once; S3 and every other device step wait for X0.
 
 ## History: the Quest 2 plan (to 2026-11-18)

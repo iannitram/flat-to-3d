@@ -15,6 +15,8 @@ The project's words. Rulings are in `docs/notes/DECISIONS.md`; this page only sa
 | **route** | The way one game is made to draw true stereo and put it side by side: a VR mod, a community fix, or a hook of our own. |
 | **recipe** | The data file that names a game's route and its settings. |
 | **works-now** | A recipe status: the route passed its device check. Only works-now games get the wrapper. |
+| **store** | Where a game was bought and is launched from: Steam, or Epic through Epic's SteamOS launcher. A recipe is keyed by store. |
+| **launch decision** | The choice made when Play is pressed: 3D with the recipe's route, or flat, and why. |
 | **3D switch** | The per-game on/off setting, on by default. |
 | **3D Ready** | The Steam collection holding the works-now games whose 3D switch is on. |
 | **the wrapper** | `flat3d-run`, placed in a game's launch options. At launch it chooses 3D or flat. |
