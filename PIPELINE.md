@@ -2,7 +2,7 @@ Stage: Dev Loop
 Since: 2026-10-26
 Kind: own
 Spec: SPEC.md   Roadmap: docs/ROADMAP.md   Code map: docs/code-map.md
-Peers reviewed: 2026-10-31 (PEERS.md)
+Peers reviewed: 2026-12-06 (PEERS.md)
 Platforms: linux (SteamOS on the Z13 + Xreal One Pro glasses over USB-C; game DLLs cross-built for Windows and run under Proton)
 Project notes: see [Where it stands](docs/ROADMAP.md#where-it-stands).
 
