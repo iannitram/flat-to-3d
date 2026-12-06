@@ -1,10 +1,12 @@
 # Flat to 3D
 
-Play installed PC games in **true stereoscopic 3D**, where the game draws two camera views. The picture appears on a giant fixed virtual 3D TV in a Quest 2, with a controller in hand. The project targets the ROG Flow Z13 under SteamOS and Proton, with the headset on a USB cable.
+Play installed PC games in **true stereoscopic 3D**, where the game draws two camera views. Both views go side by side to a pair of Xreal One Pro glasses in 3D mode, with a controller in hand. The project targets the ROG Flow Z13 under SteamOS and Proton.
 
 ## Ground rules
 
-True stereo (alternate-eye rendering counts only for a game with no two-real-views route, at 30+ fps per eye), free and open-source tools, offline single-player games, and a fixed screen with no head-steered game camera. See [the decisions](docs/notes/DECISIONS.md).
+True stereo (alternate-eye rendering counts only for a game with no two-real-views route, at 30+ real frames per eye), free and open-source tools, offline single-player games, and no head-steered game camera. See [the spec](SPEC.md), [the decisions](docs/notes/DECISIONS.md) and [the glossary](GLOSSARY.md).
+
+> **Re-plan, 2026-12-06.** 1.0 moved from a Quest 2 to the glasses (rulings 56-72). The Quest-only code (link service, viewer) is still in `main` until its removal lands; see [the roadmap](docs/ROADMAP.md).
 
 ## Build and test
 

@@ -2,6 +2,7 @@
 
 Newest first. One line per change of stage, release or decision that the next session needs.
 
+- 2026-12-06 Re-plan for the glasses (rulings 56-72): the Xreal One Pro in 3D mode replaces the Quest 2; 1.0 is Spider-Man 2, 007 First Light, Death Stranding 2, then ACE COMBAT 7, Control, Alan Wake 2; Zero Company out; the link service and the viewer are to be deleted after the tag `quest-wivrn-last`; SPEC, ROADMAP, code map, README rewritten and GLOSSARY.md added; the spec waits for re-approval.
 - 2026-11-18 Roadmap and code map: #399 and #401 are built and merged, and the 3D route table shows each remaining issue as of today.
 - 2026-11-18 Headset profiles (#411): shipped `headsets/` data with Quest 2 first, and `crates/engine/src/headsets.rs` to parse, validate, load and look up a profile; the side-by-side stream size; packaged with the app; an unknown headset gets 1440x1440 per eye at 60 fps with no frame generation. No route calls it yet; the 3D route work will.
 - 2026-11-18 Viewer fixes from the first real game stream: single-plane modifiers only, first frame no longer waits on an unsignalled fence, damaged PipeWire buffers skipped, recentre no longer interrupts OpenXR calls, new `--eye-shift` and `--full-width-eyes`.
