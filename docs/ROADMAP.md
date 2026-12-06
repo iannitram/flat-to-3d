@@ -1,25 +1,94 @@
-# Roadmap: six Favorites in 3D
+# Roadmap: six games in 3D on the glasses
 
-Where the project stands and what comes next. This is the plan. The SM2 track is [spiderman2/plan.md](spiderman2/plan.md), with technical maps for [Spidy](spiderman2/spidy-core-map.md) and [addresses](spiderman2/address-map.md). This page is the short version.
+Where the project stands and what comes next. The spec is [SPEC.md](../SPEC.md), the words are in [GLOSSARY.md](../GLOSSARY.md), the code map is [code-map.md](code-map.md).
 
-
-**1.0 scope (2026-10-26, widened 2026-10-31, reworked and approved 2026-11-01, games list changed and re-approved 2026-11-11, [SPEC.md](../SPEC.md)):** "Plug in and play". Steam is the launcher: Play a game as usual. With the headset on the cable the game plays in 3D; without it the same Play button plays flat. Six Favorites (the owner, 2026-11-11: "This is the 1.0 list.", ruling 43; Forza Horizon 6 out by ruling 45), in order by readiness (ruling 46): STAR WARS Zero Company (UEVR, our own hook as fallback), ACE COMBAT 7 (UEVR), Control (Geo-11 and the SBS viewer), 007 First Light (its dormant stereo mode through our proxy DLL, into the SBS viewer), Spider-Man 2 (Step 0 on Remastered, port Steps 1-8), Alan Wake 2 (our own alternate-eye hook, into the SBS viewer). Out of 1.0: Planet of Lana and Forza Horizon 6 (both moved out 2026-11-11), the big-bucket tests (except UEVR on Zero Company), the generic 3D-screen pieces (unless Zero Company needs the fixed-screen layer), other games and Steam Frame (#8, #9, #12, #13; #11 except its 007 First Light and Alan Wake 2 parts). Code map: [code-map.md](code-map.md).
+**1.0 scope (re-planned 2026-12-06, rulings 56-72; re-approved by the owner the same day):** the Xreal One Pro glasses replace the Quest 2. Steam is the launcher: with the glasses in 3D mode, Play gives true stereo, both eyes side by side; otherwise the same Play button plays flat. Six games in this order (ruling 59): Spider-Man 2, 007 First Light, Death Stranding 2, then ACE COMBAT 7, Control, Alan Wake 2. STAR WARS Zero Company is out (finished). Out of 1.0: the Quest 2 and every other headset, SteamVR, the viewer, the link service, the laptop mirror, Planet of Lana, Forza Horizon 6, Steam Frame.
 
 ## The 1.0 play round trip
 
-1. **Plug in.** Z13 in Game Mode; Quest 2 on the USB-C cable, headset on, seated boundary. First time only: allow USB debugging. A user service (`flat3d-link`) sees the cable: it brings up WiVRn and the headset app, and a toast says 3D is ready (M10). The headset's internet over the cable is Quest Tether's job, a separate app (ruling 42, 2026-11-10).
-2. **Press Play** on a game with the `3D Ready` collection badge. The launch wrapper `flat3d-run` sees the link is ready and the game's switch is on, applies the game's route and starts it with the OpenXR environment. With no headset, or the switch off, it starts the game unchanged (M9, M30).
-3. **Play** on the giant fixed screen with depth, gamepad in hand (M19). Head movement looks around the room, not the game. Pause goes flat.
-4. **Unplug** any time: the service keeps the link for 2 minutes in case of a replug, then stops it and says "restart the game for flat" (M18). A headset plugged in while a game is already running flat gets a toast to restart it in 3D.
-5. **Watch** the headset from Quick Access: battery and temperature (toast at 38 C and 42 C) (M26); when Quest Tether is installed, its state as a read-only line (M29).
+1. **Glasses on.** Plug the glasses into the Z13 and set them to 3D mode in their own menu (or with the Quick Button). They reconnect as one 3840x1080 display. Nothing runs in the background.
+2. **Press Play** on a 3D Ready game in Steam. The wrapper `flat3d-run` sees the glasses in 3D mode and the game's 3D switch on, applies the recipe's route and starts the game (M9, M35).
+3. **Play.** The game draws two views side by side; the glasses show the left half to the left eye and the right half to the right. Screen size and anchoring are the glasses' own settings (ruling 67).
+4. **Anything else is flat.** Glasses off or in normal mode, or the switch off: the game runs unchanged. Unplugging mid-game never closes the game; a restart changes between 3D and flat (M40).
 
-Today the same chain is done by hand in Desktop Mode ([STEP0-RUNSHEET.md](STEP0-RUNSHEET.md)).
+<a id="where-it-stands"></a>
 
-**Order (ruling 46, 2026-11-11, "By readiness (Recommended)"):** Zero Company -> ACE COMBAT 7 (same UEVR route) -> Geo-11 and the SBS viewer -> Control -> 007 First Light -> Spider-Man 2 -> Alan Wake 2.
+## Where it stands (2026-12-06)
 
-## The app: one engine, two faces (rulings 2026-10-31, 2026-11-01)
+- **The plan changed today.** A grilling session with the owner produced rulings 56-72. Nothing below has run on the glasses yet.
+- **What exists in `main`** was built for the Quest 2: the link service (adb, WiVRn, health), the OpenXR viewer, the Headset pages, and routes that hand their picture to the viewer. Rulings 61 and 64 delete those after the tag `quest-wivrn-last`. What stays: the library scans (Steam, Heroic), recipes, the per-game switches, the wrapper, launch options, the 3D Ready collection, apply and undo, `doctor`, both faces' frames, packaging, the Windows cross-build and the reverse-engineering tools.
+- **Installed on the Z13:** Spider-Man 2 (2651280), 007 First Light (3768760), Death Stranding 2 (3280350). ACE COMBAT 7 is not.
+- **Research already done:** 007 First Light F1 (offline) and the hook tables under `docs/hooks/`; the Spider-Man 2 address map (`games/spiderman2/map.toml`); Alan Wake 2's Heroic files.
+- **Code map drift** found in today's audit is fixed in [code-map.md](code-map.md#audit-2026-12-06).
 
-"Desktop app + Decky plugin (Recommended)", built in Rust ("Native Rust GUI", "iced (Recommended)"; "Rust backend, thin TS panel (Recommended)", 2026-11-01). The Decky panel (a thin TypeScript layer over the engine binary) runs in Game Mode (link, health, switches, 3D Ready games); the iced app runs in Desktop Mode (Setup, Headset, Games, Logs). Both read one `snapshot` from the Rust engine in `crates/engine/`, whose `flat3d-link` service owns the headset link; neither face has an Inject button. Shape and interlinks: [code-map.md](code-map.md).
+### What is known about the glasses (not yet checked on the device)
+
+From Xreal's documentation and a tested report on the sister model (the One Pro itself has no Linux report):
+
+- 3D mode is switched in the glasses' menu: Full SBS (3840x1080) or Half SBS (1920x1080, squeezed). It returns to normal after the glasses restart. No software switch is known.
+- Each mode change drops the display for about 2 seconds and it comes back with a different EDID: normal mode offers 1920x1080 and 1920x1200 at 60, 90 and 120 Hz; Full SBS offers a single 3840x1080 mode.
+- Open: the Full SBS refresh rate, whether the anchored screen and the size and distance settings work in 3D mode, and whether Game Mode picks the 3840x1080 mode by itself. X0 answers them.
+- Geo-11's side-by-side is half-width inside the game's resolution, so Control must run at 3840x1080 for full width per eye (untested).
+- UEVR has no side-by-side output of its own, and SteamVR is not used (ruling 70), so ACE COMBAT 7's route needs research.
+
+## Tracks
+
+Every track's device steps wait for X0. Issue numbers are the existing ones where a step maps onto one; steps marked *new* get an issue once the spec is re-approved.
+
+### Glasses and engine (first)
+
+| Step | What | Must | Issue |
+|---|---|---|---|
+| X0 | Device check: the glasses in 3D mode under Game Mode and Desktop Mode; a side-by-side test picture; record refresh rate, anchoring, what gamescope does on the mode change | M34 | *new* (`needs-owner-device`) |
+| X1 | Tag `quest-wivrn-last`, then delete the Quest-only code: `link*`, `watch*`, `health`, `setup` (WiVRn), the udev rule, the adb build, the Quest Tether line, `crates/viewer`, `crates/ui-layer`, the virtual-display helpers nothing calls (`eye_view.rs`), their tests, units and packaging | - | *new*; closes or supersedes #26, #39, #44, #120, #127, #226, #305, #392, #400, #402, #403, #409 |
+| X2 | Glasses state in the engine: read the connected displays, three states, `displays/xreal-one-pro.display` (replaces `headsets/`) | M35 | *new*; supersedes #228, #394, #411's route call |
+| X3 | The wrapper decides by the glasses' state at launch; no snapshot file, no OpenXR env | M9, M40 | #306 re-cut |
+| X4 | Faces: panel and app show the glasses' state and the switches; Headset page, Auto 3D, Start/Stop, health and toasts removed | M11, M24 | #122, #131 re-cut; #405, #406, #407 closed |
+| X5 | `doctor` and setup for the new world: the glasses' state, no WiVRn or adb checks | M24 | #315 re-cut |
+
+### Spider-Man 2 (ruling 69)
+
+| Step | What | Must | Issue |
+|---|---|---|---|
+| S1 | Offline check | M2 | #7 |
+| S2 | Fork SM2VR: build it with clang-cl + xwin, strip OpenXR and head tracking, load it under Proton and show that its two-eye rendering runs | M7 | *new*; needs S1 |
+| S3 | Write both eyes side by side into the game's frame at 3840x1080; on the glasses at the picture bar | M7 | *new* (`needs-owner-device`); needs X0 |
+| S4 | Full session | M8 | #23 re-cut |
+| S5 | Recipe at works-now, the route in the engine | M12 | #29 |
+| fallback | Our own port, Steps 2-7 of [the plan](spiderman2/plan.md), with Step 2r's research (#283) | - | #18-#23, #283 stay open, not scheduled |
+
+Step 0 (#5) and the SpidyVR version move (#155) are closed by ruling 65.
+
+### 007 First Light
+
+F1 is done. FR (#288), F2 (#291) and F3 (#294) are unchanged. F4 (#295) now writes the two eye images side by side into the game's own frame. F6 (#297) is a mission in the glasses, with no viewer. F7 (#298) is the route and recipe. Fallback: #11.
+
+### Death Stranding 2 (ruling 71)
+
+| Step | What | Must | Issue |
+|---|---|---|---|
+| D1 | Offline check; record the graphics API and any PlayStation overlay or account need | M36 | *new* (`needs-owner-device`) |
+| DR | Hook-point research on the installed game (ruling 52): the camera and projection path, the present hook, into `docs/hooks/3280350-death-stranding-2.md` | - | *new* |
+| D2 | One-eye camera shift | M37 | *new* |
+| D3 | Two views (or alternate-eye) side by side in the game's frame | M37 | *new* |
+| D4 | HUD and video at screen depth | M37 | *new* |
+| D5 | Full session in the glasses | M38 | *new* (`needs-owner-device`) |
+| D6 | Route in the engine, recipe at works-now | M38 | *new* |
+
+### ACE COMBAT 7, Control, Alan Wake 2 (after the first three)
+
+- **ACE COMBAT 7:** A1 (#40) install and offline; A2 (#41) becomes route research without SteamVR (Unreal's own stereo emulation as on Zero Company, or UEVR's stereo hooks with side-by-side output); A3 (#42), A4 (#47).
+- **Control:** G1 (#43) Geo-11 under Proton; G2 (#44) is closed (no viewer) and replaced by running the game at 3840x1080 so Geo-11's side by side fills the glasses; G4 (#46), G4b (#49).
+- **Alan Wake 2:** W2-W7 (#293, #289, #299-#303) unchanged except that W4 writes side by side into the game's frame and W7 is in the glasses. The Epic pieces (#356, #386, #387) stay.
+
+## What's next
+
+1. Issue housekeeping from the tables above, then X0 on the device and X1 (the deletion) in parallel.
+2. S1, S2, DR and FR can start at once; S3 and every other device step wait for X0.
+
+## History: the Quest 2 plan (to 2026-11-18)
+
+Everything below was written for the Quest 2, WiVRn and the viewer. It is kept for its research and results. Where it disagrees with the sections above, the sections above win.
 
 ## Today (2026-11-18): Zero Company in 3D, and what that changes
 
@@ -49,7 +118,6 @@ Today the same chain is done by hand in Desktop Mode ([STEP0-RUNSHEET.md](STEP0-
 - The viewer fixes (#417) and the packaged UI layer (#408) are not in `main` yet. Until #417 lands, the viewer's recentre signal can end its OpenXR session.
 - #392's fixes are merged (PR #393), but Q3 (link smoke) still has to pass on the device.
 
-<a id="where-it-stands"></a>
 
 ## Where it stands (2026-11-16)
 

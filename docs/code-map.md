@@ -10,6 +10,30 @@ The deep maps are [Spidy core](spiderman2/spidy-core-map.md) and the [Spider-Man
 
 **State on 2026-11-18.** This map describes `main`. Zero Company's virtual-display 3D route works by hand but isn't fully in `main` yet. `crates/engine/src/ini_patch.rs` and `crates/engine/src/eye_view.rs` are built but no route calls them; the other parts are the planned rows from the `injectors/` virtual-display route to system profiles in the table below ([roadmap](ROADMAP.md#today-2026-11-18-zero-company-in-3d-and-what-that-changes)).
 
+## Audit (2026-12-06)
+
+**The re-plan.** Rulings 56-72 move 1.0 from the Quest 2 to the Xreal One Pro glasses in 3D mode ([SPEC](../SPEC.md), [roadmap](ROADMAP.md)). This map still describes `main`, which is the Quest 2 build. The roadmap's X1 step deletes the rows marked **leaves** below after the tag `quest-wivrn-last`; this map is rewritten in the same change.
+
+| Fate | Parts |
+|---|---|
+| **leaves** (rulings 61, 64) | `link.rs`, `link/` (adb, WiVRn, Quest Tether), `watch.rs`, `watch/`, `health.rs`, `setup.rs`'s WiVRn checks, the `start-3d`, `stop-3d`, `watch`, `snapshot` and `setup install-apps` commands, `LinkState`, `LinkSnapshot`, `Health` and `LinkView` in `api.rs`, `face/link_view.rs`, `face/link_model.rs`, `face/headset_view.rs`, `face/toasts.rs`'s heat toasts, the app's Headset page and the Quest half of its Setup page, `play_3d.rs`, `eye_view.rs`, `crates/viewer`, `crates/ui-layer`, `headsets/`, `packaging/flat3d-link.service`, `packaging/flat3d-quest.rules`, `packaging/build-tools.sh` (adb), the wrapper's OpenXR environment and its WiVRn check, `third_party/SpidyVR` |
+| **stays** | `steam.rs`, `heroic.rs`, `heroic_wrapper.rs`, `epic_user_settings.rs`, `catalog.rs`, `recipes.rs`, `status.rs`, `switches.rs`, `launch_options.rs`, `wrapper.rs` (re-cut), `injectors.rs` and `injectors/` (re-cut per route), `ini_patch.rs`, `install.rs`, `undo.rs`, `runs.rs`, `systems.rs` (without `wivrn-install`), `cli/doctor.rs` (re-cut), `face/rows.rs`, `face/view.rs`, `face/collection.rs`, `face/logs.rs`, the app's Games, Setup and Logs pages, `decky/`, `crates/uevr-inject`, `games/`, `tools/`, `packaging/` otherwise |
+| **new** | the glasses' state from the connected displays (M35) and `displays/xreal-one-pro.display`; routes that write side by side into the game's frame for Spider-Man 2 (a fork of SM2VR), 007 First Light and Death Stranding 2 |
+
+**Drift found between this map and `main`** (read-only audit; rows below are otherwise unchanged):
+
+- `crates/engine/src/epic_user_settings.rs` (the Epic launcher hook through Proton's `user_settings.py`, called from `injectors.rs`) had no row.
+- `heroic_wrapper.rs` is wired: `cli/view.rs` and `undo.rs` call it.
+- `injectors/aw2.rs` has no caller in `src/`: the Steam path refuses it as not built and the Epic path only writes `user_settings.py`.
+- `crates/app/src/play_3d.rs` (#404) is built and tested but nothing calls it.
+- `ini_patch.rs`, `eye_view.rs` and `headsets.rs` have no route callers.
+- `steam.rs` also edits `localconfig.vdf` launch options (`remove_recorded_wrapper`, a VDF tokenizer and encoder), not only `installed_games`.
+- The app parses `GameRow` back out of the CLI's JSON by hand (`crates/app/src/engine.rs`, `row_from_json`) as well as using the API types directly.
+- The Commands table gives `launch` as `ReadOnly`; `cli::COMMANDS` has it as a write.
+- `third_party/SpidyVR` is a submodule that is not checked out here.
+- `games/spiderman2/` holds only the address map; there is no port code. `injectors/port.rs` is a one-line stub.
+- The viewer's `source/`, `gpu/` and `xr/` modules, `crates/uevr-inject`'s `pick.rs` and `win.rs`, and `tools/rd-trigger/` are not listed.
+
 ## How it fits together
 
 ```mermaid
@@ -277,7 +301,7 @@ Every `flat3d-inject <command> --json` prints exactly one line holding one JSON 
 | headset plugged in | no | with Auto 3D on: WiVRn, `adb reverse`, the app, and a "ready" event; if a 3D-ready game is already running flat, also a `late-plug` event ("restart for 3D") and the game is left alone |
 | headset gone, no 3D game running | yes | Stop 3D |
 | headset gone, a 3D game running | yes | nothing: the game keeps running, the 2-minute grace starts |
-| headset back inside the grace | grace | `reattach_commands`; the grace ends |
+| headset back inside the grace | grace | `link_commands(Effect::Reattach)`; the grace ends |
 | grace over (120 s), or the 3D game quit | grace | Stop 3D, and for the first a `grace-ended` event ("restart the game for flat") |
 | Start 3D / Stop 3D by hand | any | the same commands, in any order |
 
