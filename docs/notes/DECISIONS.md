@@ -1,6 +1,6 @@
 # Flat to 3D: decisions
 
-Every ruling I have made on the project. Rulings 1-15 came from a grilling Q&A on 2026-10-18, before any research; the rest followed the same day. Rulings 56-72 (2026-12-06) re-plan 1.0 around the glasses and a new games list; where they replace an older ruling they say so, and the older row is kept as history. Current status and the plan are in the repo [README](../../README.md) and [ROADMAP](../ROADMAP.md).
+Every ruling I have made on the project. Rulings 1-15 came from a grilling Q&A on 2026-10-18, before any research; the rest followed the same day. Rulings 56-77 (2026-12-06) re-plan 1.0 around the glasses and a new games list; where they replace an older ruling they say so, and the older row is kept as history. Current status and the plan are in the repo [README](../../README.md) and [ROADMAP](../ROADMAP.md).
 
 ## The goal
 
@@ -81,6 +81,11 @@ Play installed games in **true stereoscopic 3D**: the game draws two separate ca
 | 70 | VR mods | **An open-source VR mod is used for its stereo hooks only: its VR output and head tracking are dropped and we write side by side ourselves. SteamVR is never used** (2026-12-06, the owner: "I would prefer to not have to use Steam VR if we don't have to. What I was hoping by using VR tools is using their stereoscopic hooks in the code and dumping the rest"; question tool: "No SteamVR, ever", which replaced "Allow for any game" for SteamVR with VRto3D, given earlier the same day). A game with no SteamVR-free route moves to `after-1.0`. |
 | 71 | Death Stranding 2 route | **A camera hook of our own, after an offline check and hook-point research on the installed game** (2026-12-06, question tool: "Own hook, research first (Recommended)"). Two real views if the GPU holds the bar, otherwise alternate-eye under ruling 44. R.E.A.L. VR is not used (ruling 16). |
 | 72 | Words | **The device is "the glasses" and its Full SBS setting is "3D mode"; "headset", "link", "Start 3D / Stop 3D" and "fixed 3D TV" are retired from the spec and the faces** (2026-12-06, question tool: "Yes, glasses and 3D mode (Recommended)"). The data folder `headsets/` becomes `displays/`. The words are in `GLOSSARY.md`. |
+| 73 | Tests of deleted code | **A test goes with the code it tests: when rulings 61, 64 or 76 delete code, its tests are deleted in the same change, locked tests included** (2026-12-06, question tool: "Yes, tests go with their code (Recommended)"). The change lists every removed test file and the ruling that removed its code; tests of code that stays are not touched in it. |
+| 74 | Route key | **A recipe names its route with an exact `route` key, one fixed id per route; `stereo-route` stays as a description only** (2026-12-06, question tool: "Yes, an exact route key (Recommended)"). A recipe with an unknown route id is an error at load. |
+| 75 | Undo format | **The undo record format is replaced outright by one change journal; old records are not read** (2026-12-06, question tool: "Yes, replace it (Recommended)"). Retires ruling 54. No game has a works-now recipe, so nothing real is recorded in the old format. |
+| 76 | Epic store | **Heroic leaves the project: the Epic store is Epic's own SteamOS launcher. The store seam is built now** (2026-12-06, the owner: "Epic released a Steam OS version of their launcher so Heroic is no longer a part of this. But the store seam can be a part of it now."; question tool: "Yes, approve that edit (Recommended)" for M32's new wording, and "Yes, delete with the Quest code (Recommended)" for the Heroic code). Amends ruling 55: recipes stay store-keyed (`steam:<appid>`, `epic:<app name>`); the Heroic reader and wrapper setting are deleted under the tag of ruling 61; the Epic side stays unbuilt until research shows where Epic's launcher lists installed games and how a game is wrapped there. |
+| 77 | Architecture pass | **Five deepenings of the code that stays are taken up, in this order: one launch decision, a route seam with one module per route, one change journal for apply and undo, a store seam with one installed-game concept, one engine-to-faces contract** (2026-12-06, question tool: all five chosen for exploration from the architecture review of that day). They are steps A1-A5 in the roadmap. |
 
 Ruling 14 (where decisions, research and status are kept) is retired: they now live in this repo, under `docs/notes/`.
 
@@ -89,7 +94,8 @@ Ruling 14 (where decisions, research and status are kept) is retired: they now l
 | Key | Allowed values |
 |---|---|
 | `stereo-status` | `works-now` · `likely` · `build` · `not-safe` · `wont-work` · `untested` |
-| `stereo-route` | short tool name(s), e.g. `uevr + vrto3d`, `geo-11`, `build: port spidy stereo screen`, `none` |
+| `route` | the exact id of the engine route that applies this recipe (ruling 74); absent while the game has none |
+| `stereo-route` | a short description of the route, e.g. `geo-11`, `build: fork of sm2vr, side by side`, `none` |
 | `stereo-engine` | e.g. `unreal 4.26`, `unity 2020.3 il2cpp`, `northlight`, `custom` |
 | `stereo-api` | `dx9` · `dx11` · `dx12` · `vulkan` · `opengl` · `unknown` |
 | `stereo-mod` | URL of the baseline mod or tool, or `none` |
