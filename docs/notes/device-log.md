@@ -22,7 +22,7 @@ Append-only. One entry per device test or change: the time, what changed, the st
 
 **A trap found:** KDE gives X11 programs a 1.25 scale on this display (X sees it as 4800x1350). A first test picture drawn at 3840x1080 covered only 80% of the screen, so the halves did not line up and looked doubled. Anything of ours that draws through X11 on the desktop must account for it; a game under gamescope is not affected the same way and is still to be checked.
 
-**Evidence:** `docs/notes/evidence/2026-12-06-glasses/`: both EDIDs as hex, both mode lists, KDE's output listing for each mode, the connector log of the switch (`mode-change.log`, epoch seconds), and the test picture script.
+**Evidence:** `docs/notes/evidence/2026-12-06-glasses/`: both EDIDs as hex, both mode lists, KDE's output listing for each mode, the connector log of the switch (`mode-change.txt`, epoch seconds), and the test picture script (`sbs_picture.py <seconds>`).
 
 **Not done (still owed on #427):** Game Mode. Whether gamescope picks 3840x1080 by itself, what it does during the 1.87 s drop, and the same test picture there.
 
