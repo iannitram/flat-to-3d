@@ -2,6 +2,7 @@
 
 Newest first. One line per change of stage, release or decision that the next session needs.
 
+- 2026-12-06 X0 in Desktop Mode (refs #427): the glasses in 3D mode are one 3840x1080 display at 60 Hz, the two modes share EDID ids and differ by mode list, each half reaches its own eye with correct depth; Game Mode still owed. New `docs/notes/device-log.md`.
 - 2026-12-06 Peers re-done for the glasses plan (21 approved by the owner; WiVRn, VRScreenCap and FlatToDepth dropped); issue housekeeping: 31 closed, 24 filed (#427-#450), 21 re-cut; the tag `quest-wivrn-last` is on `main`; the roadmap carries the new issue numbers.
 - 2026-12-06 Rulings 73-77: tests go with deleted code, an exact `route` key in recipes, the undo format replaced by one change journal, Heroic out (Epic's SteamOS launcher is the Epic store, M32 reworded and approved), and five architecture steps A1-A5 in the roadmap.
 - 2026-12-06 Re-plan for the glasses (rulings 56-72): the Xreal One Pro in 3D mode replaces the Quest 2; 1.0 is Spider-Man 2, 007 First Light, Death Stranding 2, then ACE COMBAT 7, Control, Alan Wake 2; Zero Company out; the link service and the viewer are to be deleted after the tag `quest-wivrn-last`; SPEC, ROADMAP, code map, README rewritten and GLOSSARY.md added; no SteamVR; the owner re-approved the spec the same day.
