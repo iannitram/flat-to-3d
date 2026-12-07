@@ -27,7 +27,8 @@ From Xreal's documentation and a tested report on the sister model (the One Pro 
 
 - 3D mode is switched in the glasses' menu: Full SBS (3840x1080) or Half SBS (1920x1080, squeezed). It returns to normal after the glasses restart. No software switch is known.
 - Each mode change drops the display for about 2 seconds and it comes back with a different EDID: normal mode offers 1920x1080 and 1920x1200 at 60, 90 and 120 Hz; Full SBS offers a single 3840x1080 mode.
-- Open: the Full SBS refresh rate, whether the anchored screen and the size and distance settings work in 3D mode, and whether Game Mode picks the 3840x1080 mode by itself. X0 answers them.
+- **Checked on the device in Desktop Mode, 2026-12-06** ([device log](notes/device-log.md)): 3D mode is one 3840x1080 mode at 60 Hz; the switch drops the display for 1.87 s; the EDID ids are the same in both modes, so the mode list tells them apart; each half reaches its own eye, depth reads correctly, and anchoring, size and distance all work in 3D mode.
+- Open: Game Mode (whether gamescope picks 3840x1080 by itself and what it does during the drop). The rest of X0 answers it.
 - Geo-11's side-by-side is half-width inside the game's resolution, so Control must run at 3840x1080 for full width per eye (untested).
 - UEVR has no side-by-side output of its own, and SteamVR is not used (ruling 70), so ACE COMBAT 7's route needs research.
 
@@ -96,7 +97,7 @@ F1 is done. FR (#288), F2 (#291) and F3 (#294) are unchanged. F4 (#295) now writ
 ## What's next
 
 1. X0 (#427) on the device and X1 (#428, then #429, #430) in parallel; then X2 (#431), A1 (#432) and A2 (#433, #434).
-2. S1, S2 (#441), D1 (#443), DR (#444), FR (#288) and ER (#450) can start at once; S3 and every other device step wait for X0.
+2. S2 (#441), D1 (#443), DR (#444) and ER (#450) can start at once (S1, #7, and FR, #288, were finished in November); S3 and every other device step wait for X0.
 
 ## History: the Quest 2 plan (to 2026-11-18)
 

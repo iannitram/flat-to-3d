@@ -1,0 +1,14 @@
+Output: 1 DP-1 79ee2b57-8923-4492-905a-ff80e9a4e51b
+	enabled
+	connected
+	priority 2
+	DisplayPort
+	replication source:0
+	Modes:  1:3840x1080@60.00*!  2:1280x1024@59.90  3:1024x768@59.92  4:1280x800@59.81  5:1920x1080@59.96  6:1600x900@59.95  7:1368x768@59.88  8:1280x720@59.85 
+	Custom modes: None
+	Geometry: 0,0 3840x1080
+	Scale: 1
+	Rotation: 1
+	Overscan: 0
+	Vrr: incapable
+--
