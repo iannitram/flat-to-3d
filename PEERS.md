@@ -79,6 +79,17 @@ Seen in the 2026-12-06 search:
 
 | Here | From (repo and commit) | License | Credit |
 |---|---|---|---|
+| `third_party/xreal/edid_detect.rs` | `Sparky-OS/glasses-keeper` (`c5da2647f57dbf89726ded20f642e4f30c668927`, ported from `src/edid.zig`, `src/glasses.zig`, `src/decision.zig`) | GPL-3.0 | Daniel Campos Ramos (`Sparky-OS`) |
+| `third_party/xreal/stereo-glasses.json` | `Sparky-OS/glasses-keeper` (`c5da2647f57dbf89726ded20f642e4f30c668927`, `data/stereo-glasses.json`) | GPL-3.0 | Daniel Campos Ramos (`Sparky-OS`) |
+| `third_party/xreal/usb_device_ids.rs` | `MarkPronkin/unbound-protocol` (`77bc610eca37b96a2cc80570c9eac9b20c61024d`, `src/device.rs`) | MIT | Mark Pronin (`MarkPronkin`) and Unbound Protocol contributors |
+| `third_party/xreal/xreal_one_protocol.py` | `btolfa/xreal-deck` (`1efb294a500a4e53d16d54d3f0b6fe8fe35d6a10`, `py_modules/xreal_one.py`) | MIT | `btolfa` |
+| `third_party/sm2vr/THIRD_PARTY_NOTICES.md`, `third_party/sm2vr/include/spidy/*.hpp`, `third_party/sm2vr/src/{render_probe,game_view,eye_capture,stereo_core_excerpt}.cpp` | `howesjamie5-code/SM2VR` (`f5f99d102224ce16fe8d6cd281f20b3aed3a965d`) | GPL-3.0 | `howesjamie5-code`, based on `SpidyVR` by Ilya Mezerowsky (`IlyaMez`) |
+| `third_party/sm2vr/herovr_v0083/{eye_taa,engine_taa,view_gates}.hpp` | `lecutis7of9/HEROVR` (`5d0fc4f78cc604095073ad359789a22977a298e9`, v0.0.83 `include/spidy/`) | GPL-3.0 | `lecutis7of9` (Agent Mulder), based on `SpidyVR` by Ilya Mezerowsky (`IlyaMez`) |
+| `third_party/threshold-sbs/{LICENSE,stereo.h,gpu.h,gpu.cpp,eyestate.h,eyestate.cpp,window.h,window.cpp}` | `AndrewGaspar/threshold` (`4eb9c5b022dad251869c64a4b90aef1ba4e1ebac`, `src/features/stereo/`) | MIT | Andrew Gaspar |
+| `third_party/ds2-decima/ds2_camera_hooks.cpp`, `third_party/ds2-decima/check_patterns.py` | `ahvonenj/ds2-arachnophobia-mod` (`edc1cf3e41cea4a4864d89af1d4cb5ab5a9b2ecd`, `src/main.cpp` excerpt and `tools/check_patterns.py`) | GPL-3.0 | `ahvonenj` (hook/RTTI helpers derived from `ShadelessFox/death-stranding-2-localizer`, GPL-3.0) |
+| `third_party/ds2-decima/{decima_rtti_sys,pe_pattern_scan}.rs` | `cauldronloader/cauldron` (`2cc6678ce79de009005738c2b66ec4e55d28d1e3`, `crates/libdecima_rtti`, `crates/libdecima_core`, `crates/cauldron/src/mem/offset.rs`) | GPL-3.0 | Pyrrha Wills and Cauldron contributors |
+| `third_party/ds2-decima/odradek_ds2_camera_types.json` | `ShadelessFox/odradek` (`54d0fe2fbd0cbd1966bb89b7e48e48310069d2dd`, `odradek-game-ds2/src/main/resources/types.json` camera subset) | GPL-3.0 | `ShadelessFox` |
+| `third_party/decky-launch/app-launch-options.ts` | `Wurielle/decky-launch-options` (`8a490b49f2e9ca99a756860b369d9e974b3d6b0c`, `src/utils/app-launch-options.ts`) | MIT | `Wurielle` |
 
 ## Earlier notes (kept as written)
 
