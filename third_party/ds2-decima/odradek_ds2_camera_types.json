@@ -1,0 +1,986 @@
+{
+  "_provenance": {
+    "source": "https://github.com/ShadelessFox/odradek @ 54d0fe2fbd0cbd1966bb89b7e48e48310069d2dd",
+    "upstream_path": "odradek-game-ds2/src/main/resources/types.json",
+    "license": "GPL-3.0",
+    "credit": "ShadelessFox",
+    "note": "Camera, frustum, transform, and anti-aliasing subset extracted from 20,106 DS2 Decima RTTI types for #444/#445."
+  },
+  "types": {
+    "ViewFrustumInfo": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "category": "Matrices"
+        },
+        {
+          "name": "WorldTransform",
+          "type": "WorldTransform",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "category": "Planes"
+        },
+        {
+          "name": "Near",
+          "type": "float",
+          "offset": 64,
+          "flags": 0
+        },
+        {
+          "name": "Far",
+          "type": "float",
+          "offset": 68,
+          "flags": 0
+        },
+        {
+          "name": "Top",
+          "type": "float",
+          "offset": 72,
+          "flags": 0
+        },
+        {
+          "name": "Bottom",
+          "type": "float",
+          "offset": 76,
+          "flags": 0
+        },
+        {
+          "name": "Left",
+          "type": "float",
+          "offset": 80,
+          "flags": 0
+        },
+        {
+          "name": "Right",
+          "type": "float",
+          "offset": 84,
+          "flags": 0
+        },
+        {
+          "category": "Projection"
+        },
+        {
+          "name": "ProjectionMode",
+          "type": "EProjectionMode",
+          "offset": 88,
+          "flags": 0
+        }
+      ]
+    },
+    "CameraState": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "bases": [
+        {
+          "type": "ViewFrustumInfo",
+          "offset": 0
+        }
+      ],
+      "attrs": [
+        {
+          "category": "Frustum"
+        },
+        {
+          "name": "BaseFrustum",
+          "type": "Frustum",
+          "offset": 96,
+          "flags": 0
+        },
+        {
+          "category": "Matrices"
+        },
+        {
+          "name": "WorldToCamera",
+          "type": "WorldTransform",
+          "offset": 208,
+          "flags": 0
+        },
+        {
+          "name": "CameraToProjected",
+          "type": "Mat44",
+          "offset": 272,
+          "flags": 0
+        },
+        {
+          "name": "ProjectedToCamera",
+          "type": "Mat44",
+          "offset": 336,
+          "flags": 0
+        },
+        {
+          "name": "WorldToProjected",
+          "type": "Mat44",
+          "offset": 416,
+          "flags": 0
+        }
+      ]
+    },
+    "CameraEntity": {
+      "kind": "compound",
+      "version": 69635,
+      "flags": 0,
+      "messages": [
+        "MsgEntityTeleported",
+        "MsgEntityUpdate",
+        "MsgEntityPostUpdate",
+        "MsgEntityPreUpdate",
+        "MsgPrepareForRemoval",
+        "MsgPostMoverUpdate"
+      ],
+      "bases": [
+        {
+          "type": "Entity",
+          "offset": 0
+        }
+      ],
+      "attrs": [
+        {
+          "category": "Representation"
+        },
+        {
+          "name": "FOV",
+          "type": "float",
+          "offset": 980,
+          "flags": 0
+        },
+        {
+          "name": "NearPlane",
+          "type": "float",
+          "offset": 1084,
+          "flags": 0
+        },
+        {
+          "name": "FarPlane",
+          "type": "float",
+          "offset": 1088,
+          "flags": 0
+        },
+        {
+          "category": "DepthOfField"
+        },
+        {
+          "name": "NearFuzzy",
+          "type": "float",
+          "offset": 1016,
+          "flags": 0
+        },
+        {
+          "name": "NearSharp",
+          "type": "float",
+          "offset": 1020,
+          "flags": 0
+        },
+        {
+          "name": "FarFuzzy",
+          "type": "float",
+          "offset": 1024,
+          "flags": 0
+        },
+        {
+          "name": "FarSharp",
+          "type": "float",
+          "offset": 1028,
+          "flags": 0
+        },
+        {
+          "name": "MaxFuzzyNear",
+          "type": "float",
+          "offset": 1032,
+          "flags": 0
+        },
+        {
+          "name": "MaxFuzzyFar",
+          "type": "float",
+          "offset": 1036,
+          "flags": 0
+        }
+      ]
+    },
+    "DSCameraParameter": {
+      "kind": "compound",
+      "version": 2,
+      "flags": 0,
+      "bases": [
+        {
+          "type": "CoreObject",
+          "offset": 0
+        }
+      ],
+      "attrs": [
+        {
+          "category": "Base"
+        },
+        {
+          "name": "Base",
+          "type": "Ref_DSCameraParameter",
+          "offset": 32,
+          "flags": 0
+        },
+        {
+          "category": "Parameters"
+        },
+        {
+          "name": "Type",
+          "type": "EDSCameraType",
+          "offset": 40,
+          "flags": 0
+        },
+        {
+          "name": "Param",
+          "type": "EDSCameraParam",
+          "offset": 42,
+          "flags": 0
+        },
+        {
+          "name": "UserType",
+          "type": "EDSCameraUserType",
+          "offset": 44,
+          "flags": 0
+        },
+        {
+          "name": "BaseType",
+          "type": "EDSCameraBaseType",
+          "offset": 45,
+          "flags": 0
+        },
+        {
+          "name": "BaseHelperName",
+          "type": "String",
+          "offset": 112,
+          "flags": 4
+        },
+        {
+          "name": "BaseHelper",
+          "type": "UUIDRef_JointID",
+          "offset": 120,
+          "flags": 0
+        },
+        {
+          "name": "SetBaseRotationToBaseEntity",
+          "type": "bool",
+          "offset": 136,
+          "flags": 0
+        },
+        {
+          "name": "StockType",
+          "type": "EDSCameraStockType",
+          "offset": 137,
+          "flags": 0
+        },
+        {
+          "name": "TurnParam",
+          "type": "Ref_DSCameraTurnParameter",
+          "offset": 144,
+          "flags": 0
+        },
+        {
+          "name": "Distance",
+          "type": "CameraParmFloat",
+          "offset": 152,
+          "flags": 0,
+          "min": "0.0f"
+        },
+        {
+          "name": "DistanceMultiplierCurve",
+          "type": "CameraParmCurve",
+          "offset": 176,
+          "flags": 0
+        },
+        {
+          "name": "BaseOffset",
+          "type": "CameraParmVec3",
+          "offset": 48,
+          "flags": 0
+        },
+        {
+          "name": "BaseOffsetCurve",
+          "type": "CameraParmCurve",
+          "offset": 80,
+          "flags": 0
+        },
+        {
+          "name": "Offset",
+          "type": "CameraParmVec3",
+          "offset": 208,
+          "flags": 0
+        },
+        {
+          "name": "FOV",
+          "type": "CameraParmFloat",
+          "offset": 240,
+          "flags": 0,
+          "min": "1.0f"
+        },
+        {
+          "name": "FOVCurve",
+          "type": "CameraParmCurve",
+          "offset": 264,
+          "flags": 0
+        },
+        {
+          "name": "CenterShift",
+          "type": "CameraParmVec2",
+          "offset": 304,
+          "flags": 0
+        },
+        {
+          "name": "InInterpParams",
+          "type": "Array_Ref_DSCameraInterpParameter",
+          "offset": 336,
+          "flags": 0
+        },
+        {
+          "name": "OutInterpParams",
+          "type": "Array_Ref_DSCameraInterpParameter",
+          "offset": 352,
+          "flags": 0
+        },
+        {
+          "name": "EnableZoom",
+          "type": "CameraParmBool",
+          "offset": 840,
+          "flags": 0
+        },
+        {
+          "name": "EnableSituationAdditionalParam",
+          "type": "CameraParmBool",
+          "offset": 864,
+          "flags": 0
+        },
+        {
+          "name": "ZoomScale",
+          "type": "CameraParmFloat",
+          "offset": 888,
+          "flags": 0,
+          "min": "0.1f"
+        },
+        {
+          "name": "UseNormalOffsetAndDistanceWhenZoom",
+          "type": "bool",
+          "offset": 912,
+          "flags": 0
+        },
+        {
+          "name": "ZoomBaseOffset",
+          "type": "CameraParmVec3",
+          "offset": 928,
+          "flags": 0
+        },
+        {
+          "name": "ZoomOffset",
+          "type": "CameraParmVec3",
+          "offset": 960,
+          "flags": 0
+        },
+        {
+          "name": "ZoomDistance",
+          "type": "CameraParmFloat",
+          "offset": 992,
+          "flags": 0,
+          "min": "0.0f"
+        },
+        {
+          "name": "ZoomInterpTime",
+          "type": "CameraParmFloat",
+          "offset": 1016,
+          "flags": 0,
+          "min": "0.0f"
+        },
+        {
+          "name": "ZoomAutoAperture",
+          "type": "CameraParmBool",
+          "offset": 1040,
+          "flags": 0
+        },
+        {
+          "name": "ZoomAperture",
+          "type": "CameraParmFloat",
+          "offset": 1064,
+          "flags": 0,
+          "min": "0.01f"
+        },
+        {
+          "name": "RotXMin",
+          "type": "CameraParmFloat",
+          "offset": 368,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "RotXMax",
+          "type": "CameraParmFloat",
+          "offset": 392,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "DistanceAtRotXMin",
+          "type": "CameraParmFloat",
+          "offset": 416,
+          "flags": 0,
+          "min": "0.f",
+          "max": "99.f"
+        },
+        {
+          "name": "DistanceAtRotXMax",
+          "type": "CameraParmFloat",
+          "offset": 440,
+          "flags": 0,
+          "min": "0.f",
+          "max": "99.f"
+        },
+        {
+          "name": "DistanceAdjustStartRotXForMinDir",
+          "type": "CameraParmFloat",
+          "offset": 464,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "DistanceAdjustStartRotXForMaxDir",
+          "type": "CameraParmFloat",
+          "offset": 488,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "AdditionalOffsetAtRotXMin",
+          "type": "CameraParmVec3",
+          "offset": 512,
+          "flags": 0
+        },
+        {
+          "name": "AdditionalOffsetAtRotXMax",
+          "type": "CameraParmVec3",
+          "offset": 544,
+          "flags": 0
+        },
+        {
+          "name": "AdditionalOffsetStartRotXForMinDir",
+          "type": "CameraParmFloat",
+          "offset": 576,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "AdditionalOffsetStartRotXForMaxDir",
+          "type": "CameraParmFloat",
+          "offset": 600,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "AdditionalFOVAtRotXMin",
+          "type": "CameraParmFloat",
+          "offset": 624,
+          "flags": 0
+        },
+        {
+          "name": "AdditionalFOVAtRotXMax",
+          "type": "CameraParmFloat",
+          "offset": 648,
+          "flags": 0
+        },
+        {
+          "name": "AdditionalFOVStartRotXForMinDir",
+          "type": "CameraParmFloat",
+          "offset": 672,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "AdditionalFOVStartRotXForMaxDir",
+          "type": "CameraParmFloat",
+          "offset": 696,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "DoAutoFocus",
+          "type": "CameraParmBool",
+          "offset": 720,
+          "flags": 0
+        },
+        {
+          "name": "FocusDistance",
+          "type": "CameraParmFloat",
+          "offset": 744,
+          "flags": 0,
+          "min": "0.5f"
+        },
+        {
+          "name": "DoFInterpTime",
+          "type": "CameraParmFloat",
+          "offset": 768,
+          "flags": 0,
+          "min": "0.0f"
+        },
+        {
+          "name": "AutoAperture",
+          "type": "CameraParmBool",
+          "offset": 792,
+          "flags": 0
+        },
+        {
+          "name": "Aperture",
+          "type": "CameraParmFloat",
+          "offset": 816,
+          "flags": 0,
+          "min": "0.01f"
+        },
+        {
+          "name": "IsInitialRotValid",
+          "type": "CameraParmBool",
+          "offset": 1088,
+          "flags": 0
+        },
+        {
+          "name": "InitialRotX",
+          "type": "CameraParmFloat",
+          "offset": 1112,
+          "flags": 0,
+          "min": "-90.f",
+          "max": "90.f"
+        },
+        {
+          "name": "InitialRotY",
+          "type": "CameraParmFloat",
+          "offset": 1136,
+          "flags": 0
+        },
+        {
+          "name": "IsRotYLimitValid",
+          "type": "CameraParmBool",
+          "offset": 1160,
+          "flags": 0
+        },
+        {
+          "name": "RotYCenter",
+          "type": "CameraParmFloat",
+          "offset": 1184,
+          "flags": 0
+        },
+        {
+          "name": "RotYRange",
+          "type": "CameraParmFloat",
+          "offset": 1208,
+          "flags": 0
+        },
+        {
+          "name": "NearPlane",
+          "type": "CameraParmFloat",
+          "offset": 1232,
+          "flags": 0
+        },
+        {
+          "name": "NoSurfaceAdjustBySnow",
+          "type": "CameraParmBool",
+          "offset": 1256,
+          "flags": 0
+        },
+        {
+          "name": "DOFParameter",
+          "type": "Ref_DSCameraDOFParameter",
+          "offset": 1280,
+          "flags": 0
+        },
+        {
+          "name": "ChargeZoomRate",
+          "type": "CameraParmFloat",
+          "offset": 1288,
+          "flags": 0
+        },
+        {
+          "name": "ChargeZoomRateInterpTime",
+          "type": "CameraParmFloat",
+          "offset": 1312,
+          "flags": 0
+        }
+      ]
+    },
+    "CameraParmFloat": {
+      "kind": "compound",
+      "version": 2,
+      "flags": 0,
+      "bases": [
+        {
+          "type": "CameraParm",
+          "offset": 0
+        }
+      ],
+      "attrs": [
+        {
+          "name": "Val",
+          "type": "float",
+          "offset": 16,
+          "flags": 0
+        }
+      ]
+    },
+    "CameraParmVec3": {
+      "kind": "compound",
+      "version": 1,
+      "flags": 0,
+      "bases": [
+        {
+          "type": "CameraParm",
+          "offset": 0
+        }
+      ],
+      "attrs": [
+        {
+          "name": "Val",
+          "type": "Vec3",
+          "offset": 16,
+          "flags": 0
+        }
+      ]
+    },
+    "WorldTransform": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "Position",
+          "type": "WorldPosition",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Orientation",
+          "type": "RotMatrix",
+          "offset": 24,
+          "flags": 0
+        }
+      ]
+    },
+    "Mat44": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "Col0",
+          "type": "Vec4",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Col1",
+          "type": "Vec4",
+          "offset": 16,
+          "flags": 0
+        },
+        {
+          "name": "Col2",
+          "type": "Vec4",
+          "offset": 32,
+          "flags": 0
+        },
+        {
+          "name": "Col3",
+          "type": "Vec4",
+          "offset": 48,
+          "flags": 0
+        }
+      ]
+    },
+    "Mat34": {
+      "kind": "compound",
+      "version": 2,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "Row0",
+          "type": "Vec4Pack",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Row1",
+          "type": "Vec4Pack",
+          "offset": 16,
+          "flags": 0
+        },
+        {
+          "name": "Row2",
+          "type": "Vec4Pack",
+          "offset": 32,
+          "flags": 0
+        }
+      ]
+    },
+    "RotMatrix": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "Col0",
+          "type": "Vec3Pack",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Col1",
+          "type": "Vec3Pack",
+          "offset": 12,
+          "flags": 0
+        },
+        {
+          "name": "Col2",
+          "type": "Vec3Pack",
+          "offset": 24,
+          "flags": 0
+        }
+      ]
+    },
+    "Vec3": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "X",
+          "type": "float",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Y",
+          "type": "float",
+          "offset": 4,
+          "flags": 0
+        },
+        {
+          "name": "Z",
+          "type": "float",
+          "offset": 8,
+          "flags": 0
+        },
+        {
+          "name": "W",
+          "type": "float",
+          "offset": 12,
+          "flags": 1
+        }
+      ]
+    },
+    "Vec4": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "X",
+          "type": "float",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Y",
+          "type": "float",
+          "offset": 4,
+          "flags": 0
+        },
+        {
+          "name": "Z",
+          "type": "float",
+          "offset": 8,
+          "flags": 0
+        },
+        {
+          "name": "W",
+          "type": "float",
+          "offset": 12,
+          "flags": 0
+        }
+      ]
+    },
+    "Frustum": {
+      "kind": "compound",
+      "version": 0,
+      "flags": 0,
+      "attrs": [
+        {
+          "name": "Plane0",
+          "type": "PlaneEq",
+          "offset": 0,
+          "flags": 0
+        },
+        {
+          "name": "Plane1",
+          "type": "PlaneEq",
+          "offset": 16,
+          "flags": 0
+        },
+        {
+          "name": "Plane2",
+          "type": "PlaneEq",
+          "offset": 32,
+          "flags": 0
+        },
+        {
+          "name": "Plane3",
+          "type": "PlaneEq",
+          "offset": 48,
+          "flags": 0
+        },
+        {
+          "name": "Plane4",
+          "type": "PlaneEq",
+          "offset": 64,
+          "flags": 0
+        },
+        {
+          "name": "Plane5",
+          "type": "PlaneEq",
+          "offset": 80,
+          "flags": 0
+        },
+        {
+          "name": "PlaneCount",
+          "type": "int",
+          "offset": 96,
+          "flags": 0
+        }
+      ]
+    },
+    "EAAMode": {
+      "kind": "enum",
+      "size": 4,
+      "values": [
+        {
+          "value": 0,
+          "name": "None"
+        },
+        {
+          "value": 1,
+          "name": "FXAA"
+        },
+        {
+          "value": 2,
+          "name": "SMAA_1X"
+        },
+        {
+          "value": 3,
+          "name": "CustomJitter"
+        },
+        {
+          "value": 4,
+          "name": "TAA"
+        },
+        {
+          "value": 5,
+          "name": "PICO"
+        },
+        {
+          "value": 6,
+          "name": "INTEL_TAA"
+        },
+        {
+          "value": 7,
+          "name": "NX UPSCALER"
+        },
+        {
+          "value": 8,
+          "name": "NX UPSCALER NATIVE"
+        },
+        {
+          "value": -1,
+          "name": "Default"
+        }
+      ]
+    },
+    "EProjectionMode": {
+      "kind": "enum",
+      "size": 4,
+      "values": [
+        {
+          "value": 0,
+          "name": "Perspective"
+        },
+        {
+          "value": 1,
+          "name": "Orthogonal"
+        }
+      ]
+    },
+    "EDSCameraType": {
+      "kind": "enum",
+      "size": 1,
+      "values": [
+        {
+          "value": 0,
+          "name": "PhotoMode"
+        },
+        {
+          "value": 1,
+          "name": "Subspace"
+        },
+        {
+          "value": 2,
+          "name": "AutoDriveCutIn"
+        },
+        {
+          "value": 3,
+          "name": "CutIn"
+        },
+        {
+          "value": 4,
+          "name": "Ghost"
+        },
+        {
+          "value": 5,
+          "name": "Dollman"
+        },
+        {
+          "value": 6,
+          "name": "Subjective"
+        },
+        {
+          "value": 7,
+          "name": "PrivateRoom"
+        },
+        {
+          "value": 8,
+          "name": "Tps"
+        },
+        {
+          "value": 12,
+          "name": "Around"
+        },
+        {
+          "value": 9,
+          "name": "Zipline"
+        },
+        {
+          "value": 10,
+          "name": "HiggsBurntEvent"
+        },
+        {
+          "value": 11,
+          "name": "Showdown"
+        },
+        {
+          "value": 255,
+          "name": "Undefined"
+        }
+      ]
+    }
+  }
+}
