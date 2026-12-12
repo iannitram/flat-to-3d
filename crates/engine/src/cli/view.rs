@@ -1,15 +1,50 @@
+//! `View`-group CLI parser and handlers (`rows`, `launch`, `collection`, `logs`) serving pre-computed
+//! presentation models primarily to the Game Mode Decky QAM plugin.
+//!
+//! # Architectural Role & Dual-Face Parity
+//! While Desktop Mode (`crates/app`) calls [`crate::face::rows`], [`crate::launch_options`],
+//! [`crate::face::collection`], and [`crate::face::logs`] directly as linked Rust functions, Game
+//! Mode's Decky plugin runs inside Steam's CEF browser + Python plugin host (`decky/main.py`) and
+//! queries those exact same presentation functions through these four `--json` subcommands:
+//! - **`rows [--filter <status>|all]`**: returns sorted, filtered [`crate::api::GameRow`] items
+//!   combining Steam discovery, `.recipe` readiness, `#RRGGBB` status badge colours, per-game
+//!   switches from `~/.config/flat3d/settings`, and `plays_3d` / `flat_reason`.
+//! - **`launch add|remove [--appid <appid>] --options <string>`**: inserts `~/.local/bin/flat3d-run`
+//!   into (or strips `flat3d-run` from) a Steam launch-option string; when `add` actually modifies
+//!   the string and `--appid` is provided, atomically records a [`crate::launch_options::LaunchRecord`]
+//!   under `~/.local/share/flat3d/launch-options/<appid>.json` so `flat3d-inject uninstall` can
+//!   restore `localconfig.vdf` later even if Decky is uninstalled first.
+//! - **`collection [--current <csv>]`**: computes the `"3D Ready"` Steam collection diff
+//!   ([`crate::api::CollectionPlan`]) against a comma-separated list of current Steam app IDs.
+//! - **`logs [--limit <n>]`**: returns the newest `n` (`> 0`, default `500`) merged diagnostic
+//!   lines from `~/.local/state/flat3d/run.log` and `$XDG_RUNTIME_DIR/flat3d/runs/`
+//!   ([`crate::api::LogLines`]).
+
 use super::{Ctx, ViewCommand};
 use crate::{
     api::{self, ApiError},
     face,
 };
 
+/// Combined usage line for all four `View`-group subcommands (checked against `docs/code-map.md`
+/// by `tools/docs/check.py`).
 const VIEW_USAGE: &str = "usage: flat3d-inject rows [--filter <status>|all] | launch add|remove [--appid <appid>] --options <string> | collection [--current <appids>] | logs [--limit <n>]";
 
+/// Returns `VIEW_USAGE` as an owned `String` for `Err` branches in [`parse`].
 fn usage() -> String {
     VIEW_USAGE.to_string()
 }
 
+/// Attempts to parse `args` (with `--json` already stripped before `--`) into a [`ViewCommand`].
+///
+/// Returns `None` when `args[0]` is not one of `"rows"`, `"launch"`, `"collection"`, or `"logs"`.
+///
+/// # Edge-Case Parsing Rules
+/// - `collection --current ""` (an empty string passed by Decky when the `"3D Ready"` collection
+///   currently has zero apps) parses cleanly to `Some(Vec::new())` rather than failing integer
+///   parsing on an empty CSV token.
+/// - `logs --limit 0` is rejected (`.filter(|limit| *limit > 0)`) with `VIEW_USAGE` so callers
+///   never request an ambiguous zero-line log slice.
 pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
     let command = args.first().map(String::as_str)?;
     let parsed = match command {
@@ -80,6 +115,12 @@ pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
     Some(parsed)
 }
 
+/// Executes a parsed [`ViewCommand`] against `ctx.paths` and serializes its [`crate::api`] DTO into
+/// a `serde_json::Value` for [`super::render`].
+///
+/// Note on `ViewCommand::Launch`: a [`crate::launch_options::LaunchRecord`] is saved **only** when
+/// `*add` is `true`, `appid` is `Some`, and `options != original`—preventing redundant idempotent
+/// `launch add` calls from overwriting `LaunchRecord.before` with an already-wrapped launch line!
 pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
     let p = ctx.paths;
     match cmd {
@@ -110,6 +151,9 @@ pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, Ap
     }
 }
 
+/// Loads the installed catalog and `~/.config/flat3d/settings`, returning filtered and sorted
+/// [`face::rows::GameRow`] entries (`glasses_3d` currently `false` until `X2` `#431` wires live DRM
+/// display detection).
 fn rows(p: &crate::paths::EnginePaths, filter: &str) -> Result<Vec<face::rows::GameRow>, ApiError> {
     let games = crate::catalog::catalog(p)?.games;
     let settings =
@@ -117,6 +161,8 @@ fn rows(p: &crate::paths::EnginePaths, filter: &str) -> Result<Vec<face::rows::G
     Ok(face::rows::game_rows(&games, filter, &settings, false))
 }
 
+/// Computes the [`api::CollectionPlan`] (`"3D Ready"`) comparing `current` (defaulting to `&[]`
+/// when `--current` was omitted) against [`face::collection::three_d_ready_appids`].
 fn collection(
     p: &crate::paths::EnginePaths,
     current: &Option<Vec<u32>>,
@@ -131,6 +177,8 @@ fn collection(
     })
 }
 
+/// Reads up to `limit` newest log lines via [`face::logs::read_logs`] and packages both the split
+/// vector and newline-joined clipboard string into [`api::LogLines`].
 fn logs(p: &crate::paths::EnginePaths, limit: usize) -> api::LogLines {
     let lines = face::logs::read_logs(p, limit);
     api::LogLines {
