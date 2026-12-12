@@ -31,7 +31,7 @@ if [ "$DRY" = 1 ]; then
     printf '+ pnpm -C %s/decky run build\n' "$ROOT_DIR"
     printf '+ cargo build --release --locked -p flat3d-inject --manifest-path %s/Cargo.toml\n' "$ROOT_DIR"
   fi
-  printf "+ mkdir -p \$stage/flat-to-3d/dist \$stage/flat-to-3d/bin/recipes \$stage/flat-to-3d/bin/systems\n"
+  printf "+ mkdir -p \$stage/flat-to-3d/dist \$stage/flat-to-3d/bin/recipes \$stage/flat-to-3d/bin/displays \$stage/flat-to-3d/bin/systems\n"
   for file in dist/index.js package.json plugin.json main.py README.md; do
     printf "+ cp %s/decky/%s \$stage/flat-to-3d/%s\n" "$ROOT_DIR" "$file" "$file"
   done
@@ -40,6 +40,7 @@ if [ "$DRY" = 1 ]; then
     printf "+ cp %s/%s \$stage/flat-to-3d/bin/%s\n" "$BIN_DIR" "$name" "$name"
   done
   printf "+ shopt -s nullglob; cp %s/recipes/*.recipe \$stage/flat-to-3d/bin/recipes/\n" "$ROOT_DIR"
+  printf "+ cp %s/displays/*.display \$stage/flat-to-3d/bin/displays/\n" "$ROOT_DIR"
   printf "+ cp %s/systems/*.system \$stage/flat-to-3d/bin/systems/\n" "$ROOT_DIR"
   printf "+ chmod 755 \$stage/flat-to-3d/bin/*\n"
   printf "+ (cd \$stage && python3 -m zipfile -c %s flat-to-3d)\n" "$OUT"
@@ -56,7 +57,7 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/flat3d-decky.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 package="$stage/flat-to-3d"
 case $OUT in /*) out_abs=$OUT ;; *) out_abs="$PWD/$OUT" ;; esac
-run mkdir -p "$package/dist" "$package/bin/recipes" "$package/bin/systems"
+run mkdir -p "$package/dist" "$package/bin/recipes" "$package/bin/displays" "$package/bin/systems"
 for file in index.js package.json plugin.json main.py README.md; do
   source=$ROOT_DIR/decky/$file
   destination="$package/$file"
@@ -74,6 +75,8 @@ run chmod 755 "$package/bin/"flat3d-*
 shopt -s nullglob
 recipes=("$ROOT_DIR"/recipes/*.recipe)
 if ((${#recipes[@]})); then run cp "${recipes[@]}" "$package/bin/recipes/"; fi
+displays=("$ROOT_DIR"/displays/*.display)
+if ((${#displays[@]})); then run cp "${displays[@]}" "$package/bin/displays/"; fi
 systems=("$ROOT_DIR"/systems/*.system)
 if ((${#systems[@]})); then run cp "${systems[@]}" "$package/bin/systems/"; fi
 run mkdir -p "$(dirname "$out_abs")"
