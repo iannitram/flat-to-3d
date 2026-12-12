@@ -1,0 +1,40 @@
+# Xreal One Pro stereoscopic display profile (#431, M34, M35).
+# Verified on SteamOS Desktop Mode (KDE Wayland, connector card0-DP-1) on 2026-12-06
+# (docs/notes/device-log.md and docs/notes/evidence/2026-12-06-glasses/) and cross-checked
+# against Sparky-OS/glasses-keeper, btolfa/xreal-deck, and MarkPronkin/unbound-protocol.
+
+name: Xreal One Pro
+edid-vendor: MRG
+edid-product: 4100
+edid-name: XREAL One Pro
+usb-id: 3318:0436
+usb-recovery-id: 3318:0435
+panel-width: 1920
+panel-height: 1080
+normal-refresh-rates: 60, 90, 120
+sbs-width: 3840
+sbs-height: 1080
+sbs-refresh-rate: 60
+sbs-pixel-clock-khz: 297000
+field-of-view: 57
+field-of-view-note: Maker specification for Xreal One Pro optic engine (57 degrees diagonal)
+mode-switch-method: glasses-menu
+mode-switch-menu: Double-click X -> Spatial Screen -> 3D Mode -> Full SBS
+mode-switch-drop-ms: 1870
+anchor-in-3d: yes
+control-endpoint: 169.254.2.1:52999
+
+known-problem: half-sbs-edid-ambiguous
+problem-summary: Half SBS mode exposes a 1920x1080 EDID byte-identical to 2D normal mode; only Full SBS exposes 3840x1080 at 60 Hz.
+problem-workaround: Select Full SBS (not Half SBS) in the glasses Spatial Screen -> 3D Mode menu.
+problem-status: worked-around
+
+known-problem: kde-x11-scale-125
+problem-summary: KDE Desktop Mode applies a 1.25 scale to X11 clients on this display (Xwayland reports 4800x1350), shrinking a 3840x1080 window to 80% width and misaligning the left and right eye halves.
+problem-workaround: Use unscaled fullscreen output or gamescope in Game Mode; X11 desktop test tools must account for Xwayland scaling.
+problem-status: open
+
+known-problem: gamescope-mode-switch-unverified
+problem-summary: Game Mode behavior under gamescope across the 1.87 s connector disconnect when toggling Full SBS is still owed on #427.
+problem-workaround: none yet
+problem-status: open
