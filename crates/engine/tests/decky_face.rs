@@ -17,19 +17,12 @@ fn type_source() -> String {
 
 fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
     vec![
-        ("view", vec!["view"], vec!["view"]),
+        ("status", vec!["status"], vec!["status"]),
         ("rows", vec!["rows"], vec!["rows"]),
-        ("start3d", vec!["start-3d"], vec!["start-3d"]),
-        ("stop3d", vec!["stop-3d"], vec!["stop-3d"]),
         (
             "setSwitch",
             vec!["switch", "set", "5", "on"],
             vec!["switch", "set", "on"],
-        ),
-        (
-            "setSetting",
-            vec!["setting", "set", "auto-3d", "off"],
-            vec!["setting", "set", "on"],
         ),
         (
             "launch",
@@ -48,12 +41,6 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
             vec!["collection", "--current", "1,2"],
             vec!["collection", "--current"],
         ),
-        (
-            "collection",
-            vec!["collection", "--current", ""],
-            vec!["collection", "--current"],
-        ),
-        ("toasts", vec!["toasts", "7"], vec!["toasts"]),
         (
             "logs",
             vec!["logs", "--limit", "500"],
@@ -86,7 +73,7 @@ fn every_decky_wrapper_is_listed_and_dispatches_with_main_json() {
         assert!(matches!(
             parsed.command,
             AnyCommand::View(_)
-                | AnyCommand::Link(_)
+                | AnyCommand::System(_)
                 | AnyCommand::Engine(_)
                 | AnyCommand::Doctor(_)
         ));
@@ -139,26 +126,13 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
         api::ERROR_CODES.iter().map(|s| (*s).to_string()).collect()
     );
 
-    let event = api::LinkEvent {
-        seq: 1,
-        kind: api::EventKind::Ready,
-        text: "ready".into(),
-    };
-    let health = api::Health {
-        battery: Some(90),
-        status: "warm".into(),
-        temp_c: Some(35.0),
-        zone: api::Zone::Green,
-    };
     let values = [
-        ("LinkEvent", json!(event)),
         (
-            "HealthView",
-            serde_json::to_value(flat3d_inject::face::view::health_view(Some(&health))).unwrap(),
-        ),
-        (
-            "LinkView",
-            serde_json::to_value(flat3d_inject::face::link_model::link_view(None, 0)).unwrap(),
+            "StatusReport",
+            json!(api::StatusReport {
+                glasses: "3d".into(),
+                message: "ok".into(),
+            }),
         ),
         (
             "GameRow",
@@ -189,14 +163,6 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
             }),
         ),
         (
-            "ToastBatch",
-            serde_json::to_value(flat3d_inject::face::toasts::ToastBatch {
-                toasts: vec![event],
-                last_seq: 1,
-            })
-            .unwrap(),
-        ),
-        (
             "LogLines",
             json!(api::LogLines {
                 lines: vec![],
@@ -204,22 +170,8 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
             }),
         ),
         (
-            "LinkReport",
-            json!(api::LinkReport {
-                state: api::LinkState::Ready,
-                message: "ready".into()
-            }),
-        ),
-        (
             "SwitchState",
             json!(api::SwitchState { appid: 1, on: true }),
-        ),
-        (
-            "SettingState",
-            json!(api::SettingState {
-                key: "auto-3d".into(),
-                on: true
-            }),
         ),
         (
             "DoctorCheck",
@@ -257,11 +209,6 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
             })
             .collect();
         let rust_keys = keys(&sample);
-        let mut with_optional_title = rust_keys.clone();
-        with_optional_title.insert("title".into());
-        assert!(
-            mirror == rust_keys || (name == "ToastBatch" && mirror == with_optional_title),
-            "{name}: mirror={mirror:?}, Rust={rust_keys:?}"
-        );
+        assert_eq!(mirror, rust_keys, "{name}");
     }
 }

@@ -99,7 +99,6 @@ fn env_format_round_trips_escaped_fields() {
     let env = RouteEnv {
         env: vec![("K\t".into(), "V\n\\".into())],
         unset: vec!["U".into()],
-        sidecar: Some(vec!["arg\t\n\\".into()]),
     };
     let text = injectors::env_file_text(Route::Uevr, &settings, &env);
     assert_eq!(
@@ -156,14 +155,6 @@ fn every_other_error_starts_with_a_code_and_writes_nothing() {
 fn geo11_route_fetches_its_pins_then_applies_or_refuses_cleanly() {
     let (_root, p, game) = uevr_home::home("ensure-geo11");
     fs::write(game.install_dir.join("Game.exe"), "exe").unwrap();
-    let viewer = p.viewer_bin();
-    fs::create_dir_all(viewer.parent().unwrap()).unwrap();
-    fs::write(&viewer, "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&viewer, fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let settings = BTreeMap::from([("geo11-exe".into(), "Game.exe".into())]);
     let rec = recipe("geo-11");
     let mut runner = FakeRunner::new();
@@ -220,7 +211,6 @@ fn geo11_route_fetches_its_pins_then_applies_or_refuses_cleanly() {
             let env = injectors::ensure_applied(&game, &rec, &settings, &p, &mut runner).unwrap();
             assert!(runner.ran.is_empty());
             assert!(env.env.iter().any(|(k, _)| k == "WINEDLLOVERRIDES"));
-            assert_eq!(env.sidecar.as_ref().unwrap()[0], viewer.to_string_lossy());
             assert!(game.install_dir.join("d3d11.dll").is_file());
             let text = fs::read_to_string(p.env_file(game.appid)).unwrap();
             assert!(text.starts_with("flat3d-env 1\nroute\tgeo11\n"));

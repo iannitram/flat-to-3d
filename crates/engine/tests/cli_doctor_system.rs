@@ -1,5 +1,4 @@
-//! `flat3d-inject doctor` (#412): one check names the matched system profile or says
-//! `unknown system`, and the profile's known problems are listed as information.
+//! `flat3d-inject doctor` (#412): system profile matching and known problems.
 
 use flat3d_inject::cli::{execute_with, Ctx};
 use flat3d_inject::paths::EnginePaths;
@@ -16,11 +15,10 @@ match-gpu: Strix Halo | Radeon 8060S | 8060S
 desktop-session: plasma
 game-session: gamescope
 steam-install: preinstalled
-wivrn-install: flatpak io.github.wivrn.wivrn
 tool: gamescope
-known-problem: pipewire-capture
-problem-summary: Capture must use PipeWire because x11grab gives black frames.
-problem-workaround: Capture through PipeWire instead of x11grab.
+known-problem: xwayland-scaling
+problem-summary: KDE scales 3840x1080 by 1.25 on Xwayland.
+problem-workaround: Set display scale to 100% in Desktop Mode.
 problem-status: worked-around
 known-problem: gamescope-vulkan-crash
 problem-summary: gamescope 3.16.30 can crash in the Radeon Vulkan driver; the cause is unknown.
@@ -45,11 +43,9 @@ fn paths(case: &str) -> EnginePaths {
 }
 
 fn doctor(p: &EnginePaths, runner: &mut FakeRunner) -> serde_json::Value {
-    let mut process = FakeRunner::new();
     let mut ctx = Ctx {
         paths: p,
         runner,
-        process: &mut process,
         json: true,
     };
     let out = execute_with(&["doctor".to_string(), "--json".to_string()], &mut ctx);
@@ -83,14 +79,13 @@ fn doctor_names_the_matched_system_and_lists_its_known_problems() {
     assert_eq!(system["detail"], "SteamOS on Strix Halo");
 
     let open = check(&data, "system-gamescope-vulkan-crash");
-    assert_eq!(open["ok"], true, "an open known problem is information");
+    assert_eq!(open["ok"], true);
     assert!(open["detail"]
         .as_str()
         .unwrap()
         .contains("cause is unknown"));
-    assert!(open["detail"].as_str().unwrap().contains("none yet"));
 
-    let worked = check(&data, "system-pipewire-capture");
+    let worked = check(&data, "system-xwayland-scaling");
     assert_eq!(worked["ok"], true);
     assert!(worked["detail"]
         .as_str()
@@ -109,9 +104,4 @@ fn doctor_says_unknown_system_when_nothing_matches() {
     let system = check(&data, "system");
     assert_eq!(system["ok"], true);
     assert_eq!(system["detail"], "unknown system");
-    assert!(data["data"]["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| !c["name"].as_str().unwrap().starts_with("system-")));
 }

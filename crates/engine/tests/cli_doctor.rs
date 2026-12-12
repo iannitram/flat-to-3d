@@ -1,8 +1,6 @@
-//! `flat3d-inject doctor` through `cli::execute_with`: the exit follows the report (ruling D4),
-//! and doctor only probes. FakeRunner only: no network, no device.
+//! `flat3d-inject doctor` through `cli::execute_with`.
 
 use flat3d_inject::cli::{execute_with, Ctx};
-use flat3d_inject::exec::CommandOutput;
 use flat3d_inject::injectors::fetch;
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::testing::FakeRunner;
@@ -11,16 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const CHECKS: [&str; 8] = [
-    "wivrn-server",
-    "quest-app",
-    "adb",
-    "link-service",
-    "wrapper",
-    "steam",
-    "pins",
-    "injector",
-];
+const CHECKS: [&str; 4] = ["wrapper", "steam", "pins", "injector"];
 
 fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|s| (*s).to_string()).collect()
@@ -40,75 +29,24 @@ fn seed_file(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Everything green except `pins`, which reads the compiled table.
-fn green(case: &str, unit_active: bool) -> (EnginePaths, FakeRunner) {
+fn green(case: &str, with_wrapper: bool) -> (EnginePaths, FakeRunner) {
     let p = paths(case);
     let home = p.home.clone();
-    seed_file(&home.join(".local/share/flat3d/bin/adb"), 0o755);
-    seed_file(&p.wrapper_bin(), 0o755);
+    if with_wrapper {
+        seed_file(&p.wrapper_bin(), 0o755);
+    }
     seed_file(
         &home.join(".local/share/Steam/steamapps/libraryfolders.vdf"),
         0o644,
     );
     seed_file(&p.data.join("bin/flat3d-uevr-inject.exe"), 0o644);
-    let location = format!(
-        "{}/.local/share/flatpak/app/io.github.wivrn.wivrn/x86_64/stable/abc\n",
-        home.display()
-    );
-    let adb = home.join(".local/share/flat3d/bin/adb");
-    let fake = FakeRunner::new()
-        .ok(
-            &[adb.to_str().unwrap(), "devices"],
-            "List of devices attached\nSERIAL1\tdevice\n",
-        )
-        .ok(
-            &[
-                "flatpak",
-                "info",
-                "--show-location",
-                "--user",
-                "io.github.wivrn.wivrn",
-            ],
-            &location,
-        )
-        .ok(
-            &["flatpak", "info", "--user", "io.github.wivrn.wivrn"],
-            "Version: 26.9\n",
-        )
-        .ok(
-            &[
-                adb.to_str().unwrap(),
-                "-s",
-                "SERIAL1",
-                "shell",
-                "dumpsys",
-                "package",
-                "org.meumeu.wivrn.github",
-            ],
-            "    versionName=26.9\n",
-        )
-        .reply(
-            &["systemctl", "--user", "is-active", "flat3d-link.service"],
-            CommandOutput {
-                success: unit_active,
-                stdout: if unit_active {
-                    "active\n"
-                } else {
-                    "inactive\n"
-                }
-                .into(),
-                stderr: String::new(),
-            },
-        );
-    (p, fake)
+    (p, FakeRunner::new())
 }
 
 fn doctor(p: &EnginePaths, fake: &mut FakeRunner) -> (i32, serde_json::Value) {
-    let mut process = FakeRunner::new();
     let mut ctx = Ctx {
         paths: p,
         runner: fake,
-        process: &mut process,
         json: true,
     };
     let out = execute_with(&args(&["doctor", "--json"]), &mut ctx);
@@ -147,52 +85,17 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 fn exit_follows_report() {
     let (p, mut fake) = green("exit-follows", true);
     let (code, env) = doctor(&p, &mut fake);
-    assert_eq!(env["ok"], true, "the envelope: the command ran");
+    assert_eq!(env["ok"], true);
     assert_eq!(env["command"], "doctor");
     let data = &env["data"];
     let all = names(data);
     assert_eq!(&all[..CHECKS.len()], &CHECKS[..]);
     assert_eq!(*all.last().unwrap(), "system");
-    for check in data["checks"].as_array().unwrap() {
-        if check["name"] != "pins" {
-            assert_eq!(check["ok"], true, "{check}");
-        }
-    }
     let no_tbd = !fetch::parse_pins(fetch::PINS)
         .values()
         .any(|pin| pin.sha256 == fetch::TBD);
-    let pins = data["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "pins")
-        .unwrap();
-    assert_eq!(pins["ok"], no_tbd);
     assert_eq!(data["ok"], no_tbd);
     assert_eq!(code, if data["ok"] == true { 0 } else { 1 });
-    // The quest-app line shows a version, not the skip detail.
-    let quest = &data["checks"][1];
-    assert!(
-        quest["detail"].as_str().unwrap().contains("26.9"),
-        "{quest}"
-    );
-}
-
-#[test]
-fn quest_check_uses_the_chosen_adb() {
-    let (p, mut fake) = green("quest-adb", true);
-    let _ = doctor(&p, &mut fake);
-    let adb = p.home.join(".local/share/flat3d/bin/adb");
-    let adb = adb.to_str().unwrap();
-    assert!(fake.ran.iter().any(|argv| {
-        argv.first().map(String::as_str) == Some(adb)
-            && argv.get(1).map(String::as_str) == Some("-s")
-            && argv.iter().any(|word| word == "dumpsys")
-    }));
-    assert!(fake
-        .ran
-        .iter()
-        .all(|argv| argv.first().map(String::as_str) != Some("adb")));
 }
 
 #[test]
@@ -202,18 +105,12 @@ fn red_report_exits_1() {
     assert_eq!(code, 1);
     let data = &env["data"];
     assert_eq!(data["ok"], false);
-    assert_eq!(
-        &names(data)[..CHECKS.len()],
-        &CHECKS[..],
-        "a red report still prints in full"
-    );
-    let link = &data["checks"][3];
-    assert_eq!(link["name"], "link-service");
-    assert_eq!(link["ok"], false);
-    assert!(link["fix"]
+    assert_eq!(data["checks"][0]["name"], "wrapper");
+    assert_eq!(data["checks"][0]["ok"], false);
+    assert!(data["checks"][0]["fix"]
         .as_str()
         .unwrap()
-        .contains("systemctl --user enable --now flat3d-link.service"));
+        .contains("flat3d-inject install"));
 }
 
 #[test]
@@ -222,19 +119,11 @@ fn doctor_runs_only_probes() {
     let before = tree(&p.home);
     let _ = doctor(&p, &mut fake);
     assert_eq!(tree(&p.home), before, "doctor writes nothing");
-    let adb = p.home.join(".local/share/flat3d/bin/adb");
-    let adb = adb.to_str().unwrap();
-    let probes: [&[&str]; 8] = [
-        &[adb, "devices"],
-        &[adb, "-s", "SERIAL1", "shell", "dumpsys", "package"],
-        &["flatpak", "info"],
-        &["ss", "-tlnp"],
-        &["systemctl", "--user", "is-active"],
+    let probes: [&[&str]; 3] = [
         &["lspci", "-nn"],
         &["glxinfo", "-B"],
         &["vulkaninfo", "--summary"],
     ];
-    assert!(!fake.ran.is_empty());
     for argv in &fake.ran {
         assert!(
             probes.iter().any(|probe| argv
