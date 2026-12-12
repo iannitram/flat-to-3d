@@ -6,8 +6,9 @@
 //! Vulkan layer registration. Installation places everything strictly inside two user-owned roots
 //! under `$HOME`:
 //! - `~/.local/bin/`: `flat3d-inject` and `flat3d-run` (`0o755`).
-//! - `~/.local/share/flat3d/`: `recipes/*.recipe` (`0o644`), `systems/*.system` (`0o644`), and an
-//!   additive manifest `installed.txt` tracking every installed file path.
+//! - `~/.local/share/flat3d/`: `recipes/*.recipe` (`0o644`), `displays/*.display` (`0o644`),
+//!   `systems/*.system` (`0o644`), and an additive manifest `installed.txt` tracking every
+//!   installed file path.
 //!
 //! Planning (`install_plan`, `uninstall_plan`) is separated from side effects (`execute`,
 //! `execute_uninstall`) so tests can inspect exact path mappings purely and verify root-containment
@@ -45,7 +46,8 @@ pub struct InstallPlan {
     pub home: String,
     /// Directories to `create_dir_all` before copying files.
     pub dirs: Vec<String>,
-    /// `(source_dir, destination_dir)` pairs for shipped data folders (`recipes/`, `systems/`).
+    /// `(source_dir, destination_dir)` pairs for shipped data folders (`recipes/`, `displays/`,
+    /// `systems/`).
     pub trees: Vec<(String, String)>,
     /// Path to `~/.local/share/flat3d/installed.txt` recording every written file for `uninstall`.
     pub manifest: String,
@@ -71,12 +73,17 @@ pub fn install_plan(home: &str, src_dir: &str) -> InstallPlan {
         dirs: vec![
             bin_dir,
             format!("{home}/.local/share/flat3d/recipes"),
+            format!("{home}/.local/share/flat3d/displays"),
             format!("{home}/.local/share/flat3d/systems"),
         ],
         trees: vec![
             (
                 format!("{src_dir}/recipes"),
                 format!("{home}/.local/share/flat3d/recipes"),
+            ),
+            (
+                format!("{src_dir}/displays"),
+                format!("{home}/.local/share/flat3d/displays"),
             ),
             (
                 format!("{src_dir}/systems"),
@@ -126,8 +133,9 @@ pub fn uninstall_plan(home: &str) -> UninstallPlan {
 ///   `~/.local/bin/` or `~/.local/share/flat3d/` or contains `..`.
 /// - Pre-checks that every binary in `plan.copies` exists as a regular file before creating
 ///   directories, returning `ApiError("io", ...)` with `FIX_MISSING_BINARY` otherwise.
-/// - Filters `recipes/` to `.recipe` files and `systems/` to `.system` files so `README.md` or
-///   editor swap files in a source checkout are never copied into `~/.local/share/flat3d/`.
+/// - Filters `recipes/` to `.recipe` files, `displays/` to `.display` files, and `systems/` to
+///   `.system` files so `README.md` or editor swap files in a source checkout are never copied
+///   into `~/.local/share/flat3d/`.
 /// - If an error occurs midway after some files were already copied, flushes those partial paths
 ///   into `installed.txt` best-effort before returning `Err` so a subsequent `uninstall` can still
 ///   clean everything up cleanly.
@@ -187,6 +195,8 @@ pub fn execute(
             }
             let data_extension = if Path::new(src).ends_with("recipes") {
                 Some("recipe")
+            } else if Path::new(src).ends_with("displays") {
+                Some("display")
             } else if Path::new(src).ends_with("systems") {
                 Some("system")
             } else {
@@ -406,6 +416,7 @@ fn install_roots(home: &str) -> Vec<String> {
 fn created_dirs(home: &str) -> Vec<String> {
     [
         ".local/share/flat3d/recipes",
+        ".local/share/flat3d/displays",
         ".local/share/flat3d/systems",
         ".local/share/flat3d",
         ".local/share",

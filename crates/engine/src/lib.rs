@@ -20,7 +20,8 @@
 //!   (readiness tiers, hex colours, sorting), and [`face`] ([`collection`], [`logs`], [`rows`]).
 //! - **Discovery & Profiles**: [`steam`] (VDF/ACF library discovery and `localconfig.vdf` splice
 //!   cleanup), [`recipes`] (store-keyed `.recipe` parser and validator), [`catalog`] (installed
-//!   games joined with recipes), and [`systems`] (OS/GPU profile matching for `doctor`).
+//!   games joined with recipes), [`glasses`] (stateless `/sys/class/drm` + `.display` glasses
+//!   detector), and [`systems`] (OS/GPU profile matching for `doctor`).
 //! - **Launch & Persistence**: [`wrapper`] (`flat3d-run` execution pipeline), [`injectors`]
 //!   (stereo route handlers and SHA-256-pinned downloads), [`undo`] and [`ini_patch`] (reversible
 //!   game-tree edits), [`launch_options`] (`flat3d-run %command%` composition), [`switches`]
@@ -37,6 +38,7 @@ pub mod epic_user_settings;
 pub mod exec;
 pub mod face;
 pub mod fsx;
+pub mod glasses;
 pub mod ini_patch;
 pub mod injectors;
 pub mod install;

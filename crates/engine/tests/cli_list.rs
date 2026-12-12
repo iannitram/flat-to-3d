@@ -22,6 +22,22 @@ stereo-free: yes\n\
 stereo-safe: yes\n\
 stereo-checked: 2026-10-31\n";
 
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn decode_hex_file(path: &Path) -> Vec<u8> {
+    let hex: String = fs::read_to_string(path)
+        .unwrap()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 fn run(
     paths: &EnginePaths,
     command: Command,
@@ -110,21 +126,69 @@ fn library_of_and_compatdata_follow_the_expected_search_order() {
 }
 
 #[test]
-fn status_reports_glasses_state() {
+fn status_reports_all_three_glasses_states_and_malformed_display_error() {
+    let root = repo_root();
+    let evidence = root.join("docs/notes/evidence/2026-12-06-glasses");
+    let display_text = fs::read_to_string(root.join("displays/xreal-one-pro.display")).unwrap();
+
     let paths = scenes::no_steam("status-glasses");
+    let displays = &paths.display_dirs[0];
+    fs::create_dir_all(displays).unwrap();
+    fs::write(displays.join("xreal-one-pro.display"), &display_text).unwrap();
+
+    // 1. Not connected (missing DRM dir).
     let status = run(&paths, Command::Status).unwrap();
     assert_eq!(status["glasses"], "not-connected");
+
+    // 2. Normal 2D mode from captured hardware evidence.
+    let dp1 = paths.drm_dir.join("card0-DP-1");
+    fs::create_dir_all(&dp1).unwrap();
+    fs::write(dp1.join("status"), "connected\n").unwrap();
+    fs::write(
+        dp1.join("edid"),
+        decode_hex_file(&evidence.join("normal-mode.edid.hex")),
+    )
+    .unwrap();
+    fs::copy(evidence.join("normal-mode.modes.txt"), dp1.join("modes")).unwrap();
+    let status = run(&paths, Command::Status).unwrap();
+    assert_eq!(status["glasses"], "normal");
+    assert!(status["message"].as_str().unwrap().contains("1920x1080"));
+
+    // 3. Full-SBS 3D mode from captured hardware evidence.
+    fs::write(
+        dp1.join("edid"),
+        decode_hex_file(&evidence.join("3d-mode.edid.hex")),
+    )
+    .unwrap();
+    fs::copy(evidence.join("3d-mode.modes.txt"), dp1.join("modes")).unwrap();
+    let status = run(&paths, Command::Status).unwrap();
+    assert_eq!(status["glasses"], "3d");
+    assert!(status["message"].as_str().unwrap().contains("3840x1080"));
+
+    // 4. Malformed .display file returns ApiError("io", ...) naming the file.
+    fs::write(displays.join("broken.display"), "name: Broken\n").unwrap();
+    let err = run(&paths, Command::Status).unwrap_err();
+    assert_eq!(err.code, "io");
+    assert!(
+        err.message.contains("broken.display"),
+        "expected filename in {}",
+        err.message
+    );
 }
 
 #[test]
-fn the_binary_prints_one_parseable_list_json_envelope() {
+fn the_binary_prints_one_parseable_list_and_status_json_envelope() {
+    let root = repo_root();
+    let evidence = root.join("docs/notes/evidence/2026-12-06-glasses");
     let paths = scenes::no_steam("binary-list-json");
     let runtime = paths.state_dir.parent().unwrap();
+
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_flat3d-inject"))
         .args(["list", "--json"])
         .env_clear()
         .env("HOME", &paths.home)
         .env("XDG_RUNTIME_DIR", runtime)
+        .env("FLAT3D_DRM_DIR", &paths.drm_dir)
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -134,6 +198,34 @@ fn the_binary_prints_one_parseable_list_json_envelope() {
     let response: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(response["ok"], true);
     assert_eq!(response["command"], "list");
+
+    let dp1 = paths.drm_dir.join("card0-DP-1");
+    fs::create_dir_all(&dp1).unwrap();
+    fs::write(dp1.join("status"), "connected\n").unwrap();
+    fs::write(
+        dp1.join("edid"),
+        decode_hex_file(&evidence.join("3d-mode.edid.hex")),
+    )
+    .unwrap();
+    fs::copy(evidence.join("3d-mode.modes.txt"), dp1.join("modes")).unwrap();
+
+    let status_out = std::process::Command::new(env!("CARGO_BIN_EXE_flat3d-inject"))
+        .args(["status", "--json"])
+        .env_clear()
+        .env("HOME", &paths.home)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("FLAT3D_SRC_DIR", &root)
+        .env("FLAT3D_DRM_DIR", &paths.drm_dir)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_stdout = String::from_utf8(status_out.stdout).unwrap();
+    let status_lines: Vec<_> = status_stdout.lines().collect();
+    assert_eq!(status_lines.len(), 1);
+    let status_resp: serde_json::Value = serde_json::from_str(status_lines[0]).unwrap();
+    assert_eq!(status_resp["ok"], true);
+    assert_eq!(status_resp["command"], "status");
+    assert_eq!(status_resp["data"]["glasses"], "3d");
 }
 
 fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {

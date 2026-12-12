@@ -12,6 +12,6 @@ The application fetches files for the user's own installation. The repository do
 
 ## Release packages
 
-`build-appimage.sh` packs `flat3d-app`, `flat3d-inject`, `flat3d-run`, `recipes/` and `systems/` into `dist/Flat_to_3D-x86_64.AppImage`. `build-decky.sh` packs the Game Mode QAM frontend, `main.py` shim, `flat3d-inject`, `flat3d-run`, `recipes/` and `systems/` into `dist/flat-to-3d.zip`. No background daemon or root rule is installed.
+`build-appimage.sh` packs `flat3d-app`, `flat3d-inject`, `flat3d-run`, `recipes/`, `displays/` and `systems/` into `dist/Flat_to_3D-x86_64.AppImage`. `build-decky.sh` packs the Game Mode QAM frontend, `main.py` shim, `flat3d-inject`, `flat3d-run`, `recipes/`, `displays/` and `systems/` into `dist/flat-to-3d.zip`. No background daemon or root rule is installed.
 
 Before running `flat3d-inject uninstall`, shut Steam down. Steam rewrites `localconfig.vdf` when it exits and can undo the launch-options cleanup if it is still running.

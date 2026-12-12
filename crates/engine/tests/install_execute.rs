@@ -17,6 +17,8 @@ fn fixture(name: &str, omit: &[&str]) -> (PathBuf, PathBuf, PathBuf) {
         ("flat3d-run", "run"),
         ("recipes/1-a.recipe", "recipe"),
         ("recipes/notes.txt", "notes"),
+        ("displays/xreal-one-pro.display", "display"),
+        ("displays/README.md", "readme"),
         ("systems/steamos.system", "system"),
     ] {
         if omit.contains(&path) {
@@ -56,6 +58,11 @@ fn execute_copies_binaries_and_shipped_data_with_no_commands() {
     assert_eq!(mode(home.join(".local/bin/flat3d-run")), 0o755);
     assert!(home.join(".local/share/flat3d/recipes/1-a.recipe").exists());
     assert!(!home.join(".local/share/flat3d/recipes/notes.txt").exists());
+    assert_eq!(
+        mode(home.join(".local/share/flat3d/displays/xreal-one-pro.display")),
+        0o644
+    );
+    assert!(!home.join(".local/share/flat3d/displays/README.md").exists());
     assert!(home
         .join(".local/share/flat3d/systems/steamos.system")
         .exists());

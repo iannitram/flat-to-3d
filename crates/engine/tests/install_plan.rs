@@ -22,6 +22,32 @@ fn install_copies_the_two_engine_binaries_and_keeps_user_config_out_of_uninstall
             ),
         ]
     );
+    assert_eq!(
+        plan.dirs,
+        vec![
+            "/opt/user-home/.local/bin",
+            "/opt/user-home/.local/share/flat3d/recipes",
+            "/opt/user-home/.local/share/flat3d/displays",
+            "/opt/user-home/.local/share/flat3d/systems",
+        ]
+    );
+    assert_eq!(
+        plan.trees,
+        vec![
+            p(
+                "/opt/f3d/recipes",
+                "/opt/user-home/.local/share/flat3d/recipes"
+            ),
+            p(
+                "/opt/f3d/displays",
+                "/opt/user-home/.local/share/flat3d/displays"
+            ),
+            p(
+                "/opt/f3d/systems",
+                "/opt/user-home/.local/share/flat3d/systems"
+            ),
+        ]
+    );
     for r in uninstall_plan(H).removes {
         assert!(
             !r.contains(".config/flat3d") && !r.contains(".local/state"),

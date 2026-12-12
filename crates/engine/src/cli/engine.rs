@@ -5,14 +5,14 @@
 //!   joins them with validated `recipes/*.recipe` files via [`crate::catalog::catalog`], returning
 //!   a JSON array of [`crate::api::Game`] records consumed by CLI users and Decky (`--json`).
 //!   (Desktop Mode calls [`crate::catalog::catalog`] directly in Rust.)
-//! - **`status`**: reports live Xreal One Pro USB-C DisplayPort Alt Mode state as a
-//!   [`crate::api::StatusReport`] (`"not-connected"`, `"normal"` `1920x1080`, or `"3d"` `3840x1080`
-//!   Full SBS).
+//! - **`status`**: probes `/sys/class/drm` connectors statelessly against `displays/*.display` via
+//!   [`crate::glasses::detect_in_paths`] and returns a [`crate::api::StatusReport`] carrying
+//!   `glasses: "not-connected" | "normal" | "3d"`.
 
 use super::{Command, Ctx};
 use crate::{
     api::{ApiError, StatusReport},
-    catalog,
+    catalog, glasses,
     paths::EnginePaths,
     NotBuilt,
 };
@@ -26,7 +26,7 @@ use crate::{
 pub fn run(cmd: &Command, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
     let value = match cmd {
         Command::List => serde_json::to_value(list(ctx.paths)?),
-        Command::Status => serde_json::to_value(status()),
+        Command::Status => serde_json::to_value(status(ctx.paths)?),
         _ => return Err(NotBuilt("cli::engine::run (WP-01)").into()),
     };
     value.map_err(|error| ApiError::new("command-failed", &error.to_string()))
@@ -37,11 +37,11 @@ fn list(paths: &EnginePaths) -> Result<Vec<crate::api::Game>, ApiError> {
     Ok(catalog::catalog(paths)?.games)
 }
 
-/// Builds the current [`StatusReport`] for Xreal One Pro glasses state (placeholder until `X2`
-/// `#431` wires stateless `/sys/class/drm` connector probing).
-fn status() -> StatusReport {
-    StatusReport {
-        glasses: "not-connected".into(),
-        message: "Glasses state detection lands in X2 (#431).".into(),
-    }
+/// Probes DRM connector sysfs state against `.display` profiles in `paths` and returns the wire
+/// [`StatusReport`], mapping malformed `.display` diagnostics to `ApiError("io", ...)` naming the
+/// offending file.
+fn status(paths: &EnginePaths) -> Result<StatusReport, ApiError> {
+    let report =
+        glasses::detect_in_paths(paths).map_err(|error| ApiError::new("io", &error.to_string()))?;
+    Ok(report.to_status_report())
 }

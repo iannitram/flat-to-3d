@@ -18,6 +18,7 @@ fn from_env_uses_xdg_locations_and_source_recipe_first() {
             ("XDG_DATA_HOME", "/data"),
             ("XDG_CACHE_HOME", "/cache"),
             ("FLAT3D_SRC_DIR", "/src"),
+            ("FLAT3D_DRM_DIR", "/fake/drm"),
         ]),
         1000,
     )
@@ -37,6 +38,21 @@ fn from_env_uses_xdg_locations_and_source_recipe_first() {
             PathBuf::from("/data/flat3d/recipes")
         ]
     );
+    assert_eq!(
+        p.display_dirs,
+        [
+            PathBuf::from("/src/displays"),
+            PathBuf::from("/data/flat3d/displays")
+        ]
+    );
+    assert_eq!(
+        p.system_dirs,
+        [
+            PathBuf::from("/src/systems"),
+            PathBuf::from("/data/flat3d/systems")
+        ]
+    );
+    assert_eq!(p.drm_dir, PathBuf::from("/fake/drm"));
 }
 
 #[test]
@@ -71,4 +87,6 @@ fn accessors_use_the_frozen_paths() {
     assert_eq!(p.env_file(5), PathBuf::from("/d/flat3d/env/5.env"));
     assert_eq!(p.wrapper_bin(), PathBuf::from("/h/.local/bin/flat3d-run"));
     assert_eq!(p.pins(), PathBuf::from("/d/flat3d/pins"));
+    assert_eq!(p.display_dirs, [PathBuf::from("/d/flat3d/displays")]);
+    assert_eq!(p.drm_dir, PathBuf::from("/sys/class/drm"));
 }

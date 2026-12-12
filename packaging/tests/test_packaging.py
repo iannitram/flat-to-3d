@@ -55,6 +55,9 @@ class PackagingTests(unittest.TestCase):
             (root / "LICENSE").write_text("GPL-3.0", encoding="utf-8")
             (root / "recipes").mkdir()
             (root / "recipes" / "2651280-sm2.recipe").write_text("x", encoding="utf-8")
+            (root / "displays").mkdir()
+            (root / "displays" / "xreal-one-pro.display").write_text("x", encoding="utf-8")
+            (root / "displays" / "README.md").write_text("x", encoding="utf-8")
             (root / "systems").mkdir()
             (root / "systems" / "steamos.system").write_text("x", encoding="utf-8")
             bins = Path(tmp) / "bins"
@@ -69,14 +72,23 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn("flat-to-3d/bin/flat3d-inject", names)
                 self.assertIn("flat-to-3d/bin/flat3d-run", names)
                 self.assertIn("flat-to-3d/bin/recipes/2651280-sm2.recipe", names)
+                self.assertIn("flat-to-3d/bin/displays/xreal-one-pro.display", names)
+                self.assertNotIn("flat-to-3d/bin/displays/README.md", names)
                 self.assertIn("flat-to-3d/bin/systems/steamos.system", names)
 
-    def test_appimage_dry_run_lists_expected_payload(self) -> None:
+    def test_appimage_and_decky_dry_run_list_expected_payload(self) -> None:
         res = call("build-appimage.sh", "--dry-run")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("flat3d-app", res.stdout)
         self.assertIn("flat3d-inject", res.stdout)
         self.assertIn("flat3d-run", res.stdout)
+        self.assertIn("usr/displays", res.stdout)
+        self.assertIn("displays/*.display", res.stdout)
+
+        decky_res = call("build-decky.sh", "--dry-run")
+        self.assertEqual(decky_res.returncode, 0, decky_res.stderr)
+        self.assertIn("bin/displays", decky_res.stdout)
+        self.assertIn("displays/*.display", decky_res.stdout)
 
 
 if __name__ == "__main__":
