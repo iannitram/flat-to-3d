@@ -17,6 +17,7 @@ fn setup(name: &str, existing: &[(&str, &str)]) -> (PathBuf, PathBuf) {
         ("flat3d-inject", "inject"),
         ("flat3d-run", "run"),
         ("recipes/1-a.recipe", "recipe"),
+        ("displays/xreal-one-pro.display", "display"),
         ("systems/steamos.system", "system"),
     ] {
         let file = src.join(path);
@@ -53,6 +54,9 @@ fn round_trip(home: &Path, src: &Path) {
     let p = install::install_plan(home.to_str().unwrap(), src.to_str().unwrap());
     install::execute(&p, &mut FakeRunner::new()).unwrap();
     assert!(home.join(".local/bin/flat3d-inject").exists());
+    assert!(home
+        .join(".local/share/flat3d/displays/xreal-one-pro.display")
+        .exists());
     let u = install::uninstall_plan(home.to_str().unwrap());
     install::execute_uninstall(&u, &mut FakeRunner::new()).unwrap();
 }

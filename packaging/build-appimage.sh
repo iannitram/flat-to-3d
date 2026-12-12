@@ -32,13 +32,14 @@ if [ "$DRY" = 1 ]; then
   if [ "$SKIP_BUILD" = 0 ]; then
     printf '+ cargo build --release --locked -p flat3d-inject -p flat3d-app --manifest-path %s/Cargo.toml\n' "$ROOT"
   fi
-  printf "+ mkdir -p \$tmp/AppDir/usr/bin \$tmp/AppDir/usr/recipes \$tmp/AppDir/usr/systems\n"
+  printf "+ mkdir -p \$tmp/AppDir/usr/bin \$tmp/AppDir/usr/recipes \$tmp/AppDir/usr/displays \$tmp/AppDir/usr/systems\n"
   printf "+ cp %s/flat3d-app \$tmp/AppDir/usr/bin/flat3d-app\n" "$BIN_DIR"
   for name in "${PAYLOAD_BIN[@]}"; do
     printf "+ cp %s/%s \$tmp/AppDir/usr/bin/%s\n" "$BIN_DIR" "$name" "$name"
     printf "+ ln -s bin/%s \$tmp/AppDir/usr/%s\n" "$name" "$name"
   done
   printf "+ shopt -s nullglob; cp %s/recipes/*.recipe \$tmp/AppDir/usr/recipes/\n" "$ROOT"
+  printf "+ cp %s/displays/*.display \$tmp/AppDir/usr/displays/\n" "$ROOT"
   printf "+ cp %s/systems/*.system \$tmp/AppDir/usr/systems/\n" "$ROOT"
   for name in AppRun flat3d.desktop flat3d.svg; do
     printf "+ cp %s/packaging/%s \$tmp/AppDir/%s\n" "$ROOT" "$name" "$name"
@@ -62,7 +63,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/flat3d-appimage.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 appdir="$tmp/AppDir"
 case $OUT in /*) out_abs=$OUT ;; *) out_abs="$PWD/$OUT" ;; esac
-run mkdir -p "$appdir/usr/bin" "$appdir/usr/recipes" "$appdir/usr/systems"
+run mkdir -p "$appdir/usr/bin" "$appdir/usr/recipes" "$appdir/usr/displays" "$appdir/usr/systems"
 run cp "$BIN_DIR/flat3d-app" "$appdir/usr/bin/flat3d-app"
 for name in "${PAYLOAD_BIN[@]}"; do
   run cp "$BIN_DIR/$name" "$appdir/usr/bin/$name"
@@ -71,6 +72,8 @@ done
 shopt -s nullglob
 recipes=("$ROOT"/recipes/*.recipe)
 if ((${#recipes[@]})); then run cp "${recipes[@]}" "$appdir/usr/recipes/"; fi
+displays=("$ROOT"/displays/*.display)
+if ((${#displays[@]})); then run cp "${displays[@]}" "$appdir/usr/displays/"; fi
 systems=("$ROOT"/systems/*.system)
 if ((${#systems[@]})); then run cp "${systems[@]}" "$appdir/usr/systems/"; fi
 run chmod 755 "$appdir/usr/bin/flat3d-app" "$appdir/usr/bin/"flat3d-*

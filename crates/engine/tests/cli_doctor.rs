@@ -9,7 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const CHECKS: [&str; 4] = ["wrapper", "steam", "pins", "injector"];
+const CHECKS: [&str; 5] = ["wrapper", "steam", "pins", "injector", "glasses"];
 
 fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|s| (*s).to_string()).collect()
@@ -17,9 +17,17 @@ fn args(words: &[&str]) -> Vec<String> {
 
 fn paths(case: &str) -> EnginePaths {
     let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-doctor-{case}"));
+    let drm = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-doctor-drm-{case}"));
     let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&drm);
     fs::create_dir_all(&home).unwrap();
-    let env = BTreeMap::from([("HOME".to_string(), home.to_string_lossy().into_owned())]);
+    let env = BTreeMap::from([
+        ("HOME".to_string(), home.to_string_lossy().into_owned()),
+        (
+            "FLAT3D_DRM_DIR".to_string(),
+            drm.to_string_lossy().into_owned(),
+        ),
+    ]);
     EnginePaths::from_env(&env, 1000).unwrap()
 }
 
@@ -60,6 +68,27 @@ fn names(data: &serde_json::Value) -> Vec<&str> {
         .unwrap()
         .iter()
         .map(|c| c["name"].as_str().unwrap())
+        .collect()
+}
+
+fn find_check<'a>(data: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    data["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("missing check {name} in {data}"))
+}
+
+fn decode_hex_file(path: &Path) -> Vec<u8> {
+    let hex: String = fs::read_to_string(path)
+        .unwrap()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect()
 }
 
@@ -134,4 +163,89 @@ fn doctor_runs_only_probes() {
             "not a probe: {argv:?}"
         );
     }
+}
+
+#[test]
+fn doctor_reports_glasses_states_advisories_and_malformed_display_errors() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let evidence = repo.join("docs/notes/evidence/2026-12-06-glasses");
+    let shipped = fs::read_to_string(repo.join("displays/xreal-one-pro.display")).unwrap();
+
+    let (p, mut fake) = green("glasses-advisories", true);
+    let displays = p.data.join("displays");
+    fs::create_dir_all(&displays).unwrap();
+    fs::write(displays.join("xreal-one-pro.display"), &shipped).unwrap();
+
+    // 1. NotConnected is ok: true with no glasses-* advisories.
+    let (_code, env) = doctor(&p, &mut fake);
+    let data = &env["data"];
+    let glasses_check = find_check(data, "glasses");
+    assert_eq!(glasses_check["ok"], true);
+    assert!(glasses_check["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no supported glasses connected"));
+    assert!(!names(data).iter().any(|n| n.starts_with("glasses-")));
+
+    // 2. Normal mode is ok: true and emits glasses-<problem_id> advisory rows.
+    let dp1 = p.drm_dir.join("card0-DP-1");
+    fs::create_dir_all(&dp1).unwrap();
+    fs::write(dp1.join("status"), "connected\n").unwrap();
+    fs::write(
+        dp1.join("edid"),
+        decode_hex_file(&evidence.join("normal-mode.edid.hex")),
+    )
+    .unwrap();
+    fs::copy(evidence.join("normal-mode.modes.txt"), dp1.join("modes")).unwrap();
+
+    let (_code, env) = doctor(&p, &mut fake);
+    let data = &env["data"];
+    let glasses_check = find_check(data, "glasses");
+    assert_eq!(glasses_check["ok"], true);
+    assert!(glasses_check["detail"]
+        .as_str()
+        .unwrap()
+        .contains("normal mode (1920x1080)"));
+    let half_sbs = find_check(data, "glasses-half-sbs-edid-ambiguous");
+    assert_eq!(half_sbs["ok"], true);
+    assert!(half_sbs["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("worked around:"));
+    let kde_scale = find_check(data, "glasses-kde-x11-scale-125");
+    assert_eq!(kde_scale["ok"], true);
+    assert!(kde_scale["detail"].as_str().unwrap().starts_with("open:"));
+
+    // 3. 3D mode is ok: true and reports 3840x1080 @ 60 Hz.
+    fs::write(
+        dp1.join("edid"),
+        decode_hex_file(&evidence.join("3d-mode.edid.hex")),
+    )
+    .unwrap();
+    fs::copy(evidence.join("3d-mode.modes.txt"), dp1.join("modes")).unwrap();
+    let (_code, env) = doctor(&p, &mut fake);
+    let data = &env["data"];
+    let glasses_check = find_check(data, "glasses");
+    assert_eq!(glasses_check["ok"], true);
+    assert!(glasses_check["detail"]
+        .as_str()
+        .unwrap()
+        .contains("3D mode (3840x1080 @ 60 Hz)"));
+
+    // 4. Malformed .display file turns the glasses check red (ok: false, exit 1).
+    fs::write(displays.join("bad.display"), "name: Missing Keys\n").unwrap();
+    let (code, env) = doctor(&p, &mut fake);
+    assert_eq!(code, 1);
+    let data = &env["data"];
+    assert_eq!(data["ok"], false);
+    let glasses_check = find_check(data, "glasses");
+    assert_eq!(glasses_check["ok"], false);
+    assert!(glasses_check["detail"]
+        .as_str()
+        .unwrap()
+        .contains("bad.display"));
+    assert_eq!(
+        glasses_check["fix"],
+        "fix the display file named in the message"
+    );
 }

@@ -12,10 +12,13 @@
 //!    digest rather than [`fetch::TBD`], fixable via `packaging/pin.sh <key>`.
 //! 4. `"injector"`: cross-built Windows helper `~/.local/share/flat3d/bin/flat3d-uevr-inject.exe`
 //!    is present, fixable via `tools/build-win.sh --install`.
-//! 5. `"system"` & `"system-<problem_id>"`: matches `/etc/os-release` and GPU identity against
-//!    `systems/*.system`. Matched profiles and their `known-problem` entries always carry
-//!    `ok: true` (advisory information, never a failure); only a syntactically broken `.system`
-//!    file produces `ok: false`.
+//! 5. `"glasses"` & `"glasses-<problem_id>"`: probes `/sys/class/drm` connectors against
+//!    `displays/*.display`. All three connection states (`NotConnected`, `Normal`, `ThreeD`) and
+//!    any matched display profile's `known-problem` advisories carry `ok: true` (informational,
+//!    never a failure); only a syntactically malformed `.display` file produces `ok: false`.
+//! 6. `"system"` & `"system-<problem_id>"`: matches `/etc/os-release` and GPU identity against
+//!    `systems/*.system`. Matched profiles and their `known-problem` entries carry `ok: true`;
+//!    only a syntactically broken `.system` file produces `ok: false`.
 //!
 //! When any check has `ok: false`, `DoctorReport.ok` becomes `false` and [`super::ok_exit`] causes
 //! `flat3d-inject doctor` (including `--json`) to exit with status `1` so shell scripts and CI
@@ -25,6 +28,7 @@ use super::{Ctx, DoctorCommand};
 use crate::{
     api::{ApiError, DoctorCheck, DoctorReport},
     exec::CommandRunner,
+    glasses,
     injectors::fetch::{self, Pin},
     paths::EnginePaths,
     steam::DEFAULT_STEAM_ROOT,
@@ -60,7 +64,7 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Evaluates all five host readiness categories in deterministic order and aggregates them into a
+/// Evaluates all six host readiness categories in deterministic order and aggregates them into a
 /// [`DoctorReport`] without mutating any files on disk.
 fn doctor(
     p: &EnginePaths,
@@ -115,7 +119,38 @@ fn doctor(
         "tools/build-win.sh --install",
     ));
 
-    // 5. The shipped system profile and its known problems.
+    // 5. Stereoscopic glasses state and matched display profile advisories.
+    match glasses::detect_in_paths(p) {
+        Ok(report) => {
+            checks.push(check("glasses", true, report.detail, ""));
+            if let Some(profile) = &report.profile {
+                for problem in &profile.problems {
+                    let status = if problem.is_open() {
+                        "open"
+                    } else {
+                        "worked around"
+                    };
+                    checks.push(check(
+                        &format!("glasses-{}", problem.id),
+                        true,
+                        format!(
+                            "{status}: {}; workaround: {}",
+                            problem.summary, problem.workaround
+                        ),
+                        "",
+                    ));
+                }
+            }
+        }
+        Err(error) => checks.push(check(
+            "glasses",
+            false,
+            error.to_string(),
+            "fix the display file named in the message",
+        )),
+    }
+
+    // 6. The shipped system profile and its known problems.
     let facts = systems::detect(&p.os_release, r);
     match systems::find_system(&p.system_dirs, &facts) {
         Ok(Some(profile)) => {

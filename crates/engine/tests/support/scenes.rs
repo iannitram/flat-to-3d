@@ -23,20 +23,24 @@ fn fresh(case: &str) -> (PathBuf, PathBuf, PathBuf) {
     (root, home, rt)
 }
 
-fn paths(home: &Path, rt: &Path) -> EnginePaths {
+fn paths(root: &Path, home: &Path, rt: &Path) -> EnginePaths {
     let env = BTreeMap::from([
         ("HOME".to_string(), home.to_string_lossy().into_owned()),
         (
             "XDG_RUNTIME_DIR".to_string(),
             rt.to_string_lossy().into_owned(),
         ),
+        (
+            "FLAT3D_DRM_DIR".to_string(),
+            root.join("drm").to_string_lossy().into_owned(),
+        ),
     ]);
     EnginePaths::from_env(&env, 1000).unwrap()
 }
 
 pub fn no_steam(case: &str) -> EnginePaths {
-    let (_root, home, rt) = fresh(case);
-    paths(&home, &rt)
+    let (root, home, rt) = fresh(case);
+    paths(&root, &home, &rt)
 }
 
 fn two_libs(case: &str, old_vdf: bool) -> EnginePaths {
@@ -62,7 +66,7 @@ fn two_libs(case: &str, old_vdf: bool) -> EnginePaths {
         )
     };
     fs::write(steam.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
-    paths(&home, &rt)
+    paths(&root, &home, &rt)
 }
 
 pub fn two_libs_new_vdf(case: &str) -> EnginePaths {

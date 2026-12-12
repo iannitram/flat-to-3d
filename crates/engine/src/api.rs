@@ -5,8 +5,8 @@
 //! Every structured payload crossing out of `flat3d_inject` is defined in this module so the
 //! engine maintains a single strongly typed schema:
 //! - **Desktop Mode (`crates/app`, `iced` GUI)** imports these Rust structs directly (for example
-//!   [`Game`], [`GameRow`], [`DoctorReport`], [`UndoResult`], and [`ApiError`]) and renders them
-//!   in native views without JSON serialization overhead.
+//!   [`GlassesState`], [`Game`], [`GameRow`], [`DoctorReport`], [`UndoResult`], and [`ApiError`])
+//!   and renders them in native views without JSON serialization overhead.
 //! - **Game Mode (`decky/` QAM plugin)** invokes `flat3d-inject <command> --json` via
 //!   `decky/main.py`. [`crate::cli::render`] wraps the command's return value or [`ApiError`] in
 //!   [`Response<T>`] and serializes it with `serde_json::to_string` as **one single-line JSON
@@ -100,15 +100,45 @@ impl From<&crate::recipes::Recipe> for Recipe {
     }
 }
 
+/// Three-state display connection and mode classification for stereoscopic glasses (`#431`, M35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassesState {
+    /// No supported stereoscopic glasses detected on any connected DRM connector.
+    #[serde(rename = "not-connected")]
+    NotConnected,
+    /// Glasses connected in standard 2D single-eye mode (for example `1920x1080` at 60/90/120 Hz).
+    #[serde(rename = "normal")]
+    Normal,
+    /// Glasses connected and switched to Full-SBS 3D mode (`3840x1080` at 60 Hz).
+    #[serde(rename = "3d")]
+    ThreeD,
+}
+
+impl GlassesState {
+    /// Canonical JSON/CLI wire token (`"not-connected"`, `"normal"`, or `"3d"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotConnected => "not-connected",
+            Self::Normal => "normal",
+            Self::ThreeD => "3d",
+        }
+    }
+
+    /// Returns `true` iff the glasses are connected in Full-SBS 3D mode (`Self::ThreeD`).
+    pub fn is_3d(self) -> bool {
+        matches!(self, Self::ThreeD)
+    }
+}
+
 /// Live Xreal One Pro display-mode report returned by `flat3d-inject status`.
 ///
-/// Summarizes whether the glasses are disconnected, connected in standard `1920x1080` 2D mode
-/// (`"normal"`), or switched into `3840x1080` @ 60 Hz Full-SBS stereo mode (`"3d"`), alongside a
-/// human-readable status line for Desktop Mode and Decky headers.
+/// Summarizes whether the glasses are disconnected (`"not-connected"`), connected in standard
+/// `1920x1080` 2D mode (`"normal"`), or switched into `3840x1080` @ 60 Hz Full-SBS stereo mode
+/// (`"3d"`), alongside a human-readable status line for Desktop Mode and Decky headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusReport {
-    /// Machine-readable display state token (`"not-connected"`, `"normal"`, `"3d"`, or
-    /// `"unknown"` prior to DRM probing).
+    /// Machine-readable display state token (`"not-connected"`, `"normal"`, or `"3d"`), matching
+    /// [`GlassesState::as_str`].
     pub glasses: String,
     /// Human-readable description of the current glasses state shown in CLI text output and UI
     /// banners.
@@ -197,18 +227,18 @@ pub struct LogLines {
 /// Result of a single readiness probe inside [`DoctorReport`] (`flat3d-inject doctor`).
 ///
 /// When `ok` is `false`, `fix` carries an actionable shell command or concrete operator step;
-/// advisory checks (such as matched `.system` hardware notes) keep `ok: true` with an empty `fix`
-/// so known OS quirks are surfaced without turning the overall report red.
+/// advisory checks (such as matched `.system` or `.display` hardware notes) keep `ok: true` with
+/// an empty `fix` so known quirks are surfaced without turning the overall report red.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorCheck {
-    /// Stable probe identifier (for example `"home"`, `"wrapper"`, `"recipes"`, `"pins"`, or
-    /// `"system"`).
+    /// Stable probe identifier (for example `"wrapper"`, `"steam"`, `"pins"`, `"injector"`,
+    /// `"glasses"`, or `"system"`).
     pub name: String,
     /// `true` if this check passed (or is purely informational); `false` if operator action is
     /// required.
     pub ok: bool,
-    /// Human-readable observation (resolved path, recipe count, matched `.system` note, or failure
-    /// symptom).
+    /// Human-readable observation (resolved path, recipe count, glasses mode, matched `.system`
+    /// note, or failure symptom).
     pub detail: String,
     /// Runnable command or step to resolve a failing check, or `""` when `ok` is `true`.
     pub fix: String,
