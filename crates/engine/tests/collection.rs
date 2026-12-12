@@ -1,4 +1,5 @@
-//! Tests for the `"3D Ready"` set (`three_d_ready_appids`) and collection diff (`#432`, M30).
+//! Tests for the `"3D Ready"` set (`three_d_ready_appids`) and collection diff (`#432`, `#433`,
+//! `#434`, M30).
 
 use flat3d_inject::api::Game;
 use flat3d_inject::collection::{
@@ -18,14 +19,15 @@ fn g(appid: u32, status: &str, has_recipe: bool) -> Game {
     }
 }
 
-fn r(appid: u32, status: &str, route: &str, safe: &str) -> (StoreKey, Recipe) {
+fn r(appid: u32, status: &str, route_id: Option<&str>, safe: &str) -> (StoreKey, Recipe) {
     (
         StoreKey::Steam(appid),
         Recipe {
             appid,
             name: format!("G{appid}"),
             status: status.into(),
-            route: route.into(),
+            route_id: route_id.map(str::to_string),
+            route: "uevr".into(),
             engine: "custom".into(),
             api: "dx12".into(),
             mod_url: "none".into(),
@@ -60,16 +62,16 @@ fn only_injectable_works_now_games_with_switch_on_count_sorted() {
         g(60, "build", true),
         g(70, "works-now", false),
         g(80, "works-now", true), // unsafe
-        g(90, "works-now", true), // no route
+        g(90, "works-now", true), // no route (even though stereo-route is "uevr")
     ];
     let recipes = BTreeMap::from([
-        r(30, "works-now", "geo-11", "yes"),
-        r(10, "works-now", "uevr", "yes"),
-        r(20, "likely", "uevr", "yes"),
-        r(50, "not-safe", "uevr", "no"),
-        r(60, "build", "build: port", "yes"),
-        r(80, "works-now", "uevr", "no"),
-        r(90, "works-now", "none", "yes"),
+        r(30, "works-now", Some("geo11"), "yes"),
+        r(10, "works-now", Some("uevr"), "yes"),
+        r(20, "likely", Some("uevr"), "yes"),
+        r(50, "not-safe", Some("uevr"), "no"),
+        r(60, "build", None, "yes"),
+        r(80, "works-now", Some("uevr"), "no"),
+        r(90, "works-now", None, "yes"),
     ]);
     assert_eq!(
         three_d_ready_appids(&games, &recipes, &settings(&[])),
@@ -85,7 +87,7 @@ fn only_injectable_works_now_games_with_switch_on_count_sorted() {
 
 #[test]
 fn no_repeats_and_an_empty_list() {
-    let recipes = BTreeMap::from([r(5, "works-now", "uevr", "yes")]);
+    let recipes = BTreeMap::from([r(5, "works-now", Some("uevr"), "yes")]);
     assert_eq!(
         three_d_ready_appids(
             &[g(5, "works-now", true), g(5, "works-now", true)],

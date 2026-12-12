@@ -1,5 +1,8 @@
+//! Seed `.recipe` fixture contract tests verifying `route:` identifiers, setting schemas, and
+//! `packaging/pins` references (`#433`, `#434`).
+
 use flat3d_inject::injectors::fetch::{self, FetchError, Pin};
-use flat3d_inject::injectors::{check_injectable, route_of, Route};
+use flat3d_inject::injectors::{check_injectable, find_route};
 use flat3d_inject::recipes::{check_route_settings, load_recipes, route_settings, RouteSettings};
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,24 +16,11 @@ fn seeds() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recipe-seeds")
 }
 
-fn pin_refs(route: Route, settings: &RouteSettings) -> Vec<String> {
-    let mut refs = Vec::new();
-    match route {
-        Route::Uevr => {
-            refs.push("uevr".to_string());
-            if let Some(profile) = settings.get("uevr-profile") {
-                refs.push(profile.clone());
-            }
-        }
-        Route::Geo11 => {
-            refs.push("geo11".to_string());
-            if let Some(fix) = settings.get("geo11-fix") {
-                refs.push(fix.clone());
-            }
-        }
-        Route::Aw2 | Route::Port | Route::NoRoute => {}
-    }
-    refs
+fn pin_refs(route_id: Option<&str>, settings: &RouteSettings) -> Vec<String> {
+    route_id
+        .and_then(find_route)
+        .map(|handler| handler.pins_to_fetch(settings))
+        .unwrap_or_default()
 }
 
 fn missing_pins(refs: &[String], pins: &BTreeMap<String, Pin>) -> Vec<String> {
@@ -40,12 +30,13 @@ fn missing_pins(refs: &[String], pins: &BTreeMap<String, Pin>) -> Vec<String> {
         .collect()
 }
 
-fn pin_setting(route: Route, settings: &RouteSettings, pin: &str) -> &'static str {
-    match route {
-        Route::Uevr if settings.get("uevr-profile").is_some_and(|key| key == pin) => "uevr-profile",
-        Route::Geo11 if settings.get("geo11-fix").is_some_and(|key| key == pin) => "geo11-fix",
-        Route::Uevr | Route::Geo11 => "stereo-route",
-        Route::Aw2 | Route::Port | Route::NoRoute => "stereo-route",
+fn pin_setting(route_id: Option<&str>, settings: &RouteSettings, pin: &str) -> &'static str {
+    match route_id {
+        Some("uevr") if settings.get("uevr-profile").is_some_and(|key| key == pin) => {
+            "uevr-profile"
+        }
+        Some("geo11") if settings.get("geo11-fix").is_some_and(|key| key == pin) => "geo11-fix",
+        _ => "route",
     }
 }
 
@@ -88,20 +79,20 @@ fn no_seed_is_works_now() {
 fn each_seed_names_its_route() {
     let loaded = load_recipes(&seeds()).expect("recipe-seeds/*.recipe: fix invalid seed recipes");
     let expected = [
-        (2075800, Route::Uevr),
-        (502500, Route::Uevr),
-        (1608230, Route::Geo11),
-        (870780, Route::Geo11),
-        (2651280, Route::Port),
+        (2075800, Some("uevr")),
+        (502500, Some("uevr")),
+        (1608230, Some("geo11")),
+        (870780, Some("geo11")),
+        (2651280, None),
     ];
     for (appid, route) in expected {
         let recipe = loaded.get(&appid).unwrap_or_else(|| {
             panic!("recipe-seeds/{appid}-*.recipe: seed is missing; add the assigned fixture")
         });
         assert_eq!(
-            route_of(&recipe.route),
+            recipe.route_id.as_deref(),
             route,
-            "recipe-seeds/{appid}-*.recipe: stereo-route names the wrong route; fix the seed route"
+            "recipe-seeds/{appid}-*.recipe: route key names the wrong route; fix the seed route"
         );
     }
 }
@@ -126,7 +117,7 @@ fn route_keys_pass_the_frozen_check() {
             panic!("{}: cannot read seed: {error}; fix fixture", path.display())
         });
         let settings = route_settings(&text);
-        if let Err(error) = check_route_settings(&recipe.route, &settings) {
+        if let Err(error) = check_route_settings(recipe.route_id.as_deref(), &settings) {
             panic!(
                 "{}: {error}; fix the route key in the seed",
                 path.file_name().unwrap().to_string_lossy()
@@ -155,10 +146,10 @@ fn pin_refs_name_real_pins() {
         let file = path.file_name().unwrap().to_string_lossy();
         let text = fs::read_to_string(&path).unwrap();
         let settings = route_settings(&text);
-        let refs = pin_refs(route_of(&recipe.route), &settings);
+        let refs = pin_refs(recipe.route_id.as_deref(), &settings);
         let missing = missing_pins(&refs, &pins);
         if let Some(key) = missing.first() {
-            let setting = pin_setting(route_of(&recipe.route), &settings, key);
+            let setting = pin_setting(recipe.route_id.as_deref(), &settings, key);
             panic!("{file}: {setting} names pin {key}, which packaging/pins does not hold as a fetch:auto key; fix the key or add the pin (WP-02)");
         }
         for key in &refs {
@@ -185,7 +176,7 @@ fn an_unknown_pin_is_refused() {
     let settings = route_settings("uevr-exe: X\nuevr-profile: no-such-pin");
     let pins = fetch::parse_pins(fetch::PINS);
     assert_eq!(
-        missing_pins(&pin_refs(Route::Uevr, &settings), &pins),
+        missing_pins(&pin_refs(Some("uevr"), &settings), &pins),
         vec!["no-such-pin"],
         "recipe-seeds/2075800-star-wars-zero-company.recipe: unknown pin probe must find no-such-pin; fix pin lookup"
     );

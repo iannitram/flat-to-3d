@@ -8,6 +8,7 @@ fn sm2_recipe() -> flat3d_inject::recipes::Recipe {
         appid: 2651280,
         name: "Marvel's Spider-Man 2".into(),
         status: "works-now".into(),
+        route_id: None,
         route: "build: port spidy stereo screen".into(),
         engine: "custom".into(),
         api: "dx12".into(),

@@ -1,8 +1,8 @@
-//! Table-driven and cross-caller contract tests for `launch_decision` (`#432`, A1 / X3).
+//! Table-driven and cross-caller contract tests for `launch_decision` (`#432`, `#433`, `#434`).
 
 use flat3d_inject::api::{Game, GlassesState};
 use flat3d_inject::collection::three_d_ready_appids;
-use flat3d_inject::injectors::{check_injectable, Route, RouteEnv};
+use flat3d_inject::injectors::{check_injectable, RouteEnv};
 use flat3d_inject::launch_decision::{decide, FlatReason, LaunchDecision, DECISION_FLAT_CODES};
 use flat3d_inject::recipes::{Recipe, StoreKey};
 use flat3d_inject::rows::{flat_reason, game_rows};
@@ -12,12 +12,20 @@ use flat3d_inject::wrapper::{plan, prepare_with_route, record_text, FLAT_REASONS
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Helper constructing a synthetic [`Recipe`] for decision-table cases.
-fn mk_recipe(appid: u32, name: &str, route: &str, status: &str, safe: &str) -> Recipe {
+fn mk_recipe(
+    appid: u32,
+    name: &str,
+    route_id: Option<&str>,
+    stereo_route: &str,
+    status: &str,
+    safe: &str,
+) -> Recipe {
     Recipe {
         appid,
         name: name.into(),
         status: status.into(),
-        route: route.into(),
+        route_id: route_id.map(str::to_string),
+        route: stereo_route.into(),
         engine: "UE5".into(),
         api: "dx12".into(),
         mod_url: "none".into(),
@@ -56,27 +64,43 @@ fn glasses_state_wire_tokens_and_predicates() {
 
 #[test]
 fn decision_table_covers_all_flat_and_3d_cases() {
-    let uevr_ok = mk_recipe(10, "Ace Combat 7", "UEVR", "works-now", "yes");
-    let geo11_ok = mk_recipe(20, "Control", "geo-11", "works-now", "yes");
-    let aw2_ok = mk_recipe(30, "Alan Wake 2", "aw2 alternate-eye", "works-now", "yes");
-    let port_ok = mk_recipe(
-        40,
-        "Marvel's Spider-Man 2",
-        "build: port spidy stereo screen",
+    let uevr_ok = mk_recipe(10, "Ace Combat 7", Some("uevr"), "UEVR", "works-now", "yes");
+    let geo11_ok = mk_recipe(20, "Control", Some("geo11"), "geo-11", "works-now", "yes");
+    let aw2_ok = mk_recipe(
+        30,
+        "Alan Wake 2",
+        Some("aw2"),
+        "aw2 alternate-eye",
         "works-now",
         "yes",
     );
-    let unsafe_rec = mk_recipe(50, "Online Shooter", "uevr", "works-now", "no");
+    let unsafe_rec = mk_recipe(
+        50,
+        "Online Shooter",
+        Some("uevr"),
+        "uevr",
+        "works-now",
+        "no",
+    );
     let build_rec = mk_recipe(
         60,
         "DEATH STRANDING 2",
+        None,
         "build: decima hook",
         "build",
         "yes",
     );
-    let likely_rec = mk_recipe(70, "Likely Game", "geo-11", "likely", "yes");
-    let no_route_rec = mk_recipe(80, "Routeless Game", "none", "works-now", "yes");
-    let unknown_route_rec = mk_recipe(81, "Unknown Route", "reshade depth3d", "works-now", "yes");
+    let likely_rec = mk_recipe(70, "Likely Game", Some("geo11"), "geo-11", "likely", "yes");
+    // Even if `stereo-route` says `"uevr"`, missing `route:` (`route_id: None`) is never 3D.
+    let no_route_rec = mk_recipe(80, "Routeless Game", None, "uevr", "works-now", "yes");
+    let unknown_route_rec = mk_recipe(
+        81,
+        "Unknown Route",
+        Some("reshade"),
+        "uevr",
+        "works-now",
+        "yes",
+    );
 
     struct Case<'a> {
         label: &'static str,
@@ -177,7 +201,7 @@ fn decision_table_covers_all_flat_and_3d_cases() {
             expected_code: Some("not-works-now"),
             expected_ui: Some("Status is Likely"),
         },
-        // 6a. None route
+        // 6a. Missing route key (stereo-route ignored)
         Case {
             label: "recipe-route-none",
             glasses: GlassesState::ThreeD,
@@ -191,7 +215,7 @@ fn decision_table_covers_all_flat_and_3d_cases() {
             expected_code: Some("no-route"),
             expected_ui: Some("No stereo route"),
         },
-        // 6b. Unknown route
+        // 6b. Unknown route id
         Case {
             label: "recipe-route-unknown",
             glasses: GlassesState::NotConnected,
@@ -199,51 +223,45 @@ fn decision_table_covers_all_flat_and_3d_cases() {
             recipe: Some(&unknown_route_rec),
             expected: LaunchDecision::Flat {
                 reason: FlatReason::NoRoute {
-                    route: "reshade depth3d".into(),
+                    route: "reshade".into(),
                 },
             },
             expected_code: Some("no-route"),
             expected_ui: Some("No stereo route"),
         },
-        // 7a. ThreeD with Route::Uevr
+        // 7a. ThreeD with route "uevr"
         Case {
             label: "3d-uevr",
             glasses: GlassesState::ThreeD,
             switch_on: true,
             recipe: Some(&uevr_ok),
-            expected: LaunchDecision::ThreeD { route: Route::Uevr },
+            expected: LaunchDecision::ThreeD {
+                route: "uevr".into(),
+            },
             expected_code: None,
             expected_ui: None,
         },
-        // 7b. ThreeD with Route::Geo11
+        // 7b. ThreeD with route "geo11"
         Case {
             label: "3d-geo11",
             glasses: GlassesState::ThreeD,
             switch_on: true,
             recipe: Some(&geo11_ok),
             expected: LaunchDecision::ThreeD {
-                route: Route::Geo11,
+                route: "geo11".into(),
             },
             expected_code: None,
             expected_ui: None,
         },
-        // 7c. ThreeD with Route::Aw2
+        // 7c. ThreeD with route "aw2"
         Case {
             label: "3d-aw2",
             glasses: GlassesState::ThreeD,
             switch_on: true,
             recipe: Some(&aw2_ok),
-            expected: LaunchDecision::ThreeD { route: Route::Aw2 },
-            expected_code: None,
-            expected_ui: None,
-        },
-        // 7d. ThreeD with Route::Port
-        Case {
-            label: "3d-port",
-            glasses: GlassesState::ThreeD,
-            switch_on: true,
-            recipe: Some(&port_ok),
-            expected: LaunchDecision::ThreeD { route: Route::Port },
+            expected: LaunchDecision::ThreeD {
+                route: "aw2".into(),
+            },
             expected_code: None,
             expected_ui: None,
         },
@@ -294,11 +312,25 @@ fn decision_table_covers_all_flat_and_3d_cases() {
 
 #[test]
 fn wrapper_rows_inject_and_collection_all_agree_on_unified_decision() {
-    let r_on = mk_recipe(100, "Ready On", "uevr", "works-now", "yes");
-    let r_off = mk_recipe(101, "Ready Switch Off", "geo-11", "works-now", "yes");
-    let r_unsafe = mk_recipe(102, "Unsafe Game", "uevr", "works-now", "offline");
-    let r_build = mk_recipe(103, "Build Game", "build: port", "build", "yes");
-    let r_noroute = mk_recipe(104, "No Route Game", "none", "works-now", "yes");
+    let r_on = mk_recipe(100, "Ready On", Some("uevr"), "uevr", "works-now", "yes");
+    let r_off = mk_recipe(
+        101,
+        "Ready Switch Off",
+        Some("geo11"),
+        "geo-11",
+        "works-now",
+        "yes",
+    );
+    let r_unsafe = mk_recipe(
+        102,
+        "Unsafe Game",
+        Some("uevr"),
+        "uevr",
+        "works-now",
+        "offline",
+    );
+    let r_build = mk_recipe(103, "Build Game", None, "build: port", "build", "yes");
+    let r_noroute = mk_recipe(104, "No Route Game", None, "uevr", "works-now", "yes");
 
     let recipes = BTreeMap::from([
         (StoreKey::Steam(100), r_on.clone()),
@@ -424,7 +456,7 @@ fn wrapper_rows_inject_and_collection_all_agree_on_unified_decision() {
 #[test]
 fn wrapper_io_fallback_reasons_map_to_canonical_codes() {
     let argv = vec!["game.exe".to_string()];
-    let rec = mk_recipe(42, "Ready", "uevr", "works-now", "yes");
+    let rec = mk_recipe(42, "Ready", Some("uevr"), "uevr", "works-now", "yes");
     let settings = Settings::default();
     let mut ok_route = |_: u32, _: &Recipe| Ok(RouteEnv::default());
 
@@ -560,7 +592,7 @@ fn live_drm_sysfs_drives_rows_and_wrapper_run_with_end_to_end() {
     fs::create_dir_all(&paths.recipe_dirs[0]).unwrap();
     fs::write(
         paths.recipe_dirs[0].join("100-beta.recipe"),
-        "name: Beta\nstereo-status: works-now\nstereo-route: build: port demo\nstereo-engine: Custom\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-12-11\n",
+        "name: Beta\nstereo-status: works-now\nroute: aw2\nstereo-route: aw2 demo\nstereo-engine: Custom\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-12-11\n",
     )
     .unwrap();
 
@@ -657,7 +689,7 @@ fn live_drm_sysfs_drives_rows_and_wrapper_run_with_end_to_end() {
         &mut FakeRunner::new(),
         |_| Ok(()),
     );
-    // `build: port demo` reaches `ensure_applied` (past all glasses/switch/recipe gates), where the port stub returns `route-error` cleanly without blocking launch.
+    // `route: aw2` on a Steam title reaches `ensure_applied` (past all glasses/switch/recipe gates), where Aw2Route::apply returns `route-error` cleanly without blocking launch.
     assert!(record_text(&launch_3d).contains("reason\troute-error\n"));
 }
 
