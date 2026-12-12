@@ -71,11 +71,11 @@ fn inject_is_idempotent_and_never_touches_steam_or_launches() {
     assert_eq!(first.route, "uevr");
     let record_path = undo::record_path(&p.data, APPID);
     assert!(record_path.exists());
-    let record = undo::UndoRecord::from_text(&fs::read_to_string(&record_path).unwrap()).unwrap();
-    assert_eq!(record.launch_options_before, "");
-    assert!(fs::read_to_string(p.env_file(APPID))
-        .unwrap()
-        .starts_with("flat3d-env 1\nroute\tuevr\n"));
+    let text = fs::read_to_string(&record_path).unwrap();
+    let journal = undo::Journal::from_text(&text).unwrap();
+    assert_eq!(journal.launch_options_before(), "");
+    assert_eq!(journal.applied.as_ref().unwrap().route, "uevr");
+    assert!(!p.data.join("env").exists());
     assert_eq!(fs::read(&steam_config).unwrap(), before);
     assert!(runner.ran.is_empty());
     let second = injectors::inject(&p, APPID, &mut runner).unwrap();
@@ -100,7 +100,7 @@ fn missing_profile_pin_and_download_failure_leave_prefix_untouched() {
     assert_eq!(err.code, "not-found");
     assert!(err.message.contains("missing-profile-key"));
     assert!(!undo::record_path(&p.data, APPID).exists());
-    assert!(!p.env_file(APPID).exists());
+    assert!(!p.data.join("env").exists());
     assert!(!root.join("lib/steamapps/compatdata").exists());
 
     let (root, p) = setup("inject-download-fail", false, None, "yes");
@@ -109,17 +109,17 @@ fn missing_profile_pin_and_download_failure_leave_prefix_untouched() {
     assert_eq!(err.code, "command-failed");
     assert!(runner.ran.iter().any(|argv| argv[0] == "curl"));
     assert!(!undo::record_path(&p.data, APPID).exists());
-    assert!(!p.env_file(APPID).exists());
+    assert!(!p.data.join("env").exists());
     assert!(!root.join("lib/steamapps/compatdata").exists());
     let pin = flat3d_inject::injectors::fetch::pin("uevr").unwrap();
     assert!(!flat3d_inject::injectors::fetch::cache_dir(&pin, &p).exists());
 }
 
 #[test]
-fn env_write_failure_rolls_back_and_bad_or_missing_recipe_is_clean() {
-    let (root, p) = setup("inject-env-fail", true, None, "yes");
+fn journal_write_failure_rolls_back_and_bad_or_missing_recipe_is_clean() {
+    let (root, p) = setup("inject-journal-fail", true, None, "yes");
     fs::create_dir_all(&p.data).unwrap();
-    fs::write(p.data.join("env"), "file blocks directory").unwrap();
+    fs::write(p.data.join("undo"), "file blocks directory").unwrap();
     let mut runner = FakeRunner::new();
     let err = injectors::inject(&p, APPID, &mut runner).unwrap_err();
     assert_eq!(err.code, "io");
@@ -156,14 +156,13 @@ fn a_stale_setup_is_redone_not_reported_as_already_set_up() {
     let mut runner = FakeRunner::new();
     injectors::inject(&p, APPID, &mut runner).unwrap();
     let record_path = undo::record_path(&p.data, APPID);
-    let record = undo::UndoRecord::from_text(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    let journal = undo::Journal::from_text(&fs::read_to_string(&record_path).unwrap()).unwrap();
     // Someone removed our marker by hand: the reuse check fails, so inject sets up again.
-    let marker = record
-        .created
-        .iter()
+    let marker = journal
+        .created_files()
+        .into_iter()
         .find(|path| path.ends_with(injectors::uevr::MARKER_FILE))
-        .unwrap()
-        .clone();
+        .unwrap();
     fs::remove_file(&marker).unwrap();
     let again = injectors::inject(&p, APPID, &mut runner).unwrap();
     assert!(

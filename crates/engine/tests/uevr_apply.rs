@@ -151,8 +151,8 @@ fn apply_writes_profile_marker_and_records_them() {
     let profile = dir.join(uevr::PROFILE_FILE);
     let marker = dir.join(uevr::MARKER_FILE);
     assert!(profile.is_file() && marker.is_file());
-    assert_eq!(applied.record.created, vec![marker, profile]);
-    assert!(applied.record.replaced.is_empty());
+    assert_eq!(applied.record.created_files(), vec![marker, profile]);
+    assert!(applied.record.replaced_files().is_empty());
     assert_eq!(applied.env, env.env);
 }
 
@@ -178,11 +178,9 @@ fn existing_profile_is_backed_up_and_recorded_replaced() {
         fs::read_to_string(dir.join(uevr::BACKUP_FILE)).unwrap(),
         "mine\n"
     );
-    assert_eq!(applied.record.replaced.len(), 1);
-    assert_eq!(
-        applied.record.replaced[0].path,
-        dir.join(uevr::PROFILE_FILE)
-    );
+    let replaced = applied.record.replaced_files();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].0, dir.join(uevr::PROFILE_FILE));
 }
 
 #[test]
@@ -394,6 +392,10 @@ fn exe_suffix_is_stripped_once_and_case_insensitively() {
         .join("compatdata");
     let dir = uevr::profile_dir(&compat, game.appid, "Foo.exe.exe");
     assert!(dir.ends_with("UnrealVRMod/Foo.exe"), "{dir:?}");
-    assert!(applied.record.created.iter().all(|f| f.starts_with(&dir)));
+    assert!(applied
+        .record
+        .created_files()
+        .iter()
+        .all(|f| f.starts_with(&dir)));
     assert!(env.env.iter().any(|(_, v)| v.contains("Foo.exe")));
 }

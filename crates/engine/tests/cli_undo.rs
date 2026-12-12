@@ -1,4 +1,4 @@
-use flat3d_inject::undo::{record_path, UndoRecord};
+use flat3d_inject::undo::{record_path, Journal};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -23,18 +23,11 @@ fn record(home: &Path, appid: u32, created: Vec<PathBuf>) {
     let data = home.join("flat3d");
     let path = record_path(&data, appid);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(
-        path,
-        UndoRecord {
-            appid,
-            launch_options_before: String::new(),
-            created,
-            replaced: vec![],
-            created_dirs: vec![],
-        }
-        .to_text(),
-    )
-    .unwrap();
+    let mut journal = Journal::steam(appid);
+    for file in created {
+        journal.record_created_file(file);
+    }
+    fs::write(path, journal.to_text()).unwrap();
 }
 
 #[test]

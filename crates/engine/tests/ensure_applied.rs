@@ -12,7 +12,7 @@ use flat3d_inject::{
         RouteSettings,
     },
     steam::Game,
-    undo::{self, UndoRecord},
+    undo::{self, Journal},
 };
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -79,10 +79,12 @@ fn settings_change_undoes_then_reapplies_and_updates_env() {
         .iter()
         .any(|(k, v)| k == "PROTON_REMOTE_DEBUG_CMD" && v.contains("--delay 20")));
     assert!(runner.ran.is_empty());
-    let text = fs::read_to_string(p.env_file(game.appid)).unwrap();
+    let path = undo::record_path(&p.data, game.appid);
+    let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("setting\tuevr-delay\t20\n"));
-    assert_eq!(injectors::parse_env_file(&text).unwrap().1, new);
-    assert!(undo::record_path(&p.data, game.appid).exists());
+    let journal = Journal::from_text(&text).unwrap();
+    assert_eq!(journal.applied.unwrap().settings, new);
+    assert!(!p.data.join("env").exists());
 }
 
 #[test]
@@ -104,16 +106,19 @@ fn aw2_route_on_steam_is_tagged_not_built_and_errors_are_codes() {
 }
 
 #[test]
-fn env_format_round_trips_escaped_fields() {
+fn journal_applied_route_round_trips_escaped_fields() {
     let settings = BTreeMap::from([("uevr-exe".into(), "tab\tline\nslash\\".into())]);
     let env = RouteEnv {
         env: vec![("K\t".into(), "V\n\\".into())],
         unset: vec!["U".into()],
     };
-    let text = injectors::env_file_text("uevr", &settings, &env);
+    let mut journal = Journal::steam(42);
+    journal.set_applied_route("uevr", settings.clone(), env.clone());
+    let parsed = Journal::from_text(&journal.to_text()).unwrap();
+    let applied = parsed.applied.unwrap();
     assert_eq!(
-        injectors::parse_env_file(&text).unwrap(),
-        ("uevr".to_string(), settings, env)
+        (applied.route.as_str(), applied.settings, applied.env),
+        ("uevr", settings, env)
     );
 }
 
@@ -150,7 +155,7 @@ fn every_other_error_starts_with_a_code_and_writes_nothing() {
     assert!(runner.ran.is_empty());
     assert!(!root.join("lib/steamapps/compatdata").exists());
     assert!(!undo::record_path(&p.data, game.appid).exists());
-    assert!(!p.env_file(game.appid).exists());
+    assert!(!p.data.join("env").exists());
 
     let (root, p, game) = uevr_home::uevr_unfetched("ensure-curl-fails");
     let mut runner = FakeRunner::new().fail(&["curl"], "fixture failure");
@@ -202,7 +207,7 @@ fn geo11_route_fetches_its_pins_then_applies_or_refuses_cleanly() {
             assert!(runner.ran.is_empty());
             assert_eq!(game_files(), before);
             assert!(!undo::record_path(&p.data, game.appid).exists());
-            assert!(!p.env_file(game.appid).exists());
+            assert!(!p.data.join("env").exists());
             assert!(!p.cache().join("geo11").exists());
         }
         // Once pinned: a seeded cache needs no commands, the overlay lands next to the exe,
@@ -222,8 +227,9 @@ fn geo11_route_fetches_its_pins_then_applies_or_refuses_cleanly() {
             assert!(runner.ran.is_empty());
             assert!(env.env.iter().any(|(k, _)| k == "WINEDLLOVERRIDES"));
             assert!(game.install_dir.join("d3d11.dll").is_file());
-            let text = fs::read_to_string(p.env_file(game.appid)).unwrap();
-            assert!(text.starts_with("flat3d-env 1\nroute\tgeo11\n"));
+            let text = fs::read_to_string(undo::record_path(&p.data, game.appid)).unwrap();
+            assert!(text.contains("\nroute\tgeo11\n"));
+            assert!(!p.data.join("env").exists());
             let again = injectors::ensure_applied(&game, &rec, &settings, &p, &mut runner).unwrap();
             assert_eq!(again, env);
             undo::undo_game(&p.data, game.appid).unwrap();
@@ -260,25 +266,21 @@ impl RouteHandler for FakeRoute {
         settings.get("fake-pin").cloned().into_iter().collect()
     }
 
-    fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(UndoRecord, RouteEnv), String> {
+    fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(Journal, RouteEnv), String> {
         let dll = ctx.settings["fake-dll"].as_str();
         let target = ctx.game.install_dir.join(dll);
         let marker = ctx.game.install_dir.join(".flat3d-fake");
         fs::write(&target, b"fake-sbs-hook").map_err(|e| format!("io: {e}"))?;
         fs::write(&marker, b"1").map_err(|e| format!("io: {e}"))?;
-        let record = UndoRecord {
-            appid: ctx.game.appid,
-            launch_options_before: String::new(),
-            created: vec![target, marker],
-            replaced: Vec::new(),
-            created_dirs: Vec::new(),
-        };
+        let mut journal = Journal::steam(ctx.game.appid);
+        journal.record_created_file(target);
+        journal.record_created_file(marker);
         let stem = dll.trim_end_matches(".dll");
         let env = RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), format!("{stem}=n,b"))],
             unset: Vec::new(),
         };
-        Ok((record, env))
+        Ok((journal, env))
     }
 }
 

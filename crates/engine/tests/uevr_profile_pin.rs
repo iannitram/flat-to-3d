@@ -89,7 +89,7 @@ fn a_wrapped_profile_is_installed_merged_and_undone() {
     assert!(config.contains("Frontend_RequestedRuntime=openxr_loader.dll\r\n"));
     assert!(!config.contains("VR_RenderingMethod=2"));
     assert_eq!(
-        applied.record.created,
+        applied.record.created_files(),
         vec![
             dir.join(uevr::MARKER_FILE),
             dir.join("plugins/ace_combat_plugin.dll"),
@@ -123,7 +123,7 @@ fn prefix_files_a_profile_replaces_are_backed_up_and_put_back() {
     assert!(fs::read_to_string(dir.join("config.txt"))
         .unwrap()
         .starts_with("UI_Distance=3.0\n"));
-    assert_eq!(applied.record.replaced.len(), 2);
+    assert_eq!(applied.record.replaced_files().len(), 2);
     undo::put_back(&applied.record);
     assert_eq!(
         files_under(&dir),
