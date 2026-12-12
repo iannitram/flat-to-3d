@@ -8,8 +8,9 @@
 //!   Mode (`crates/app`) and Game Mode (`decky/` via `list`, `rows`, and `collection`) display
 //!   verified status badges, graphics APIs, anti-cheat safety, and `"3D Ready"` eligibility.
 //! - **Launch wrapper (`flat3d-run`) & route handlers (`injectors/`)**: read both core [`Recipe`]
-//!   metadata and per-route key/value tuning ([`route_settings`] / [`check_route_settings`]) to
-//!   configure UEVR profiles, Geo-11 `d3dx.ini` patches, or custom C++/Rust Full-SBS proxy DLLs.
+//!   metadata (selecting the route strictly by the exact optional `route:` id, `#433` / ruling 74)
+//!   and per-route key/value tuning ([`route_settings`] / [`check_route_settings`]) delegated
+//!   through [`crate::injectors::RouteHandler`].
 //!
 //! # On-Disk `.recipe` File Grammar & Filename Conventions
 //! - **Filenames**:
@@ -20,11 +21,16 @@
 //! - **Syntax**: UTF-8 lines; blank lines and `#` comment lines are ignored; every active line has
 //!   the shape `key: value` (split on the *first* `:` so URLs like `https://...` in `stereo-mod`
 //!   survive intact). Optional outer double quotes `"..."` around values are stripped once.
-//! - **Required core keys ([`KEYS`])**: `name`, `stereo-status`, `stereo-route`, `stereo-engine`,
-//!   `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe`, and `stereo-checked` (`YYYY-MM-DD`).
-//! - **Optional route-specific keys**: `uevr-*`, `geo11-*`, `port-*`, `aw2-*`, and plain `exe:`
-//!   (normalized to [`EPIC_EXE_KEY`]). [`parse_recipe_keyed`] ignores non-core keys while
-//!   [`route_settings`] extracts them for [`check_route_settings`].
+//! - **Required core keys ([`KEYS`])**: `name`, `stereo-status`, `stereo-route` (descriptive text
+//!   only; never read to select a route), `stereo-engine`, `stereo-api`, `stereo-mod`,
+//!   `stereo-free`, `stereo-safe`, and `stereo-checked` (`YYYY-MM-DD`).
+//! - **Optional exact route key (`route`)**: names the registered [`crate::injectors::RouteHandler`]
+//!   id (`uevr`, `geo11`, `aw2`, etc.); absent (`route_id: None`) when a game has no built route
+//!   yet, and validated at load time by [`check_recipe`].
+//! - **Optional route-specific keys**: extracted by [`route_settings`] (with plain `exe:`
+//!   normalized to [`EPIC_EXE_KEY`]) and validated against each route's
+//!   [`crate::injectors::RouteHandler::allowed_keys`] and
+//!   [`crate::injectors::RouteHandler::check_settings`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -33,7 +39,7 @@ use std::path::Path;
 /// from a `.recipe` file by [`route_settings`].
 pub type RouteSettings = BTreeMap<String, String>;
 
-/// Allowed route-setting keys for Unreal Engine VR (`Route::Uevr`) recipes; `"uevr-exe"` (index 0)
+/// Allowed route-setting keys for Unreal Engine VR (`route: uevr`) recipes; `"uevr-exe"` (index 0)
 /// is mandatory whenever the UEVR route is active.
 pub const UEVR_KEYS: [&str; 6] = [
     "uevr-exe",
@@ -44,7 +50,7 @@ pub const UEVR_KEYS: [&str; 6] = [
     "uevr-profile",
 ];
 
-/// Allowed route-setting keys for DirectX 11 Geo-11 (`Route::Geo11`) recipes; `"geo11-fix"` and
+/// Allowed route-setting keys for DirectX 11 Geo-11 (`route: geo11`) recipes; `"geo11-fix"` and
 /// `"geo11-exe"` (indices `0..2`) are mandatory whenever the Geo-11 route is active.
 pub const GEO11_KEYS: [&str; 7] = [
     "geo11-fix",
@@ -56,13 +62,6 @@ pub const GEO11_KEYS: [&str; 7] = [
     "geo11-remove-first",
 ];
 
-/// Allowed route-setting keys for bespoke in-process C++ port hooks (`Route::Port`); port routes
-/// accept zero recipe tuning keys because hook parameters are compiled into the game module.
-pub const PORT_KEYS: [&str; 0] = [];
-
-/// Allowed route-setting keys for Alan Wake 2's Northlight `version.dll` proxy route (`Route::Aw2`).
-pub const AW2_KEYS: [&str; 0] = [];
-
 /// Synthetic [`RouteSettings`] key under which a recipe's plain `exe:` line is stored.
 ///
 /// Store recipes (especially Epic Games titles) declare their target Windows executable with
@@ -71,13 +70,15 @@ pub const AW2_KEYS: [&str; 0] = [];
 /// ignore it during per-route key validation.
 pub const EPIC_EXE_KEY: &str = "epic-exe";
 
-/// Extracts route-specific `key: value` settings (`uevr-*`, `geo11-*`, `port-*`, `aw2-*`, and
-/// `exe:` -> [`EPIC_EXE_KEY`]) from raw `.recipe` text.
+/// Extracts non-core `key: value` route settings (including `exe:` -> [`EPIC_EXE_KEY`]) from raw
+/// `.recipe` text.
 ///
-/// Ignores blank lines, `#` comments, malformed lines lacking `:`, and the nine core metadata
-/// [`KEYS`] (which are parsed separately by [`parse_recipe_keyed`]). Strips a single pair of
-/// surrounding double quotes from values if present. Later duplicate lines overwrite earlier ones
-/// in the returned map (duplicate core keys are rejected by [`parse_recipe_keyed`]).
+/// Ignores blank lines, `#` comments, malformed lines lacking `:`, the nine core metadata [`KEYS`],
+/// the optional `route` identifier key, and `store-key`. Retaining every other key (rather than
+/// filtering by hardcoded prefixes) lets each [`crate::injectors::RouteHandler`] own its own
+/// `allowed_keys` schema and ensures unknown or misspelled keys are rejected by
+/// [`check_route_settings`]. Strips a single pair of surrounding double quotes from values if
+/// present.
 pub fn route_settings(text: &str) -> RouteSettings {
     let mut result = BTreeMap::new();
     for line in text.lines() {
@@ -89,16 +90,11 @@ pub fn route_settings(text: &str) -> RouteSettings {
             continue;
         };
         let key = key.trim();
-        // A store recipe names its game's exe in a plain `exe:` line (the Epic hook reads it).
-        let key = if key == "exe" { EPIC_EXE_KEY } else { key };
-        if key != EPIC_EXE_KEY
-            && !key.starts_with("uevr-")
-            && !key.starts_with("geo11-")
-            && !key.starts_with("port-")
-            && !key.starts_with("aw2-")
-        {
+        if KEYS.contains(&key) || key == "route" || key == "store-key" {
             continue;
         }
+        // A store recipe names its game's exe in a plain `exe:` line (the Epic hook reads it).
+        let key = if key == "exe" { EPIC_EXE_KEY } else { key };
         let value = raw_value.trim();
         let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
             &value[1..value.len() - 1]
@@ -110,80 +106,60 @@ pub fn route_settings(text: &str) -> RouteSettings {
     result
 }
 
-/// Validates extracted [`RouteSettings`] against the `stereo-route` identifier and each key's
-/// domain constraints.
+/// Validates extracted [`RouteSettings`] against the recipe's optional `route` identifier
+/// (`route_id`) using the built-in [`crate::injectors::ROUTES`] registry.
 ///
 /// # Validation Rules & Edge Cases
 /// - Strips [`EPIC_EXE_KEY`] (`exe:`) up front because executable hints are store metadata rather
 ///   than route-specific knobs.
-/// - `Route::Uevr` requires `"uevr-exe"` and permits only keys in `UEVR_KEYS` (`uevr-delay <= 120`,
-///   `uevr-rendering` in `{"native", "synced"}`, `uevr-profile` matching `packaging/pins` key
-///   syntax).
-/// - `Route::Geo11` requires `"geo11-fix"` and `"geo11-exe"`, checks `geo11-separation <= 100`,
-///   `geo11-convergence > 0.0`, semicolon-separated `k=v` pairs in `geo11-d3dx`, and traversal-safe
-///   relative paths in `geo11-remove-first`.
-/// - `Route::Port` and `Route::NoRoute` reject *any* route settings so typos or mismatched route
-///   keys never go unnoticed silently.
-pub fn check_route_settings(route: &str, settings: &RouteSettings) -> Result<(), String> {
-    use crate::injectors::{route_of, Route};
+/// - When `route_id` is `None`, accepts empty settings and rejects any route-specific keys so typos
+///   on routeless recipes never go unnoticed silently.
+/// - When `route_id` is `Some(id)`, resolves the matching [`crate::injectors::RouteHandler`],
+///   verifies every setting key belongs to `handler.allowed_keys()`, and delegates value and
+///   required-key validation to `handler.check_settings(settings)`.
+pub fn check_route_settings(
+    route_id: Option<&str>,
+    settings: &RouteSettings,
+) -> Result<(), String> {
+    check_route_settings_in(crate::injectors::ROUTES, route_id, settings)
+}
+
+/// Like [`check_route_settings`], but resolves `route_id` against a caller-supplied `routes` slice
+/// so tests can validate custom [`crate::injectors::RouteHandler`] implementations without editing
+/// `injectors.rs` (`#434`).
+pub fn check_route_settings_in(
+    routes: &[&dyn crate::injectors::RouteHandler],
+    route_id: Option<&str>,
+    settings: &RouteSettings,
+) -> Result<(), String> {
     let mut settings = settings.clone();
     settings.remove(EPIC_EXE_KEY);
     let settings = &settings;
-    let allowed: &[&str] = match route_of(route) {
-        Route::Uevr => &UEVR_KEYS,
-        Route::Geo11 => &GEO11_KEYS,
-        Route::Aw2 => &AW2_KEYS,
-        Route::Port | Route::NoRoute => PORT_KEYS.as_slice(),
+    let Some(id) = route_id else {
+        return if settings.is_empty() {
+            Ok(())
+        } else {
+            Err("route does not accept route settings".into())
+        };
     };
-    if settings.is_empty() {
-        if matches!(route_of(route), Route::Uevr | Route::Geo11) {
-            return Err("route settings are missing required keys".into());
-        }
-        return Ok(());
-    }
-    if matches!(route_of(route), Route::Port | Route::NoRoute) {
+    let Some(handler) = crate::injectors::find_route_in(routes, id) else {
+        return Err(format!("unknown route `{id}`"));
+    };
+    let allowed = handler.allowed_keys();
+    if allowed.is_empty() && !settings.is_empty() {
         return Err("route does not accept route settings".into());
     }
-    for (key, value) in settings {
+    for key in settings.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("key `{key}` is not allowed for this route"));
         }
-        let valid = match key.as_str() {
-            "uevr-exe" | "geo11-exe" => !value.trim().is_empty(),
-            "uevr-rendering" => matches!(value.as_str(), "native" | "synced"),
-            "uevr-2d-screen" | "uevr-native-stereo-fix" => matches!(value.as_str(), "yes" | "no"),
-            "uevr-delay" => value.parse::<u32>().is_ok_and(|n| n <= 120),
-            "uevr-profile" | "geo11-fix" => is_pin_key(value),
-            "geo11-layout" => matches!(
-                value.as_str(),
-                "sbs" | "tab" | "sbs_reversed" | "tab_reversed"
-            ),
-            "geo11-separation" => value.parse::<u32>().is_ok_and(|n| n <= 100),
-            "geo11-convergence" => value.parse::<f32>().is_ok_and(|n| n > 0.0),
-            "geo11-d3dx" => valid_pairs(value),
-            "geo11-remove-first" => valid_relative_paths(value),
-            _ => false,
-        };
-        if !valid {
-            return Err(format!("bad value for `{key}`: `{value}`"));
-        }
     }
-    for required in match route_of(route) {
-        Route::Uevr => &UEVR_KEYS[0..1],
-        Route::Geo11 => &GEO11_KEYS[0..2],
-        Route::Aw2 => &[],
-        _ => &[],
-    } {
-        if !settings.contains_key(*required) {
-            return Err(format!("missing required key `{required}`"));
-        }
-    }
-    Ok(())
+    handler.check_settings(settings)
 }
 
 /// Checks that `value` is a valid `packaging/pins` artifact identifier (non-empty lowercase ASCII
 /// letters, digits, and `'-'` hyphens only).
-fn is_pin_key(value: &str) -> bool {
+pub(crate) fn is_pin_key(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
@@ -192,7 +168,7 @@ fn is_pin_key(value: &str) -> bool {
 
 /// Validates a semicolon-delimited list of `key=value` INI override pairs for `geo11-d3dx`,
 /// requiring non-empty keys and values with no unescaped secondary `'='` inside values.
-fn valid_pairs(value: &str) -> bool {
+pub(crate) fn valid_pairs(value: &str) -> bool {
     !value.is_empty()
         && value.split(';').all(|pair| {
             pair.split_once('=')
@@ -205,7 +181,7 @@ fn valid_pairs(value: &str) -> bool {
 /// Rejects empty entries, absolute paths (`/etc/...`), current-dir (`.`), and parent-traversal
 /// (`..`) components so a recipe can never instruct the Geo-11 installer to delete files outside
 /// the game's directory tree.
-fn valid_relative_paths(value: &str) -> bool {
+pub(crate) fn valid_relative_paths(value: &str) -> bool {
     !value.is_empty()
         && value.split(';').all(|entry| {
             let path = Path::new(entry);
@@ -317,7 +293,7 @@ impl std::str::FromStr for StoreKey {
 /// Validated or freshly parsed core stereo metadata from a single `.recipe` file.
 ///
 /// Projected into [`crate::api::Recipe`] for UI faces and JSON responses, and inspected directly by
-/// [`crate::catalog`], [`crate::wrapper`], and [`crate::injectors`].
+/// [`crate::catalog`], [`crate::wrapper`], [`crate::launch_decision`], and [`crate::injectors`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     /// Steam application ID (`0` for non-Steam store recipes such as `epic:*`, whose identity is
@@ -328,8 +304,11 @@ pub struct Recipe {
     pub name: String,
     /// Readiness status tier (`stereo-status:`, validated against [`STATUSES`]).
     pub status: String,
-    /// Stereo route descriptor (`stereo-route:`, e.g. `"uevr"`, `"geo11"`, `"aw2"`, or
-    /// `"build: port ..."`).
+    /// Optional exact engine route identifier (`route:`, e.g. `"uevr"`, `"geo11"`, or `"aw2"`;
+    /// `None` when omitted, `#433` / ruling 74).
+    pub route_id: Option<String>,
+    /// Human-readable stereo route description (`stereo-route:`, e.g. `"geo-11"` or
+    /// `"build: fork of sm2vr, full sbs 3840x1080"`). Never read to choose a route.
     pub route: String,
     /// Game engine family (`stereo-engine:`, free text such as `"Decima"` or `"Unreal Engine 4"`).
     pub engine: String,
@@ -351,11 +330,11 @@ pub struct Recipe {
 pub enum RecipeError {
     /// Non-empty, non-comment line missing a `:` separator (`line` is 1-based).
     BadLine { line: usize, text: String },
-    /// Core key (or `store-key`) specified more than once (`line` is the 1-based duplicate line).
+    /// Core key (or `route` / `store-key`) specified more than once (`line` is the 1-based duplicate line).
     DuplicateKey { key: String, line: usize },
     /// Mandatory key from [`KEYS`] (or `store-key` on non-Steam files) omitted from the file.
     MissingKey(String),
-    /// Value outside the allowed domain for `key` (or mismatched `store-key`).
+    /// Value outside the allowed domain for `key` (including an unknown `route:` id or mismatched `store-key`).
     BadValue { key: String, value: String },
     /// `.recipe` filename missing the required `<prefix>-<slug>.recipe` structure or numeric Steam
     /// appid.
@@ -427,8 +406,8 @@ impl std::error::Error for RecipeError {}
 
 /// Convenience wrapper around [`parse_recipe_keyed`] for a Steam `appid` (`StoreKey::Steam(appid)`).
 ///
-/// Checks syntax, duplicate core keys, and presence of all nine [`KEYS`]; call [`check_recipe`]
-/// afterwards to validate allowed value domains.
+/// Checks syntax, duplicate core/`route` keys, and presence of all nine [`KEYS`]; call
+/// [`check_recipe`] afterwards to validate allowed value domains and `route:` registration.
 pub fn parse_recipe(appid: u32, text: &str) -> Result<Recipe, RecipeError> {
     parse_recipe_keyed(StoreKey::Steam(appid), text)
 }
@@ -438,14 +417,16 @@ pub fn parse_recipe(appid: u32, text: &str) -> Result<Recipe, RecipeError> {
 /// # Parsing Mechanics & Edge Cases
 /// - Blank lines and `#` comment lines are skipped; any other line without `:` fails immediately
 ///   with [`RecipeError::BadLine`] (1-based line number), even if its key would not be in [`KEYS`].
-/// - Non-core keys (such as `store-key`, `exe`, `uevr-*`, `geo11-*`) are ignored here so core
-///   parsing stays orthogonal to `extract_store_key` and [`route_settings`].
-/// - Duplicate core keys fail with [`RecipeError::DuplicateKey`] naming the second occurrence's
-///   line number.
+/// - Extracts all nine mandatory [`KEYS`] plus the optional exact `route` key (`Recipe::route_id`).
+/// - Other keys (such as `store-key`, `exe`, `uevr-*`, `geo11-*`) are ignored here so core parsing
+///   stays orthogonal to `extract_store_key` and [`route_settings`].
+/// - Duplicate core keys or duplicate `route:` lines fail with [`RecipeError::DuplicateKey`] naming
+///   the second occurrence's line number.
 /// - Missing core keys are checked in [`KEYS`] array order so error reporting is deterministic.
 /// - Sets `Recipe::appid` to `id` for [`StoreKey::Steam`] and `0` for non-Steam stores.
 pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeError> {
     let mut values: BTreeMap<&str, String> = BTreeMap::new();
+    let mut route_id: Option<String> = None;
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
         let trimmed = raw.trim();
@@ -459,6 +440,23 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
             });
         };
         let key_name = raw_key.trim();
+        let unquote = |raw_val: &str| -> String {
+            let mut value = raw_val.trim();
+            if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+                value = &value[1..value.len() - 1];
+            }
+            value.to_string()
+        };
+        if key_name == "route" {
+            if route_id.is_some() {
+                return Err(RecipeError::DuplicateKey {
+                    key: "route".to_string(),
+                    line,
+                });
+            }
+            route_id = Some(unquote(raw_value));
+            continue;
+        }
         if !KEYS.contains(&key_name) {
             continue;
         }
@@ -468,11 +466,7 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
                 line,
             });
         }
-        let mut value = raw_value.trim();
-        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-            value = &value[1..value.len() - 1];
-        }
-        values.insert(key_name, value.to_string());
+        values.insert(key_name, unquote(raw_value));
     }
     let mut take = |k: &'static str| {
         values
@@ -487,6 +481,7 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
         appid,
         name: take("name")?,
         status: take("stereo-status")?,
+        route_id,
         route: take("stereo-route")?,
         engine: take("stereo-engine")?,
         api: take("stereo-api")?,
@@ -497,14 +492,24 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
     })
 }
 
-/// Validates the five constrained fields of a parsed [`Recipe`] (`stereo-status`, `stereo-api`,
-/// `stereo-free`, `stereo-safe`, and `stereo-checked`), returning the first [`RecipeError::BadValue`]
-/// encountered.
+/// Validates the constrained fields of a parsed [`Recipe`] (`stereo-status`, `stereo-api`,
+/// `stereo-free`, `stereo-safe`, `stereo-checked`, and optional `route`) against
+/// [`crate::injectors::ROUTES`], returning the first [`RecipeError::BadValue`] encountered.
 ///
 /// Free-text descriptive fields (`name`, `stereo-route`, `stereo-engine`, `stereo-mod`) are
 /// intentionally unconstrained here; route settings are validated separately via
 /// [`check_route_settings`].
 pub fn check_recipe(recipe: &Recipe) -> Result<(), RecipeError> {
+    check_recipe_with_routes(recipe, crate::injectors::ROUTES)
+}
+
+/// Like [`check_recipe`], but validates `recipe.route_id` against a caller-supplied `routes` slice
+/// so tests can validate synthetic [`crate::injectors::RouteHandler`] implementations without
+/// editing `injectors.rs`.
+pub fn check_recipe_with_routes(
+    recipe: &Recipe,
+    routes: &[&dyn crate::injectors::RouteHandler],
+) -> Result<(), RecipeError> {
     let bad = |key: &str, value: &str| RecipeError::BadValue {
         key: key.to_string(),
         value: value.to_string(),
@@ -523,6 +528,11 @@ pub fn check_recipe(recipe: &Recipe) -> Result<(), RecipeError> {
     }
     if !is_date_shape(&recipe.checked) {
         return Err(bad("stereo-checked", &recipe.checked));
+    }
+    if let Some(id) = &recipe.route_id {
+        if crate::injectors::find_route_in(routes, id).is_none() {
+            return Err(bad("route", id));
+        }
     }
     Ok(())
 }
@@ -614,6 +624,8 @@ pub fn find_recipe_text_keyed(
 ///   `store-key:`, it must match `steam:<appid>` identically.
 /// - Non-numeric `<prefix>` values must belong to [`STORES`] (e.g. `epic`), and the file **must**
 ///   contain a matching `store-key: <prefix>:<id>` line.
+/// - Any unknown `route:` id fails [`check_recipe`] wrapped in [`RecipeError::InFile`], naming both
+///   the `.recipe` file and the invalid route id (`#433`, ruling 74).
 /// - Files are processed in sorted filename order so [`RecipeError::DuplicateAppid`] and
 ///   [`RecipeError::DuplicateStoreKey`] always report `(first, second)` deterministically.
 pub fn load_recipes_keyed(folder: &Path) -> Result<BTreeMap<StoreKey, Recipe>, RecipeError> {

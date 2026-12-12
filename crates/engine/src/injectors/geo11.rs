@@ -1,4 +1,5 @@
-//! Pure planning and transactional application of the Geo-11 Direct3D 11 stereo route.
+//! Pure planning and transactional application of the Geo-11 Direct3D 11 stereo route
+//! (`route: geo11`).
 //!
 //! # Architectural Purpose
 //! Direct3D 11 games running under Proton on Linux/SteamOS achieve native geometric stereoscopic
@@ -41,8 +42,8 @@
 //! Refuses (`refused:`) if `.flat3d-applied` or any `.flat3d-backup` file already exists in the
 //! executable directory or at any planned destination path. Creates `.flat3d-applied`, backs up
 //! removed/overwritten files via `.flat3d-backup.partial` -> `.flat3d-backup`, records newly made
-//! subdirectories via [`crate::undo::create_dir_all_recorded`], and calls [`rollback`] to leave zero
-//! trace if any file operation fails.
+//! subdirectories via [`crate::undo::create_dir_all_recorded`], and calls
+//! [`crate::undo::rollback`] to leave zero trace if any file operation fails.
 
 use std::fs;
 use std::io;
@@ -62,11 +63,80 @@ pub enum Layout {
     TabRev,
 }
 
-use crate::injectors::fetch;
 use crate::injectors::uevr::MARKER_FILE;
-use crate::injectors::RouteEnv;
-use crate::recipes::{RouteSettings, GEO11_KEYS};
+use crate::injectors::{fetch, ApplyContext, RouteEnv, RouteHandler};
+use crate::recipes::{self, RouteSettings, GEO11_KEYS};
 use crate::undo::{Replaced, UndoRecord};
+
+/// [`RouteHandler`] implementation for Direct3D 11 Geo-11 (`route: geo11`, `#434`).
+pub struct Geo11Route;
+
+/// Single static [`RouteHandler`] value exported by the Geo-11 route module (`#434`).
+pub static ROUTE: Geo11Route = Geo11Route;
+
+impl RouteHandler for Geo11Route {
+    /// Returns `"geo11"`, matched against `route: geo11` in `.recipe` files.
+    fn id(&self) -> &'static str {
+        "geo11"
+    }
+
+    /// Returns [`GEO11_KEYS`] (`geo11-fix` and `geo11-exe` required, plus five optional keys).
+    fn allowed_keys(&self) -> &'static [&'static str] {
+        &GEO11_KEYS
+    }
+
+    /// Validates `geo11-*` domain constraints and ensures `"geo11-fix"` and `"geo11-exe"` are
+    /// present.
+    fn check_settings(&self, settings: &RouteSettings) -> Result<(), String> {
+        if settings.is_empty() {
+            return Err("route settings are missing required keys".into());
+        }
+        for (key, value) in settings {
+            let valid = match key.as_str() {
+                "geo11-exe" => !value.trim().is_empty(),
+                "geo11-fix" => recipes::is_pin_key(value),
+                "geo11-layout" => matches!(
+                    value.as_str(),
+                    "sbs" | "tab" | "sbs_reversed" | "tab_reversed"
+                ),
+                "geo11-separation" => value.parse::<u32>().is_ok_and(|n| n <= 100),
+                "geo11-convergence" => value.parse::<f32>().is_ok_and(|n| n.is_finite() && n > 0.0),
+                "geo11-d3dx" => recipes::valid_pairs(value),
+                "geo11-remove-first" => recipes::valid_relative_paths(value),
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("bad value for `{key}`: `{value}`"));
+            }
+        }
+        for required in &GEO11_KEYS[0..2] {
+            if !settings.contains_key(*required) {
+                return Err(format!("missing required key `{required}`"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `["geo11"]` plus the optional `geo11-fix` pin key when configured.
+    fn pins_to_fetch(&self, settings: &RouteSettings) -> Vec<String> {
+        let mut keys = vec!["geo11".to_string()];
+        keys.extend(settings.get("geo11-fix").cloned());
+        keys
+    }
+
+    /// Stages the Geo-11 overlay and shader fixes into the game folder and produces the
+    /// `WINEDLLOVERRIDES` [`RouteEnv`].
+    fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(UndoRecord, RouteEnv), String> {
+        let (applied, env) = apply_in(
+            &ctx.paths.cache(),
+            &ctx.game.install_dir,
+            ctx.game.appid,
+            ctx.settings,
+            ctx.pins,
+        )?;
+        Ok((applied.record, env))
+    }
+}
 
 /// Validated stereo parameters and `d3dx.ini` key overrides derived from a recipe's `geo11-*` lines.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +212,7 @@ impl Geo11Settings {
                         let Some((k, v)) = part.split_once('=') else {
                             return Err(bad_recipe(format!("invalid geo11-d3dx pair: {part}")));
                         };
-                        // Same rule as recipes::check_route_settings, plus no line breaks,
+                        // Same rule as Geo11Route::check_settings, plus no line breaks,
                         // which would inject extra lines into d3dx.ini.
                         let (k, v) = (k.trim(), v.trim());
                         if k.is_empty()
@@ -174,7 +244,7 @@ impl Geo11Settings {
 }
 
 /// A relative path made only of normal components (no `..`, `.`, root or drive prefix),
-/// the rule `recipes::check_route_settings` uses for `geo11-remove-first`.
+/// the rule `Geo11Route::check_settings` uses for `geo11-remove-first`.
 fn is_inside_relative(item: &str) -> bool {
     let p = Path::new(item);
     !item.is_empty()
@@ -182,15 +252,6 @@ fn is_inside_relative(item: &str) -> bool {
         && !item.starts_with(['/', '\\'])
         && item.as_bytes().get(1) != Some(&b':')
         && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
-/// Return `true` when `value` matches the lowercase alphanumeric + hyphen pin-key grammar
-/// (`[a-z0-9-]+`).
-fn is_pin_key(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// True for a real directory; a symlink to a directory is not walked (no loops).
@@ -652,7 +713,7 @@ pub fn plan_files_in(
     let fix_name = m.get("geo11-fix");
     let mut fix_filter = false;
     let fix_root = if let Some(name) = fix_name {
-        if !is_pin_key(name) {
+        if !recipes::is_pin_key(name) {
             return Err(bad_recipe(format!(
                 "geo11-fix must be a pin key ([a-z0-9-]+): {name}"
             )));
@@ -790,19 +851,6 @@ pub fn plan_files_in(
     Ok(steps)
 }
 
-/// Revert a partially completed [`apply_in`] transaction: delete created files in reverse order,
-/// rename `.flat3d-backup` files back over their targets in reverse order, and remove newly created
-/// empty subdirectories deepest-first.
-fn rollback(record: &UndoRecord) {
-    for p in record.created.iter().rev() {
-        let _ = fs::remove_file(p);
-    }
-    for r in record.replaced.iter().rev() {
-        let _ = fs::rename(&r.backup, &r.path);
-    }
-    crate::undo::remove_created_dirs(record);
-}
-
 /// Format a filesystem [`io::Error`] with the `"io: cannot <action> <path>: <e>"` coded prefix.
 fn io_error(action: &str, path: &Path, e: &io::Error) -> String {
     format!("io: cannot {action} {}: {e}", path.display())
@@ -831,8 +879,9 @@ pub fn apply(
 /// Refuses (`"refused: ..."`) when `.flat3d-applied` or any `.flat3d-backup` file is already present
 /// in the executable directory or alongside any planned target file. Backs up replaced files via a
 /// `.flat3d-backup.partial` temporary copy before renaming to `.flat3d-backup`, rolls back every
-/// mutation if any step fails, and returns `WINEDLLOVERRIDES` set to `"d3d11,nvapi64,dxgi=n,b"` (if
-/// `dxgi.dll` was staged at the executable root) or `"d3d11,nvapi64=n,b"`.
+/// mutation via [`crate::undo::rollback`] if any step fails, and returns `WINEDLLOVERRIDES` set to
+/// `"d3d11,nvapi64,dxgi=n,b"` (if `dxgi.dll` was staged at the executable root) or
+/// `"d3d11,nvapi64=n,b"`.
 pub fn apply_in(
     cache_dir: &Path,
     game_dir: &Path,
@@ -952,7 +1001,7 @@ pub fn apply_in(
         Ok::<(), String>(())
     })();
     if let Err(err) = result {
-        rollback(&record);
+        crate::undo::rollback(&record);
         return Err(err);
     }
     let _ = Geo11Settings::from_route(m)?;

@@ -1,5 +1,5 @@
 //! Launch wrapper orchestration: 3D-or-flat execution via [`crate::launch_decision`], environment
-//! assembly, and active session run records (`#432`, `SPEC.md` M9, M30, M40).
+//! assembly, and active session run records (`#432`, `#433`, `#434`, `SPEC.md` M9, M30, M40).
 //!
 //! # Architectural Purpose
 //! Whenever Steam launches a wrapped title (`flat3d-run %command%`), this module queries
@@ -22,18 +22,19 @@
 //!    are prefixed with `"settings: ..."` (`reason` code `"settings-error"`).
 //! 2. **Resolve & Validate Recipe**: Extracts `SteamAppId` (falling back to `SteamGameId`), locates
 //!    `<appid>-*.recipe` across `paths.recipe_dirs`, parses core metadata, and validates allowed
-//!    field values. Errors are prefixed with `"recipe: ..."` (`reason` code `"recipe-error"`).
+//!    field values (including optional exact `route:`). Errors are prefixed with `"recipe: ..."`
+//!    (`reason` code `"recipe-error"`).
 //! 3. **Unified 3D/Flat Decision ([`plan`] -> [`crate::launch_decision::decide`])**: Evaluates
 //!    static recipe gates (`no-recipe`, `not-safe`, `not-works-now`, `no-route`), the per-game 3D
 //!    switch (`game-switch-off`), and [`GlassesState`] (`glasses-not-connected`,
 //!    `glasses-normal-mode`, or `ThreeD { route }`).
 //! 4. **Route Application & `WINEDLLOVERRIDES` Merging**: When [`Plan::ThreeD`] is selected,
 //!    verifies `HOME` is non-empty, locates the installed Steam game folder, validates
-//!    route-specific keys, and calls [`ensure_applied`] to fetch pins and stage DLLs/profiles. If
-//!    both the inherited environment and the route define `WINEDLLOVERRIDES`,
-//!    [`merge_dll_overrides`] strips case-insensitive duplicate DLL names from the inherited value
-//!    and appends the route's override at the end so stereo proxy DLLs win without clobbering
-//!    unrelated user overrides (such as MangoHud, DXVK, or mod loaders).
+//!    route-specific keys against `recipe.route_id`, and calls [`ensure_applied`] to fetch pins and
+//!    stage DLLs/profiles. If both the inherited environment and the route define
+//!    `WINEDLLOVERRIDES`, [`merge_dll_overrides`] strips case-insensitive duplicate DLL names from
+//!    the inherited value and appends the route's override at the end so stereo proxy DLLs win
+//!    without clobbering unrelated user overrides (such as MangoHud, DXVK, or mod loaders).
 //! 5. **ExecSpec Assembly ([`exec_spec_with`])**: Prepends
 //!    `STEAM_COMPAT_LAUNCHER_SERVICE=proton` for 3D launches (required so Proton honors
 //!    `PROTON_REMOTE_DEBUG_CMD` for UEVR helper injection), applies route `env` overrides, and
@@ -80,7 +81,7 @@ pub struct Launch {
     /// Structured run metadata (`appid`, wrapper `pid`, and `3d` vs `flat` mode) persisted to
     /// `<state_dir>/runs/run-<pid>.txt`.
     pub record: RunRecord,
-    /// Human-readable one-line status summary (`"3d: <Route>"` or `"flat: <reason>"`) written to
+    /// Human-readable one-line status summary (`"3d: <route_id>"` or `"flat: <reason>"`) written to
     /// `run.log` and encoded into flat run records.
     pub message: String,
 }
@@ -367,7 +368,7 @@ pub fn prepare_with_route(
         Ok((plan, route_env)) => {
             let message = match &plan {
                 Plan::Flat { reason } => format!("flat: {}", reason.ui_reason()),
-                Plan::ThreeD { route } => format!("3d: {route:?}"),
+                Plan::ThreeD { route } => format!("3d: {route}"),
             };
             let mode = if matches!(plan, Plan::ThreeD { .. }) {
                 RunMode::ThreeD
@@ -465,7 +466,7 @@ pub fn run_with_glasses<T>(
             .find(|game| game.appid == id)
             .ok_or_else(not_installed)?;
         let settings = recipes::route_settings(&recipe_text);
-        recipes::check_route_settings(&recipe.route, &settings)
+        recipes::check_route_settings(recipe.route_id.as_deref(), &settings)
             .map_err(|e| format!("route: {e}"))?;
         ensure_applied(&game, recipe, &settings, paths, &mut *runner)
             .map_err(|e| format!("route: {e}"))

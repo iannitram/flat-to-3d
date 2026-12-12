@@ -479,6 +479,16 @@ pub fn put_back(rec: &UndoRecord) -> Vec<String> {
     restored
 }
 
+/// Shared best-effort rollback helper used by route `apply` transactions (`#434`).
+///
+/// Reverses every file creation, backup replacement, and newly created empty directory recorded in
+/// `record` via [`put_back`] and [`remove_created_dirs`], discarding step logs and leaving any
+/// on-disk undo journals untouched so every route module shares one rollback implementation.
+pub fn rollback(record: &UndoRecord) {
+    let _ = put_back(record);
+    remove_created_dirs(record);
+}
+
 /// Read and validate one game's undo journal for `key`.
 ///
 /// # Errors

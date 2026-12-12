@@ -51,7 +51,7 @@
 //!     `user_settings.py` outside our blocks in the meantime, those user edits are preserved!
 
 use crate::api::{ApiError, UndoResult};
-use crate::injectors::{Route, RouteEnv};
+use crate::injectors::RouteEnv;
 use crate::paths::EnginePaths;
 use crate::recipes::StoreKey;
 use crate::undo::{Replaced, UndoRecord};
@@ -148,9 +148,14 @@ pub fn check_exe(exe: &str) -> Result<(), ApiError> {
 /// Build the complete 3D [`RouteEnv`] for an Epic launch by delegating to
 /// [`crate::wrapper::exec_spec_with`] with [`crate::wrapper::Plan::ThreeD`], guaranteeing that Epic
 /// `user_settings.py` blocks and Steam `flat3d-run` launches derive identical baseline Proton flags.
-pub fn three_d_env(route: Route, injector: &RouteEnv) -> RouteEnv {
-    let spec =
-        crate::wrapper::exec_spec_with(&crate::wrapper::Plan::ThreeD { route }, &[], injector);
+pub fn three_d_env(route_id: &str, injector: &RouteEnv) -> RouteEnv {
+    let spec = crate::wrapper::exec_spec_with(
+        &crate::wrapper::Plan::ThreeD {
+            route: route_id.to_string(),
+        },
+        &[],
+        injector,
+    );
     RouteEnv {
         env: spec.env,
         unset: spec.unset,
