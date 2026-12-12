@@ -109,7 +109,7 @@ pub fn read_logs(p: &EnginePaths, max: usize) -> Vec<String> {
         {
             let (ts, rest) = match line
                 .split_once(' ')
-                .and_then(|(token, rest)| Some((token.parse::<u32>().ok().map(u64::from).or_else(|| token.parse::<u64>().ok())?, rest)))
+                .and_then(|(token, rest)| Some((token.parse::<u64>().ok()?, rest)))
             {
                 Some((ts, rest)) => {
                     previous_ts = ts;

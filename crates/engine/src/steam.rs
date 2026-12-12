@@ -764,7 +764,7 @@ mod tests {
                 ("a".into(), Value::Text("say \"hi\" C:\\Games".into())),
                 ("b".into(), Value::Text("x\\y".into())),
             ]
-        )
+        );
     }
 
     #[test]

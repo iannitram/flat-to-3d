@@ -1,3 +1,11 @@
+/**
+ * @file Quick Access Menu (QAM) React panel for SteamOS Game Mode.
+ *
+ * Polls `status` (glasses connection & `3840x1080` 3D mode state) and `rows` (installed games with
+ * per-game 3D switches and flat/3D explanations) every 2 seconds while the drawer is open,
+ * deduplicating overlapping polls through `polling.current` and guarding post-unmount state writes
+ * with `mounted.current`.
+ */
 import {
   ButtonItem,
   Field,
@@ -17,6 +25,7 @@ import type { DoctorReport, GameRow, StatusReport } from "./types";
 import { syncCollection } from "./collection";
 import { syncLaunchOptions } from "./launch";
 
+/** Root QAM panel component rendered inside Decky's drawer. */
 export function Content(): JSX.Element {
   const [glassesStatus, setGlassesStatus] = useState<StatusReport | null>(null);
   const [games, setGames] = useState<GameRow[]>([]);
@@ -27,6 +36,7 @@ export function Content(): JSX.Element {
   const mounted = useRef(true);
   const polling = useRef<Promise<void> | null>(null);
 
+  /** Fetches `status` and `rows` concurrently and replaces transient `pollErrors` atomically. */
   const poll = async () => {
     const [statusResult, rowsResult] = await Promise.all([status(), rows()]);
     if (!mounted.current) return;
@@ -38,6 +48,11 @@ export function Content(): JSX.Element {
     setPollErrors(nextErrors);
   };
 
+  /**
+   * Serializes status/row refreshes so a slow subprocess call cannot overlap with the 2 s timer.
+   * Passing `again = true` (after toggling a switch) waits for any in-flight poll and runs one
+   * fresh pass immediately afterward so the UI reflects the newly persisted switch.
+   */
   const refresh = async (again = false) => {
     if (polling.current) {
       await polling.current;
@@ -69,6 +84,7 @@ export function Content(): JSX.Element {
     };
   }, []);
 
+  /** Persists a per-game 3D toggle (`switch set <appid> on|off`) and forces a fresh row reload. */
   const runSwitch = async (row: GameRow, on: boolean) => {
     const result = await setSwitch(row.appid, on);
     if (!mounted.current) return;
@@ -76,6 +92,7 @@ export function Content(): JSX.Element {
     await refresh(true);
   };
 
+  /** Runs `flat3d-inject doctor` and displays any failing readiness checks with their `fix`. */
   const checkSetup = async () => {
     const result = await doctor();
     if (!mounted.current) return;

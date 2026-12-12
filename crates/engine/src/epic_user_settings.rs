@@ -90,7 +90,7 @@ pub fn begin_marker(app_name: &str) -> String {
     format!("{BEGIN_PREFIX}{app_name}{BEGIN_SUFFIX}")
 }
 
-/// Format the closing comment delimiter `# <<< flat-to-3d epic:{app_name} <<<`.
+/// Format the closing comment delimiter `# <<< flat-to-3d epic:<app_name> <<<`.
 pub fn end_marker(app_name: &str) -> String {
     format!("# <<< flat-to-3d epic:{app_name} <<<")
 }
