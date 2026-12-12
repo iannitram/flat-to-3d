@@ -412,30 +412,17 @@ pub fn route_of(stereo_route: &str) -> Route {
 /// Verify that a parsed [`Recipe`] passes all three safety and readiness gates required before any
 /// files are fetched or injected into a user's game install or Proton prefix.
 ///
-/// Checks in deterministic priority order:
-/// 1. `recipe.safe == "yes"` (anti-cheat / online ban safety gate),
-/// 2. `recipe.status == "works-now"` (verified end-to-end hardware status gate),
-/// 3. `route_of(&recipe.route) != Route::NoRoute` (a concrete injector backend exists).
+/// Delegates directly to [`crate::launch_decision::decide`] with `(`[`api::GlassesState::ThreeD`]`,
+/// true, Some(recipe))` and formats any refusal through
+/// [`crate::launch_decision::FlatReason::inject_refusal`] so `inject` shares the single decision
+/// module with zero duplicate recipe checks.
 pub fn check_injectable(recipe: &Recipe) -> Result<(), String> {
-    if recipe.safe != "yes" {
-        return Err(format!(
-            "{} is not safe to inject (stereo-safe is \"{}\")",
-            recipe.name, recipe.safe
-        ));
+    match crate::launch_decision::decide(api::GlassesState::ThreeD, true, Some(recipe)) {
+        crate::launch_decision::LaunchDecision::ThreeD { .. } => Ok(()),
+        crate::launch_decision::LaunchDecision::Flat { reason } => {
+            Err(reason.inject_refusal(&recipe.name))
+        }
     }
-    if recipe.status != "works-now" {
-        return Err(format!(
-            "{} is not works-now (stereo-status is \"{}\")",
-            recipe.name, recipe.status
-        ));
-    }
-    if route_of(&recipe.route) == Route::NoRoute {
-        return Err(format!(
-            "{} has no stereo route (stereo-route is \"{}\")",
-            recipe.name, recipe.route
-        ));
-    }
-    Ok(())
 }
 
 /// High-level CLI/API entry point (`flat3d-inject inject <appid>`) that validates a Steam game's

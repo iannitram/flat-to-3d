@@ -1,0 +1,211 @@
+//! Single pure decision gate choosing *"3D with this route, or flat for this reason"* (`#432`,
+//! ruling 77, `SPEC.md` M9, M30, M40).
+//!
+//! # Architectural Role
+//! Prior to `A1` / `X3`, four call sites independently evaluated subsets of recipe safety,
+//! readiness tier, route lookup, per-game 3D switches, and display mode:
+//! - [`crate::wrapper`] (`flat3d-run %command%` launch planning and run records),
+//! - [`crate::injectors::check_injectable`] (`flat3d-inject inject <appid>` safety/readiness gate),
+//! - [`crate::face::rows`] (`GameRow::plays_3d` and `GameRow::flat_reason` in both UI faces), and
+//! - [`crate::face::collection`] (`"3D Ready"` Steam library collection membership).
+//!
+//! [`decide`] consolidates all four checks into **one pure function** taking `(GlassesState,
+//! switch_on, Option<&Recipe>)` with zero filesystem or IPC reads, and [`FlatReason`] owns **all**
+//! machine-readable reason codes, human-facing UI/log wording, and `inject` refusal messages in
+//! one module so explanations never drift across Desktop Mode, Decky, `run.log`, and CLI commands.
+//!
+//! # Blocker Precedence Order
+//! [`decide`] evaluates preconditions from static game/recipe support to user preference to live
+//! hardware state:
+//! 1. [`FlatReason::NoRecipe`] (`recipe` is `None`)
+//! 2. [`FlatReason::NotSafe`] (`recipe.safe != "yes"`)
+//! 3. [`FlatReason::NotWorksNow`] (`recipe.status != "works-now"`)
+//! 4. [`FlatReason::NoRoute`] ([`crate::injectors::route_of`]`(&recipe.route) == Route::NoRoute`)
+//! 5. [`FlatReason::SwitchOff`] (`!switch_on`)
+//! 6. [`FlatReason::GlassesNotConnected`] (`glasses == GlassesState::NotConnected`)
+//! 7. [`FlatReason::GlassesNormalMode`] (`glasses == GlassesState::Normal`)
+//! 8. [`LaunchDecision::ThreeD`] (`glasses == GlassesState::ThreeD`, carrying the resolved
+//!    [`Route`])
+//!
+//! Ordering static recipe gates ahead of transient glasses state ensures an unverified or
+//! recipe-less title always displays `"No recipe yet"` or `"Status is Needs a build"` in the UI
+//! even when the glasses are unplugged or in `1920x1080` normal mode.
+
+use crate::api::GlassesState;
+use crate::injectors::{route_of, Route};
+use crate::recipes::Recipe;
+use crate::status::status_label;
+
+/// Ordered machine-readable reason codes emitted by [`FlatReason::code`].
+pub const DECISION_FLAT_CODES: [&str; 7] = [
+    "no-recipe",
+    "not-safe",
+    "not-works-now",
+    "no-route",
+    "game-switch-off",
+    "glasses-not-connected",
+    "glasses-normal-mode",
+];
+
+/// Outcome of [`decide`]: either engage Full-SBS 3D with a concrete [`Route`] or run flat for a
+/// typed [`FlatReason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchDecision {
+    /// Engage stereoscopic Full-SBS (`3840x1080`) 3D injection using `route`.
+    ThreeD {
+        /// Stereo backend resolved from the recipe's `stereo-route` declaration.
+        route: Route,
+    },
+    /// Launch or classify the game as standard 2D flat play for `reason`.
+    Flat {
+        /// Highest-priority blocker explaining why Full-SBS 3D is not active.
+        reason: FlatReason,
+    },
+}
+
+/// Typed explanation for why [`decide`] chose a flat launch instead of Full-SBS 3D.
+///
+/// Variants follow strict static-to-dynamic precedence so UI badges, `run.log` entries, active
+/// `runs/run-<pid>.txt` records, and `inject` refusals report the most fundamental blocker first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlatReason {
+    /// No validated `.recipe` file exists for this game.
+    NoRecipe,
+    /// Recipe's `stereo-safe` value is not `"yes"` (anti-cheat or online safety blocker).
+    NotSafe {
+        /// Raw `stereo-safe` value from the recipe (for example `"no"` or `"offline"`).
+        safe: String,
+    },
+    /// Recipe's `stereo-status` tier is not yet `"works-now"`.
+    NotWorksNow {
+        /// Raw `stereo-status` token from the recipe (for example `"build"` or `"likely"`).
+        status: String,
+    },
+    /// Recipe's `stereo-route` does not map to a concrete stereo backend ([`Route::NoRoute`]).
+    NoRoute {
+        /// Raw `stereo-route` string from the recipe (for example `"none"`).
+        route: String,
+    },
+    /// The user turned off this game's per-game 3D switch in `~/.config/flat3d/settings`.
+    SwitchOff,
+    /// No supported stereoscopic glasses are connected on any DRM connector.
+    GlassesNotConnected,
+    /// Glasses are connected in standard 2D mode (`1920x1080`) rather than `3840x1080` 3D mode.
+    GlassesNormalMode,
+}
+
+impl FlatReason {
+    /// Compact machine-readable token recorded in `runs/run-<pid>.txt` (`reason\t<code>`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoRecipe => "no-recipe",
+            Self::NotSafe { .. } => "not-safe",
+            Self::NotWorksNow { .. } => "not-works-now",
+            Self::NoRoute { .. } => "no-route",
+            Self::SwitchOff => "game-switch-off",
+            Self::GlassesNotConnected => "glasses-not-connected",
+            Self::GlassesNormalMode => "glasses-normal-mode",
+        }
+    }
+
+    /// Human-facing explanation displayed in `GameRow.flat_reason` (Desktop Mode and Decky) and
+    /// logged by `flat3d-run` to `~/.local/state/flat3d/run.log`.
+    pub fn ui_reason(&self) -> String {
+        match self {
+            Self::NoRecipe => "No recipe yet".to_string(),
+            Self::NotSafe { .. } => "Not safe to inject".to_string(),
+            Self::NotWorksNow { status } => format!("Status is {}", status_label(status)),
+            Self::NoRoute { .. } => "No stereo route".to_string(),
+            Self::SwitchOff => "3D switch is off".to_string(),
+            Self::GlassesNotConnected => "Glasses are not connected".to_string(),
+            Self::GlassesNormalMode => "Glasses are in normal mode (switch to 3D mode)".to_string(),
+        }
+    }
+
+    /// Detailed refusal diagnostic returned by [`crate::injectors::check_injectable`] when
+    /// `flat3d-inject inject` refuses to stage a recipe for `game_name`.
+    pub fn inject_refusal(&self, game_name: &str) -> String {
+        match self {
+            Self::NotSafe { safe } => {
+                format!("{game_name} is not safe to inject (stereo-safe is \"{safe}\")")
+            }
+            Self::NotWorksNow { status } => {
+                format!("{game_name} is not works-now (stereo-status is \"{status}\")")
+            }
+            Self::NoRoute { route } => {
+                format!("{game_name} has no stereo route (stereo-route is \"{route}\")")
+            }
+            Self::NoRecipe => format!("{game_name} has no recipe"),
+            Self::SwitchOff => format!("{game_name} has its 3D switch turned off"),
+            Self::GlassesNotConnected => format!("{game_name}: glasses are not connected"),
+            Self::GlassesNormalMode => {
+                format!("{game_name}: glasses are in normal mode (switch to 3D mode)")
+            }
+        }
+    }
+
+    /// Maps a rendered [`Self::ui_reason`] phrase back to its canonical [`Self::code`] token so
+    /// [`crate::wrapper::record_text`] derives run-record reason codes without duplicating any
+    /// wording literals outside this module.
+    pub fn code_from_ui_reason(text: &str) -> Option<&'static str> {
+        match text {
+            "No recipe yet" => Some("no-recipe"),
+            "Not safe to inject" => Some("not-safe"),
+            "No stereo route" => Some("no-route"),
+            "3D switch is off" => Some("game-switch-off"),
+            "Glasses are not connected" => Some("glasses-not-connected"),
+            "Glasses are in normal mode (switch to 3D mode)" => Some("glasses-normal-mode"),
+            _ if text.starts_with("Status is ") => Some("not-works-now"),
+            _ => None,
+        }
+    }
+}
+
+/// Pure launch policy deciding whether a game runs in Full-SBS 3D or flat 2D mode.
+///
+/// Shared by `flat3d-run` ([`crate::wrapper::plan`]), `flat3d-inject inject`
+/// ([`crate::injectors::check_injectable`]), UI library rows ([`crate::face::rows::game_rows`]),
+/// and Steam's `"3D Ready"` collection ([`crate::face::collection::three_d_ready_appids`]).
+pub fn decide(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -> LaunchDecision {
+    let Some(recipe) = recipe else {
+        return LaunchDecision::Flat {
+            reason: FlatReason::NoRecipe,
+        };
+    };
+    if recipe.safe != "yes" {
+        return LaunchDecision::Flat {
+            reason: FlatReason::NotSafe {
+                safe: recipe.safe.clone(),
+            },
+        };
+    }
+    if recipe.status != "works-now" {
+        return LaunchDecision::Flat {
+            reason: FlatReason::NotWorksNow {
+                status: recipe.status.clone(),
+            },
+        };
+    }
+    let route = route_of(&recipe.route);
+    if route == Route::NoRoute {
+        return LaunchDecision::Flat {
+            reason: FlatReason::NoRoute {
+                route: recipe.route.clone(),
+            },
+        };
+    }
+    if !switch_on {
+        return LaunchDecision::Flat {
+            reason: FlatReason::SwitchOff,
+        };
+    }
+    match glasses {
+        GlassesState::NotConnected => LaunchDecision::Flat {
+            reason: FlatReason::GlassesNotConnected,
+        },
+        GlassesState::Normal => LaunchDecision::Flat {
+            reason: FlatReason::GlassesNormalMode,
+        },
+        GlassesState::ThreeD => LaunchDecision::ThreeD { route },
+    }
+}

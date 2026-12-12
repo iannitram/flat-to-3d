@@ -1,7 +1,8 @@
-use flat3d_inject::api::Game;
+use flat3d_inject::api::{Game, GlassesState};
+use flat3d_inject::recipes::{Recipe, StoreKey};
 use flat3d_inject::rows::game_rows;
 use flat3d_inject::switches::Settings;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn g(appid: u32, name: &str, status: &str, has_recipe: bool) -> Game {
     Game {
@@ -12,6 +13,25 @@ fn g(appid: u32, name: &str, status: &str, has_recipe: bool) -> Game {
         has_recipe,
     }
 }
+
+fn r(appid: u32, name: &str, status: &str, route: &str, safe: &str) -> (StoreKey, Recipe) {
+    (
+        StoreKey::Steam(appid),
+        Recipe {
+            appid,
+            name: name.into(),
+            status: status.into(),
+            route: route.into(),
+            engine: "custom".into(),
+            api: "dx12".into(),
+            mod_url: "none".into(),
+            free: "yes".into(),
+            safe: safe.into(),
+            checked: "2026-12-11".into(),
+        },
+    )
+}
+
 fn games() -> Vec<Game> {
     vec![
         g(3, "Untested One", "untested", false),
@@ -19,6 +39,14 @@ fn games() -> Vec<Game> {
         g(1, "Spider-Man 2", "works-now", true),
     ]
 }
+
+fn recipes() -> BTreeMap<StoreKey, Recipe> {
+    BTreeMap::from([
+        r(1, "Spider-Man 2", "works-now", "build: port spidy", "yes"),
+        r(2, "Control", "likely", "geo-11", "yes"),
+    ])
+}
+
 fn settings(off: &[u32]) -> Settings {
     Settings {
         off: BTreeSet::from_iter(off.iter().copied()),
@@ -27,7 +55,13 @@ fn settings(off: &[u32]) -> Settings {
 
 #[test]
 fn rows_are_sorted_with_label_and_colour() {
-    let got = game_rows(&games(), "all", &settings(&[]), true);
+    let got = game_rows(
+        &games(),
+        &recipes(),
+        "all",
+        &settings(&[]),
+        GlassesState::ThreeD,
+    );
     assert_eq!(
         got.iter().map(|r| r.appid).collect::<Vec<_>>(),
         vec![1, 2, 3]
@@ -42,7 +76,13 @@ fn rows_are_sorted_with_label_and_colour() {
 
 #[test]
 fn only_a_works_now_game_with_a_recipe_a_switch_and_glasses_in_3d_plays_in_3d() {
-    let got = game_rows(&games(), "all", &settings(&[]), true);
+    let got = game_rows(
+        &games(),
+        &recipes(),
+        "all",
+        &settings(&[]),
+        GlassesState::ThreeD,
+    );
     assert_eq!(
         got.iter().map(|r| r.plays_3d).collect::<Vec<_>>(),
         vec![true, false, false]
@@ -53,12 +93,37 @@ fn only_a_works_now_game_with_a_recipe_a_switch_and_glasses_in_3d_plays_in_3d() 
 }
 
 #[test]
-fn switch_off_and_glasses_not_3d_report_reasons() {
-    let got = game_rows(&games(), "all", &settings(&[1]), true);
+fn switch_off_and_glasses_states_report_unified_reasons() {
+    let got = game_rows(
+        &games(),
+        &recipes(),
+        "all",
+        &settings(&[1]),
+        GlassesState::ThreeD,
+    );
     assert_eq!(got[0].flat_reason, Some("3D switch is off".into()));
-    let got = game_rows(&games(), "all", &settings(&[]), false);
+
+    let got = game_rows(
+        &games(),
+        &recipes(),
+        "all",
+        &settings(&[]),
+        GlassesState::NotConnected,
+    );
+    assert_eq!(got[0].flat_reason, Some("Glasses are not connected".into()));
+
+    let got = game_rows(
+        &games(),
+        &recipes(),
+        "all",
+        &settings(&[]),
+        GlassesState::Normal,
+    );
     assert_eq!(
         got[0].flat_reason,
-        Some("Glasses are not in 3D mode".into())
+        Some("Glasses are in normal mode (switch to 3D mode)".into())
     );
+    // Static recipe blockers still show even when glasses are unplugged.
+    assert_eq!(got[1].flat_reason, Some("Status is Likely".into()));
+    assert_eq!(got[2].flat_reason, Some("No recipe yet".into()));
 }

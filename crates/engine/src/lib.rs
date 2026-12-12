@@ -22,9 +22,10 @@
 //!   cleanup), [`recipes`] (store-keyed `.recipe` parser and validator), [`catalog`] (installed
 //!   games joined with recipes), [`glasses`] (stateless `/sys/class/drm` + `.display` glasses
 //!   detector), and [`systems`] (OS/GPU profile matching for `doctor`).
-//! - **Launch & Persistence**: [`wrapper`] (`flat3d-run` execution pipeline), [`injectors`]
-//!   (stereo route handlers and SHA-256-pinned downloads), [`undo`] and [`ini_patch`] (reversible
-//!   game-tree edits), [`launch_options`] (`flat3d-run %command%` composition), [`switches`]
+//! - **Launch & Persistence**: [`launch_decision`] (single 3D-or-flat policy and `FlatReason`
+//!   wording), [`wrapper`] (`flat3d-run` execution pipeline), [`injectors`] (stereo route handlers
+//!   and SHA-256-pinned downloads), [`undo`] and [`ini_patch`] (reversible game-tree edits),
+//!   [`launch_options`] (`flat3d-run %command%` composition), [`switches`]
 //!   (`~/.config/flat3d/settings`), [`install`] (`~/.local/` user-space installer), [`runs`], and
 //!   [`state`].
 //! - **Infrastructure & CLI**: [`paths`] (`EnginePaths` XDG resolution), [`fsx`] (atomic file
@@ -42,6 +43,7 @@ pub mod glasses;
 pub mod ini_patch;
 pub mod injectors;
 pub mod install;
+pub mod launch_decision;
 pub mod launch_options;
 pub mod paths;
 pub mod recipes;

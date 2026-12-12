@@ -3,12 +3,17 @@
 //!
 //! # Architectural Role
 //! Rather than letting Desktop Mode and Decky independently join [`crate::api::Game`] records with
-//! `~/.config/flat3d/settings` switches, status badge colours, and Xreal One Pro glasses state—which
-//! would risk diverging explanations for *why* a game launches flat instead of 3D—[`game_rows`]
-//! computes every UI cell in one pure pass (re-exported as [`crate::api::GameRow`] and served over
-//! JSON by `flat3d-inject rows [--filter <status>|all] --json`).
+//! `~/.config/flat3d/settings` switches, validated `.recipe` metadata, status badge colours, and
+//! [`GlassesState`]—which would risk diverging explanations for *why* a game launches flat instead
+//! of 3D—[`game_rows`] computes every UI cell in one pure pass via
+//! [`crate::launch_decision::decide`] (re-exported as [`crate::api::GameRow`] and served over JSON
+//! by `flat3d-inject rows [--filter <status>|all] --json`).
 
-use crate::api::Game;
+use std::collections::BTreeMap;
+
+use crate::api::{Game, GlassesState};
+use crate::launch_decision::{decide, LaunchDecision};
+use crate::recipes::{Recipe, StoreKey};
 use crate::status::{filter_by_status, sort_games, status_colour, status_label};
 use crate::switches::Settings;
 
@@ -31,58 +36,45 @@ pub struct GameRow {
     /// `true` iff launching this game right now will activate Full-SBS 3D (`flat_reason.is_none()`).
     pub plays_3d: bool,
     /// When `plays_3d` is `false`, explains the highest-priority blocker causing the game to launch
-    /// flat (`"No recipe yet"`, `"Status is ..."`, `"3D switch is off"`, or
-    /// `"Glasses are not in 3D mode"`). `None` when `plays_3d` is `true`.
+    /// flat via [`crate::launch_decision::FlatReason::ui_reason`]. `None` when `plays_3d` is `true`.
     pub flat_reason: Option<String>,
 }
 
-/// Evaluates why a game would launch flat instead of in Full-SBS 3D, returning `None` when all
-/// four preconditions for 3D play are satisfied.
+/// Evaluates why a game would launch flat instead of in Full-SBS 3D, returning `None` when
+/// [`crate::launch_decision::decide`] selects [`LaunchDecision::ThreeD`].
 ///
-/// # Blocker Precedence Order
-/// Checks are ordered from static game support to transient session state so the UI always shows
-/// the most fundamental explanation first:
-/// 1. Missing `.recipe` file -> `"No recipe yet"`.
-/// 2. Recipe not yet at `"works-now"` readiness -> `"Status is <label>"`.
-/// 3. User turned off the per-game switch in `settings` -> `"3D switch is off"`.
-/// 4. Xreal One Pro glasses are unplugged or in `1920x1080` 2D mode -> `"Glasses are not in 3D mode"`.
+/// Delegates 100% of both decision precedence and human wording to [`crate::launch_decision`] so
+/// UI row subtitles always match `flat3d-run` logs and `"3D Ready"` collection membership.
 pub fn flat_reason(
-    glasses_3d: bool,
+    glasses: GlassesState,
     switch_on: bool,
-    has_recipe: bool,
-    status: &str,
+    recipe: Option<&Recipe>,
 ) -> Option<String> {
-    if !has_recipe {
-        return Some("No recipe yet".into());
+    match decide(glasses, switch_on, recipe) {
+        LaunchDecision::ThreeD { .. } => None,
+        LaunchDecision::Flat { reason } => Some(reason.ui_reason()),
     }
-    if status != "works-now" {
-        return Some(format!("Status is {}", status_label(status)));
-    }
-    if !switch_on {
-        return Some("3D switch is off".into());
-    }
-    if !glasses_3d {
-        return Some("Glasses are not in 3D mode".into());
-    }
-    None
 }
 
 /// Filters, sorts, and projects installed `games` into UI-ready [`GameRow`] records.
 ///
 /// Applies [`filter_by_status`] (`"all"` or a specific tier) and [`sort_games`] (status rank ->
-/// case-insensitive title -> store key), joins each title's per-game switch from `settings`, and
-/// attaches [`flat_reason`] against the current `glasses_3d` display state.
+/// case-insensitive title -> store key), joins each title's per-game switch from `settings` and
+/// validated [`Recipe`] from `recipes`, and derives `plays_3d` / `flat_reason` against `glasses`
+/// via [`flat_reason`].
 pub fn game_rows(
     games: &[Game],
+    recipes: &BTreeMap<StoreKey, Recipe>,
     filter: &str,
     settings: &Settings,
-    glasses_3d: bool,
+    glasses: GlassesState,
 ) -> Vec<GameRow> {
     sort_games(&filter_by_status(games, filter))
         .into_iter()
         .map(|game| {
             let switch_on = settings.game_on(game.appid);
-            let reason = flat_reason(glasses_3d, switch_on, game.has_recipe, &game.status);
+            let recipe = game.has_recipe.then(|| recipes.get(&game.key())).flatten();
+            let reason = flat_reason(glasses, switch_on, recipe);
             GameRow {
                 appid: game.appid,
                 name: game.name.clone(),
