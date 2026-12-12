@@ -7,7 +7,6 @@ fn write_then_read_round_trips_and_missing_file_defaults() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(read_settings(&path).unwrap(), Settings::default());
     let settings = Settings {
-        auto_3d: false,
         off: BTreeSet::from([5, 9]),
     };
     write_settings(&path, &settings).unwrap();

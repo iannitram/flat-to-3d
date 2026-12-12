@@ -32,7 +32,7 @@ async function syncOne(
 ): Promise<void> {
   const { appDetailsStore, SteamClient } = window;
   try {
-    await appDetailsStore.RequestAppDetails(id);
+    await appDetailsStore.ReglassesAppDetails(id);
     const cur = appDetailsStore.GetAppDetails(id)?.strLaunchOptions ?? "";
     const r = await launch(verb, id, cur);
     if (!r.ok) {

@@ -67,10 +67,10 @@ class RunEngineTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_slow_engine_times_out(self):
         self.fake("exec sleep 5")
-        got = await main.run_engine("start-3d", timeout=0.3)
+        got = await main.run_engine("doctor", timeout=0.3)
         self.assertEqual(
             got,
-            {"ok": False, "command": "start-3d",
+            {"ok": False, "command": "doctor",
              "error": {"code": "command-failed", "message": "timed out after 0.3s"}},
         )
 

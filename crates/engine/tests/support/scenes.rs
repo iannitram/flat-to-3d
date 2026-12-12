@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use flat3d_inject::api::{LinkSnapshot, LinkState};
 use flat3d_inject::paths::EnginePaths;
 use std::collections::BTreeMap;
 use std::fs;
@@ -85,36 +84,8 @@ fn add_game(library: &Path, appid: u32, name: &str, dir: &str) {
     .unwrap();
 }
 
-pub fn link_ready_fresh(case: &str) -> EnginePaths {
-    let paths = no_steam(case);
-    let mut snapshot = LinkSnapshot::stopped(flat3d_inject::sys::unix_now());
-    snapshot.state = LinkState::Ready;
-    snapshot.message = "Link is ready.".into();
-    snapshot.updated = flat3d_inject::sys::unix_now();
-    write_snapshot(&paths, &snapshot);
-    paths
-}
-
-pub fn link_stale(case: &str) -> EnginePaths {
-    let paths = no_steam(case);
-    let mut snapshot = LinkSnapshot::stopped(flat3d_inject::sys::unix_now().saturating_sub(11));
-    snapshot.state = LinkState::Ready;
-    snapshot.message = "Link is ready.".into();
-    snapshot.updated = flat3d_inject::sys::unix_now().saturating_sub(11);
-    write_snapshot(&paths, &snapshot);
-    paths
-}
-
 pub fn write_recipe(paths: &EnginePaths, file_name: &str, text: &str) {
     let recipes = &paths.recipe_dirs[0];
     fs::create_dir_all(recipes).unwrap();
     fs::write(recipes.join(file_name), text).unwrap();
-}
-
-pub fn write_snapshot(paths: &EnginePaths, snapshot: &LinkSnapshot) {
-    fs::create_dir_all(&paths.state_dir).unwrap();
-    let path = PathBuf::from(flat3d_inject::state::snapshot_path(
-        &paths.state_dir.to_string_lossy(),
-    ));
-    fs::write(path, serde_json::to_vec(snapshot).unwrap()).unwrap();
 }

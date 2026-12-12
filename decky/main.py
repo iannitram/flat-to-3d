@@ -36,7 +36,6 @@ def _fix_modes() -> None:
     paths = (
         ENGINE,
         os.path.join(engine_dir, "flat3d-run"),
-        os.path.join(engine_dir, "tools", "adb"),
     )
     for path in paths:
         try:
@@ -91,15 +90,6 @@ async def _stop_engine(proc, communication) -> None:
 class Plugin:
     def __init__(self) -> None:
         self.log = decky.logger if decky is not None else logging.getLogger("flat3d")
-
-    async def list_games(self) -> dict:
-        return await run_engine("list")
-
-    async def inject(self, appid: object = None) -> dict:
-        return await run_engine("inject", "" if appid is None else str(appid))
-
-    async def start_3d(self) -> dict:
-        return await run_engine("start-3d")
 
     async def engine(self, args: list) -> dict:
         return await run_engine(*[str(a) for a in args])

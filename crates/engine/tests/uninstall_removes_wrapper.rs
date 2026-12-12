@@ -18,12 +18,7 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     for (path, data) in [
         ("flat3d-inject", "inject"),
         ("flat3d-run", "run"),
-        ("flat3d-viewer", "viewer"),
-        ("tools/adb", "adb"),
-        ("tools/lib/libusb.so", "lib"),
         ("recipes/1-a.recipe", "recipe"),
-        ("libflat3d_ui_layer.so", "layer"),
-        ("VkLayer_FLAT3D_ui.json", "manifest"),
     ] {
         let file = src.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -56,17 +51,14 @@ fn apply(home: &std::path::Path, appid: u32, before: &str) -> String {
 fn install_home(home: &std::path::Path, src: &std::path::Path) -> String {
     let home = home.to_string_lossy().into_owned();
     let src = src.to_string_lossy().into_owned();
-    let mut install_plan = install::install_plan(&home, &src);
-    let no_rule = format!("{home}/outside/70-flat3d-quest.rules");
-    install_plan.udev_rule = no_rule.clone();
+    let install_plan = install::install_plan(&home, &src);
     install::execute(&install_plan, &mut FakeRunner::new()).unwrap();
-    no_rule
+    String::new()
 }
 
-fn uninstall_home(home: &std::path::Path, no_rule: &str) {
+fn uninstall_home(home: &std::path::Path, _unused: &str) {
     let home = home.to_string_lossy().into_owned();
-    let mut uninstall_plan = install::uninstall_plan(&home);
-    uninstall_plan.udev_rule = no_rule.to_string();
+    let uninstall_plan = install::uninstall_plan(&home);
     install::execute_uninstall(&uninstall_plan, &mut FakeRunner::new()).unwrap();
 }
 
