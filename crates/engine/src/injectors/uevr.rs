@@ -1,3 +1,57 @@
+//! Unreal Engine 4/5 stereoscopic 3D route (`Route::Uevr`): Proton prefix profile staging and
+//! `PROTON_REMOTE_DEBUG_CMD` DLL injection.
+//!
+//! # Architectural Purpose
+//! Unreal Engine 4 and 5 titles compiled without native VR shipping hooks can be converted into
+//! stereoscopic Full-SBS (`3840x1080`) displays for the Xreal One Pro by injecting `openxr_loader.dll`
+//! (a custom Full-SBS OpenXR runtime loader) and `UEVRBackend.dll` into the running Windows game
+//! process inside Proton, paired with a per-executable profile directory inside the game's Proton
+//! prefix.
+//!
+//! # Proton Prefix & Filesystem Layout
+//! Given a Steam game installed under `<library>/steamapps/common/<GameFolder>`, its Proton prefix
+//! lives two levels up at `<library>/steamapps/compatdata/<appid>/pfx/`. UEVR reads its profile
+//! configuration from:
+//! ```text
+//! <library>/steamapps/compatdata/<appid>/pfx/drive_c/users/steamuser/AppData/Roaming/UnrealVRMod/<exe_stem>/
+//!   ├── .flat3d-applied                 # Empty sentinel marking active flat-to-3d ownership
+//!   ├── config.txt                      # Stereo rendering method + OpenXR runtime override
+//!   ├── config.txt.flat3d-backup        # Saved flat/user config.txt (only when one pre-existed)
+//!   └── <companion files>               # Optional community uevr-profile files (cameras.txt, uobjecthook/*)
+//! ```
+//!
+//! # Launch-Time Proton Injection Mechanics ([`debug_cmd`] & [`apply_with_profile`])
+//! Rather than modifying game executables on disk, UEVR DLL injection happens dynamically inside the
+//! Wine/Proton session at launch time:
+//! 1. [`crate::wrapper::exec_spec_with`] sets `STEAM_COMPAT_LAUNCHER_SERVICE=proton`.
+//! 2. This module sets `PROTON_REMOTE_DEBUG_CMD` to a POSIX single-quoted command invoking the
+//!    cross-compiled Windows helper `<data_dir>/bin/flat3d-uevr-inject.exe`:
+//!    ```text
+//!    '<data_dir>/bin/flat3d-uevr-inject.exe' --exe '<exe_stem>' --delay 15 \
+//!      --dll 'Z:\...\openxr_loader.dll' --dll 'Z:\...\UEVRBackend.dll'
+//!    ```
+//!    Notice that `flat3d-uevr-inject.exe` itself is passed as a Linux host path (Proton launches
+//!    the remote debug command from Linux), whereas `--dll` arguments use Wine `Z:\` drive paths
+//!    ([`win_path`]) because `flat3d-uevr-inject.exe` calls Windows `LoadLibraryW` inside the Wine
+//!    namespace after waiting `--delay` seconds for the shipping `.exe` to initialize Direct3D.
+//! 3. `XR_RUNTIME_JSON` is added to `RouteEnv::unset` so any host Monado/WiVRn/SteamVR OpenXR JSON
+//!    manifest does not override UEVR's request for our bundled `openxr_loader.dll`.
+//!
+//! # Atomicity, Double-Apply Protection & Rollback
+//! - **Double-Apply Refusal**: If `.flat3d-applied` or `config.txt.flat3d-backup` already exists,
+//!   [`apply_with_profile`] and [`apply`] refuse with `"refused: ..."`. Without this gate, a second
+//!   apply would back up our *3D* `config.txt` over the user's original flat profile, causing `undo`
+//!   to leave the game stuck in 3D.
+//! - **Two-Step Partial Backup**: Pre-existing `config.txt` is copied first to
+//!   `config.txt.flat3d-backup.partial` and atomically renamed to `config.txt.flat3d-backup` only
+//!   once the copy succeeds, so an interrupted copy (e.g., ENOSPC) never leaves a corrupt backup
+//!   file blocking future retries.
+//! - **Staged Companion Copies ([`copy_over`])**: Community profile files copy to `<target>.flat3d-new`,
+//!   move any pre-existing `<target>` to `<target>.flat3d-backup`, and rename `.flat3d-new` into
+//!   place—restoring `<target>` immediately if the final rename fails.
+//! - **Full Rollback ([`rollback`])**: Any error mid-apply reverses `record.replaced`, removes
+//!   `record.created`, and prunes newly created empty directories deepest-first.
+
 use crate::injectors::{fetch, uevr_profile, RouteEnv};
 use crate::paths::EnginePaths;
 use crate::recipes::RouteSettings;
@@ -6,31 +60,60 @@ use crate::undo::{Replaced, UndoRecord};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Pinned upstream UEVR release directory name expected under `<cache_dir>/uevr/<UEVR_VERSION>/`.
 pub const UEVR_VERSION: &str = "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d";
+
+/// Ordered list of Windows DLLs injected into the target Unreal Engine shipping process.
+///
+/// `openxr_loader.dll` is loaded first so its symbols and Full-SBS OpenXR runtime shim are already
+/// mapped in memory when `UEVRBackend.dll` initializes `Frontend_RequestedRuntime=openxr_loader.dll`.
 pub const UEVR_DLLS: [&str; 2] = ["openxr_loader.dll", "UEVRBackend.dll"];
+
+/// Filename of our cross-compiled Windows helper binary installed at `<data_dir>/bin/` that waits
+/// for the Unreal shipping process and injects [`UEVR_DLLS`].
 pub const INJECTOR_EXE: &str = "flat3d-uevr-inject.exe";
+
+/// Default post-launch delay (in seconds) before `flat3d-uevr-inject.exe` attaches to the game
+/// executable when a recipe omits `uevr-delay`.
 pub const DEFAULT_DELAY_S: u32 = 15;
 
+/// Parsed launch-time and optional profile parameters extracted from a recipe's `uevr-*` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UevrExtras {
+    /// Target Windows process stem without `.exe` (e.g., `"Game-Win64-Shipping"`), used both as the
+    /// `UnrealVRMod/<exe_stem>/` folder name and `--exe` filter for `flat3d-uevr-inject.exe`.
     pub exe_stem: String,
+    /// Seconds (`0..=120`) for `flat3d-uevr-inject.exe` to wait before injecting DLLs.
     pub delay_s: u32,
+    /// Optional explicit override for UEVR's `VR_NativeStereoFix` (`true` / `false`).
     pub native_stereo_fix: Option<bool>,
+    /// Optional `packaging/pins` key (`[a-z0-9-]+`) naming a community UEVR profile archive.
     pub profile: Option<String>,
 }
 
+/// Stereoscopic frame submission mode written to `VR_RenderingMethod` in UEVR's `config.txt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rendering {
+    /// Single-pass / engine-native stereo rendering (`VR_RenderingMethod=0`); highest performance
+    /// and zero eye-alternation judder when the game's UE4/5 renderer supports stereo instancing.
     NativeStereo,
+    /// Alternating eye rendering (`VR_RenderingMethod=1` + `VR_SyncedSequentialMethod=1`); fallback
+    /// for titles whose shaders break under single-pass native stereo.
     SynchronizedSequential,
 }
 
+/// Core UEVR stereo profile settings converted from `uevr-rendering` and `uevr-2d-screen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UevrSettings {
+    /// Selected stereoscopic rendering strategy (`native` vs `synced`).
     pub rendering: Rendering,
+    /// Whether UEVR starts in 2D virtual screen mode (`VR_2DScreenMode=true`) for menus/cutscenes
+    /// or full 3D stereo mode (`VR_2DScreenMode=false`).
     pub screen_2d: bool,
 }
 
+/// Render the baseline `VR_RenderingMethod` (plus `VR_SyncedSequentialMethod=1` when synchronized)
+/// and `VR_2DScreenMode` lines for UEVR's `config.txt`.
 pub fn profile_text(settings: &UevrSettings) -> String {
     let mut text = match settings.rendering {
         Rendering::NativeStereo => "VR_RenderingMethod=0\n".to_owned(),
@@ -46,6 +129,8 @@ pub fn profile_text(settings: &UevrSettings) -> String {
     text
 }
 
+/// Strip an optional trailing `.exe` suffix (case-insensitively, UTF-8 boundary safe) from an
+/// executable filename because UEVR names its profile folders after the bare executable stem.
 fn strip_exe(name: &str) -> &str {
     let cut = name.len().saturating_sub(4);
     match name.get(cut..) {
@@ -54,6 +139,8 @@ fn strip_exe(name: &str) -> &str {
     }
 }
 
+/// Build `<compatdata>/<appid>/pfx/drive_c/users/steamuser/AppData/Roaming/UnrealVRMod/<stem>`
+/// for an already-stripped executable stem.
 fn profile_dir_for_stem(compatdata: &Path, appid: u32, stem: &str) -> PathBuf {
     compatdata
         .join(appid.to_string())
@@ -61,6 +148,8 @@ fn profile_dir_for_stem(compatdata: &Path, appid: u32, stem: &str) -> PathBuf {
         .join(stem)
 }
 
+/// Compute the UEVR profile directory inside `compatdata` for `appid` and `exe_name` (automatically
+/// stripping any trailing `.exe` extension).
 pub fn profile_dir(compatdata: &Path, appid: u32, exe_name: &str) -> PathBuf {
     profile_dir_for_stem(compatdata, appid, strip_exe(exe_name))
 }
@@ -76,17 +165,21 @@ pub const BACKUP_PARTIAL_FILE: &str = "config.txt.flat3d-backup.partial";
 /// undo removes it, and while it exists a second apply is refused.
 pub const MARKER_FILE: &str = ".flat3d-applied";
 
-/// What applying the UEVR route did.
+/// Result of staging a UEVR profile into a game's Proton prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// Every change, for undo.
+    /// Complete undo journal of created files, replaced backups, and newly created directories.
     pub record: UndoRecord,
-    /// The environment the wrapper starts the game with. Empty for now: the real UEVR
-    /// environment comes with the device half of #51, which waits on #32.
+    /// Environment `(KEY, VALUE)` pairs generated by the apply step (`PROTON_REMOTE_DEBUG_CMD` for
+    /// [`apply_with`], or empty for standalone prefix-only [`apply`]).
     pub env: Vec<(String, String)>,
 }
 
-/// Convert route settings to the UEVR profile fields.
+/// Parse `uevr-rendering` (default `"native"`) and `uevr-2d-screen` (default `"no"`) from `s` into
+/// [`UevrSettings`].
+///
+/// # Errors
+/// Returns `"bad-recipe: ..."` if either key carries an unrecognized value.
 pub fn settings_from(s: &RouteSettings) -> Result<UevrSettings, String> {
     let rendering = match s
         .get("uevr-rendering")
@@ -108,7 +201,15 @@ pub fn settings_from(s: &RouteSettings) -> Result<UevrSettings, String> {
     })
 }
 
-/// Read launch-time values from the UEVR route settings.
+/// Parse `uevr-exe` (required), `uevr-delay` (`0..=120`, default [`DEFAULT_DELAY_S`]),
+/// `uevr-native-stereo-fix` (`yes`/`no`), and `uevr-profile` (`[a-z0-9-]+` pin key) from `s`.
+///
+/// Rejects path traversal tokens (`.`, `..`, `/`, `\`, `\0`) in `uevr-exe` so the resulting stem
+/// cannot escape `UnrealVRMod/` inside the Proton prefix.
+///
+/// # Errors
+/// Returns `"bad-recipe: ..."` when `uevr-exe` is missing or contains path separators, or when any
+/// optional setting is out of range or malformed.
 pub fn extras_from(s: &RouteSettings) -> Result<UevrExtras, String> {
     let exe = s
         .get("uevr-exe")
@@ -157,6 +258,11 @@ pub fn extras_from(s: &RouteSettings) -> Result<UevrExtras, String> {
     })
 }
 
+/// Build the complete engine-owned `config.txt` block by extending [`profile_text`] with optional
+/// `VR_NativeStereoFix=true|false` and `Frontend_RequestedRuntime=openxr_loader.dll`.
+///
+/// Setting `Frontend_RequestedRuntime=openxr_loader.dll` forces `UEVRBackend.dll` to bind to our
+/// injected OpenXR Full-SBS loader rather than probing SteamVR (`openvr_api.dll`).
 pub fn profile_text_full(settings: &UevrSettings, extras: &UevrExtras) -> String {
     let mut text = profile_text(settings);
     if let Some(value) = extras.native_stereo_fix {
@@ -170,22 +276,32 @@ pub fn profile_text_full(settings: &UevrSettings, extras: &UevrExtras) -> String
     text
 }
 
+/// Return `<cache_dir>/uevr/<UEVR_VERSION>` where [`UEVR_DLLS`] are unpacked by `fetch`.
 pub fn uevr_dir(p: &EnginePaths) -> PathBuf {
     p.uevr_cache().join(UEVR_VERSION)
 }
 
+/// Return `<data_dir>/bin/flat3d-uevr-inject.exe` where the Windows injector helper resides.
 pub fn injector_path(p: &EnginePaths) -> PathBuf {
     p.data.join("bin").join(INJECTOR_EXE)
 }
 
+/// Translate an absolute Unix host path (`/path/to/file.dll`) into Proton/Wine's root `Z:` drive
+/// representation (`Z:\path\to\file.dll`) for Windows API calls inside Wine.
 pub fn win_path(unix: &Path) -> String {
     format!("Z:{}", unix.to_string_lossy().replace('/', "\\"))
 }
 
+/// Wrap `value` in POSIX `shlex`-compatible single quotes, escaping any embedded `'` as `'"'"'` so
+/// Proton's `shlex.split(PROTON_REMOTE_DEBUG_CMD)` parses paths containing spaces or quotes safely.
 fn shlex_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+/// Format the `PROTON_REMOTE_DEBUG_CMD` command line that Proton spawns alongside the game process.
+///
+/// Quotes the Linux `injector` path, `--exe <stem>`, `--delay <delay>`, and `--dll 'Z:\...'` flags
+/// for each DLL in [`UEVR_DLLS`] so Proton's Python launcher splits every argument unambiguously.
 pub fn debug_cmd(injector: &Path, stem: &str, delay: u32, dir: &Path) -> String {
     let mut args = vec![
         shlex_quote(&injector.to_string_lossy()),
@@ -201,12 +317,18 @@ pub fn debug_cmd(injector: &Path, stem: &str, delay: u32, dir: &Path) -> String 
     args.join(" ")
 }
 
+/// Prefix a human-readable detail message with a structured API error code (`"<code>: <detail>"`).
 fn route_error(code: &str, detail: impl std::fmt::Display) -> String {
     format!("{code}: {detail}")
 }
 
-/// Apply the UEVR route. When the recipe names a profile pin (`uevr-profile`), that pin must be
-/// fetched; its files go into the profile folder and our keys are merged into its `config.txt`.
+/// Apply the UEVR route for `game`.
+///
+/// When `settings` names an optional community profile (`uevr-profile: <key>`), verifies that `<key>`
+/// is already fetched in `p.cache()`, normalizes and stages its companion files into the Proton
+/// prefix's `UnrealVRMod/<exe_stem>/` directory, merges our stereo keys into its `config.txt`, and
+/// returns the [`Applied`] undo journal plus the [`RouteEnv`] (`PROTON_REMOTE_DEBUG_CMD` and
+/// `unset: ["XR_RUNTIME_JSON"]`).
 pub fn apply_with(
     game: &Game,
     settings: &RouteSettings,
@@ -232,7 +354,17 @@ pub fn apply_with(
     apply_with_profile(game, settings, p, fetched.as_deref())
 }
 
-/// [`apply_with`] with the fetched profile folder given directly (`None`: no profile).
+/// Test-accessible inner implementation of [`apply_with`] taking an explicit optional unpacked
+/// `fetched_profile` directory path instead of looking up `uevr-profile` in [`fetch::PINS`].
+///
+/// Verifies:
+/// 1. `game.install_dir` sits two levels below `steamapps` (`<steamapps>/common/<Game>`) so sibling
+///    `<steamapps>/compatdata` can be derived deterministically,
+/// 2. Both [`UEVR_DLLS`] exist in [`uevr_dir`],
+/// 3. [`INJECTOR_EXE`] exists at [`injector_path`],
+/// 4. Neither `.flat3d-applied` nor `config.txt.flat3d-backup` already exists in the profile folder.
+///
+/// Stages all files transactionally via [`write_all_text`], running [`rollback`] if any step fails.
 #[doc(hidden)]
 pub fn apply_with_profile(
     game: &Game,
@@ -331,6 +463,9 @@ pub fn apply_with_profile(
 /// Suffix of the backup made of a prefix file a profile file replaces.
 pub const FILE_BACKUP_SUFFIX: &str = ".flat3d-backup";
 
+/// Create `dir` (recording each newly made ancestor in `record.created_dirs`), write `marker`,
+/// stage every companion `ProfileFile` via [`copy_over`], back up any pre-existing `config.txt` via
+/// [`BACKUP_PARTIAL_FILE`] -> `backup`, and write the final merged `config.txt` (`text`).
 #[allow(clippy::too_many_arguments)]
 fn write_all_text(
     dir: &Path,
@@ -404,6 +539,9 @@ pub fn apply(
     })
 }
 
+/// Low-level helper for [`apply`] that records newly created prefix directories, writes `marker`,
+/// safely backs up any pre-existing `config.txt` via [`BACKUP_PARTIAL_FILE`], and writes
+/// [`profile_text`]`(settings)`.
 fn write_all(
     dir: &Path,
     profile: &Path,
@@ -487,7 +625,8 @@ fn copy_over(src: &Path, target: &Path, record: &mut UndoRecord) -> Result<(), S
     Ok(())
 }
 
-/// Undo a half-finished apply: put back replaced files, remove created ones.
+/// Undo a half-finished apply: put back replaced files, remove created ones, and prune newly
+/// created empty directories deepest-first.
 fn rollback(record: &UndoRecord) {
     for r in record.replaced.iter().rev() {
         let _ = fs::rename(&r.backup, &r.path);
