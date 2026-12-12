@@ -1,3 +1,10 @@
+/**
+ * @file Decky Loader frontend plugin entry point for SteamOS Game Mode.
+ *
+ * Registers the "Flat to 3D" Quick Access Menu (QAM) drawer and triggers an immediate background
+ * `3D Ready` Steam collection + `flat3d-run %command%` launch-option synchronization pass at
+ * Game Mode boot so newly installed `works-now` games are ready before the user even opens the QAM.
+ */
 import { definePlugin } from "@decky/api";
 import { staticClasses } from "@decky/ui";
 import { FaVrCardboard } from "react-icons/fa";

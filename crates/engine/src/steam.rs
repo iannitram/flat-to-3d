@@ -1,4 +1,32 @@
-//! Installed Steam games: parse `libraryfolders.vdf` and each library's `appmanifest_*.acf`.
+//! Valve KeyValues (VDF/ACF) parser, multi-library Steam game discovery, Proton `compatdata`
+//! locator, and byte-preserving `localconfig.vdf` launch-option splicer.
+//!
+//! # Architectural Role
+//! Steam stores its library topology, installed application manifests, and per-user launch options
+//! in Valve's text KeyValues format across several files under `~/.local/share/Steam`
+//! ([`DEFAULT_STEAM_ROOT`]):
+//! - **`steamapps/libraryfolders.vdf`**: enumerates all mounted Steam library roots (internal NVMe
+//!   SSD, removable microSD cards under `/run/media/...`, and external USB drives) in both modern
+//!   post-2021 block syntax (`"0" { "path" "..." }`) and legacy pre-2021 flat syntax
+//!   (`"1" "/path"`).
+//! - **`<library>/steamapps/appmanifest_<appid>.acf`**: per-game installation state; bit 4
+//!   (`FULLY_INSTALLED`, `StateFlags & 4 != 0`) distinguishes playable installs from queued or
+//!   partial downloads.
+//! - **`<library>/steamapps/compatdata/<appid>/`**: per-game Proton Wine prefix located by
+//!   [`compatdata`] for routes like UEVR that stage files inside the game's Windows user profile.
+//! - **`userdata/<steam3_id>/config/localconfig.vdf`**: per-user settings tree holding each app's
+//!   `"LaunchOptions"` string. During `flat3d-inject uninstall`, [`remove_recorded_wrapper`] uses
+//!   byte-span tokenizing (`launch_options_span`) to splice *only* the `LaunchOptions` value slice
+//!   in place—leaving every surrounding byte, comment, formatting tab, and unrelated VDF escape in
+//!   Steam's multi-megabyte `localconfig.vdf` completely untouched.
+//!
+//! # Consumers
+//! - [`crate::catalog::catalog`] calls [`installed_games`] to feed Desktop Mode (`crates/app`),
+//!   Game Mode (`decky/`), `list`, `rows`, and `collection`.
+//! - [`crate::injectors`] and [`crate::wrapper`] call [`installed_games`], [`library_of`], and
+//!   [`compatdata`] to locate game binaries and Proton prefixes.
+//! - [`crate::install::execute_uninstall`] calls [`remove_recorded_wrapper`] to restore clean
+//!   Steam launch options on uninstall.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -6,26 +34,44 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Steam's root on SteamOS, relative to the home folder.
+/// Default Steam installation directory on Linux/SteamOS, relative to `$HOME`
+/// (`~/.local/share/Steam`).
 pub const DEFAULT_STEAM_ROOT: &str = ".local/share/Steam";
 
-/// `StateFlags` bit 4: the game is fully installed (not downloading or updating).
+/// Steam `AppState` `StateFlags` bitmask (`0x4`) indicating that the application payload is fully
+/// installed on disk rather than merely scheduled, downloading, or awaiting initial depot staging.
 const FULLY_INSTALLED: u32 = 4;
 
-/// One fully installed game.
+/// Discovered Steam application with `StateFlags & 4 != 0` and a traversal-safe `installdir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
+    /// Numeric Steam application ID parsed from `"appid"` inside `appmanifest_<appid>.acf`.
     pub appid: u32,
+    /// Display title parsed from `"name"` inside `appmanifest_<appid>.acf`.
     pub name: String,
-    /// The game's folder under `steamapps/common/`.
+    /// Resolved path `<library>/steamapps/common/<installdir>` (verified to stay strictly one
+    /// directory level below `common/`).
     pub install_dir: PathBuf,
 }
 
-/// Every fully installed game in the Steam root and in every library `libraryfolders.vdf` lists,
-/// sorted by name. A game that two of those folders hold is listed once.
+/// Discovers every fully installed Steam game across `steam_root` and all valid library mounts
+/// listed in `<steam_root>/steamapps/libraryfolders.vdf`.
 ///
-/// A missing `libraryfolders.vdf` gives an empty list. A library folder that is gone, or a
-/// manifest that does not parse, is skipped. A `libraryfolders.vdf` that does not parse is an error.
+/// # Deduplication, Ordering, & Error Semantics
+/// - **Missing Steam install**: if `libraryfolders.vdf` does not exist (`ErrorKind::NotFound`),
+///   returns `Ok(Vec::new())` so fresh hosts without Steam degrade cleanly.
+/// - **Corrupt `libraryfolders.vdf`**: if the file exists but fails UTF-8 decoding or VDF parsing,
+///   returns `Err(ErrorKind::InvalidData)` rather than silently hiding external libraries behind a
+///   partial list.
+/// - **Root library always scanned first**: pre-2021 `libraryfolders.vdf` files omitted library `0`
+///   (`steam_root` itself) and listed only secondary folders `1..N`, so `steam_root` is always
+///   prepended ahead of `library_paths`.
+/// - **Stale-copy tie-breaking**: when the same `appid` has manifests in two libraries (for example
+///   an uncleaned manifest after moving a game to an SD card), `sort_by_key(|g| !g.install_dir.is_dir())`
+///   is stable, so an entry whose `steamapps/common/<dir>` directory actually exists on disk wins
+///   over a ghost manifest, and earlier libraries win ties when both exist.
+/// - **Final order**: case-insensitive Unicode lowercase title, breaking identical-title ties by
+///   ascending numeric `appid`.
 pub fn installed_games(steam_root: &Path) -> io::Result<Vec<Game>> {
     let vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
     let text = match fs::read_to_string(&vdf) {
@@ -55,7 +101,9 @@ pub fn installed_games(steam_root: &Path) -> io::Result<Vec<Game>> {
     Ok(games)
 }
 
-/// The Steam library containing a game's `steamapps/common/<install_dir>` folder.
+/// Extracts the owning Steam library root `<library>` from a game whose `install_dir` has the
+/// canonical `<library>/steamapps/common/<folder>` structure, or `None` if `install_dir` does not
+/// sit under `steamapps/common/`.
 pub fn library_of(game: &Game) -> Option<PathBuf> {
     let install_dir = &game.install_dir;
     install_dir.file_name()?;
@@ -70,7 +118,18 @@ pub fn library_of(game: &Game) -> Option<PathBuf> {
     steamapps.parent().map(Path::to_path_buf)
 }
 
-/// The existing Proton compatdata folder for a game, preferring its own library.
+/// Locates the existing Proton prefix folder `<library>/steamapps/compatdata/<appid>` for `game`.
+///
+/// # Search Order Rationale
+/// Steam normally places `compatdata/<appid>` in the same library as the game, but when a game is
+/// installed on a removable microSD card or moved across drives, Steam often keeps `compatdata` on
+/// the internal SSD (`steam_root`) or in another configured library. [`compatdata`] probes:
+/// 1. `library_of(game)` (the game's own library) first,
+/// 2. `steam_root` (`~/.local/share/Steam`) second,
+/// 3. any remaining libraries in `libraryfolders.vdf` in file order.
+///
+/// Returns the first directory that exists on disk, or `None` if Proton has never initialized a
+/// prefix for `game` yet.
 pub fn compatdata(steam_root: &Path, game: &Game) -> Option<PathBuf> {
     let vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
     let libraries = fs::read_to_string(vdf)
@@ -100,8 +159,14 @@ pub fn compatdata(steam_root: &Path, game: &Game) -> Option<PathBuf> {
     })
 }
 
-/// The path of every library listed under `"libraryfolders"`, in file order. A relative or empty
-/// path is dropped: read from the working directory, it would find games that are in no library.
+/// Extracts absolute library directory paths from a parsed `libraryfolders.vdf` syntax tree in file
+/// order.
+///
+/// Supports both modern Steam block entries (`"1" { "path" "/run/media/..." }`) and pre-2021
+/// numeric string entries (`"1" "/run/media/..."`, ignoring non-numeric metadata keys like
+/// `"TimeNextStatsReport"` or `"contentstatsid"`). Drops empty or relative paths because resolving
+/// a relative path against the process working directory could misidentify random folders as Steam
+/// libraries.
 fn library_paths(top: &[Pair]) -> Vec<PathBuf> {
     let Some(folders) = block(top, "libraryfolders") else {
         return Vec::new();
@@ -118,7 +183,8 @@ fn library_paths(top: &[Pair]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The fully installed games whose manifests sit in one library's `steamapps` folder.
+/// Scans `<library>/steamapps/` for `appmanifest_*.acf` files and parses all valid, fully installed
+/// [`Game`] records, silently skipping missing/unmounted libraries or corrupt individual manifests.
 fn installed_in(library: &Path) -> Vec<Game> {
     let Ok(entries) = fs::read_dir(library.join("steamapps")) else {
         return Vec::new();
@@ -130,14 +196,19 @@ fn installed_in(library: &Path) -> Vec<Game> {
         .collect()
 }
 
+/// Returns `true` iff `file_name` is valid UTF-8 matching Steam's `"appmanifest_*.acf"` naming
+/// pattern (ignoring `.tmp` downloads, backup files, or non-ACF files).
 fn is_manifest(file_name: &OsStr) -> bool {
     file_name
         .to_str()
         .is_some_and(|name| name.starts_with("appmanifest_") && name.ends_with(".acf"))
 }
 
-/// One manifest as a game, or `None` when it does not parse, is not fully installed, lacks a field,
-/// or names an install folder that is not a single name under `steamapps/common`.
+/// Parses a single `appmanifest_<appid>.acf` file into a [`Game`] rooted under `library`.
+///
+/// Returns `None` if the VDF syntax is malformed, lacks `"AppState"`, does not have
+/// `StateFlags & FULLY_INSTALLED != 0`, lacks valid `"appid"` or `"name"` fields, or specifies an
+/// `"installdir"` rejected by [`is_folder_name`].
 fn game_from_manifest(text: &str, library: &Path) -> Option<Game> {
     let top = parse(text)?;
     let app = block(&top, "AppState")?;
@@ -153,10 +224,15 @@ fn game_from_manifest(text: &str, library: &Path) -> Option<Game> {
     })
 }
 
-/// True when `name` is one plain folder name. An absolute path, a `..` or an empty value would point
-/// outside `steamapps/common`, and `Path::join` with an absolute path replaces the whole base.
-/// Windows drops trailing dots and spaces, so `...` names `common` itself and `Game 50.` names the
-/// sibling `Game 50`: on Windows a name ending in a dot or a space is refused. Linux keeps such names.
+/// Validates that `name` is strictly a single `Component::Normal` directory basename so joining it
+/// onto `steamapps/common/` can never escape `common/`.
+///
+/// # Path-Traversal & Platform Edge Cases
+/// - Rejects `""`, `"."`, `".."`, `"Game/Sub"`, and absolute paths like `"/etc"` (note that
+///   `Path::join("/etc")` in Rust replaces the entire base path!).
+/// - On Windows test hosts (`cfg!(windows)`), Win32 path canonicalization silently strips trailing
+///   dots and spaces (turning `"..."` into `common` itself and `"Game 50."` into `"Game 50"`), so
+///   names ending in `'.'` or `' '` are rejected on Windows while permitted on Linux ext4/btrfs.
 fn is_folder_name(name: &str) -> bool {
     if cfg!(windows) && (name.ends_with('.') || name.ends_with(' ')) {
         return false;
@@ -168,22 +244,33 @@ fn is_folder_name(name: &str) -> bool {
     )
 }
 
-/// A KeyValues value: quoted text, or a `{ }` block of more pairs.
+/// AST node in a parsed Valve KeyValues (VDF/ACF) document: either a leaf string or an ordered
+/// nested `{ ... }` block of key/value pairs.
 #[derive(Debug, PartialEq)]
 enum Value {
+    /// Unescaped string literal from `"key" "value"`.
     Text(String),
+    /// Nested list of `(key, Value)` pairs inside `{ ... }`.
     Block(Vec<Pair>),
 }
 
+/// Single `(key, Value)` entry inside a VDF block; stored as a `Vec<Pair>` rather than a map so
+/// duplicate keys preserve Steam's first-match precedence and original order.
 type Pair = (String, Value);
 
+/// Lexical token produced by [`tokenize`] while scanning a VDF/ACF document.
 enum Token {
+    /// Quoted string token with `\\` and `\"` escapes resolved.
     Text(String),
+    /// Opening brace `{` starting a nested [`Value::Block`].
     Open,
+    /// Closing brace `}` ending a nested [`Value::Block`].
     Close,
 }
 
-/// The first text value under `key` (keys match without regard to case).
+/// Looks up the first [`Value::Text`] entry under `key` in `pairs`, matching `key`
+/// case-insensitively (`eq_ignore_ascii_case`, matching Valve's KeyValues lookup rules where
+/// `"StateFlags"` and `"stateflags"` are equivalent).
 fn field<'a>(pairs: &'a [Pair], key: &str) -> Option<&'a str> {
     pairs.iter().find_map(|(k, value)| match value {
         Value::Text(text) if k.eq_ignore_ascii_case(key) => Some(text.as_str()),
@@ -191,7 +278,8 @@ fn field<'a>(pairs: &'a [Pair], key: &str) -> Option<&'a str> {
     })
 }
 
-/// The first block under `key` (keys match without regard to case).
+/// Looks up the first [`Value::Block`] slice under `key` in `pairs`, matching `key`
+/// case-insensitively (`eq_ignore_ascii_case`, e.g. `"libraryfolders"` vs `"LibraryFolders"`).
 fn block<'a>(pairs: &'a [Pair], key: &str) -> Option<&'a [Pair]> {
     pairs.iter().find_map(|(k, value)| match value {
         Value::Block(pairs) if k.eq_ignore_ascii_case(key) => Some(pairs.as_slice()),
@@ -199,8 +287,25 @@ fn block<'a>(pairs: &'a [Pair], key: &str) -> Option<&'a [Pair]> {
     })
 }
 
-/// Remove a recorded game's wrapper from one Steam `localconfig.vdf`. `None` means Steam no
-/// longer has that app's launch-options entry. The returned text is the updated KeyValues file.
+/// Splices our recorded `flat3d-run` wrapper out of `appid`'s `"LaunchOptions"` entry inside a
+/// Steam `localconfig.vdf` document without reformatting or re-serializing the rest of the file.
+///
+/// # Raw-Span Splicing Strategy & User-Edit Preservation
+/// Re-serializing `localconfig.vdf` from an AST would destroy comments, normalize indentation, and
+/// risk altering backslash escapes across thousands of unrelated Steam settings. Instead:
+/// 1. `launch_options_span` validates the whole VDF file and locates the exact byte range
+///    (`span`) inside the quotes of `appid`'s `"LaunchOptions"` value, returning `Ok(None)` if
+///    `appid` has no `"LaunchOptions"` key.
+/// 2. If the decoded `options` string still matches `record.applied` verbatim (the user never
+///    edited launch options after `flat3d-run` was added), `splice_out_wrapper` tries cutting out
+///    just our wrapper tokens from the raw bytes so existing escape sequences stay untouched; if
+///    whitespace normalization made the spliced string differ from `record.before`, `encode_vdf_value`
+///    encodes `record.before` matching the line's existing backslash style (`raw.contains("\\\\")`).
+/// 3. If the user *did* edit `"LaunchOptions"` after `flat3d-run` was added (`options != record.applied`),
+///    only our `flat3d-run` wrapper words (and synthetic `%command%` when `record.before` had none)
+///    are spliced out, preserving every flag or wrapper the user added later.
+/// 4. Returns `Ok(None)` when no byte change is needed (`value == raw`), avoiding unnecessary disk
+///    writes to `localconfig.vdf`.
 pub fn remove_recorded_wrapper(
     text: &str,
     appid: u32,
@@ -236,8 +341,9 @@ pub fn remove_recorded_wrapper(
     Ok(Some(output))
 }
 
-/// `raw` with our wrapper words (and the space after each) cut out and every other source byte
-/// kept; `None` when it holds no wrapper word.
+/// Excises all `flat3d-run` wrapper spans (plus one adjacent space/tab delimiter per removed word,
+/// and any synthetic leading `%command%` added when `record.before` lacked one) from the raw VDF
+/// value slice `raw`, preserving every other byte verbatim.
 fn splice_out_wrapper(raw: &str, record: &crate::launch_options::LaunchRecord) -> Option<String> {
     let removals = raw_wrapper_spans(raw);
     if removals.is_empty() {
@@ -273,7 +379,9 @@ fn splice_out_wrapper(raw: &str, record: &crate::launch_options::LaunchRecord) -
     Some(value)
 }
 
-/// Read a quoted VDF value the way `tokenize_spanned` does: only `\\` and `\"` are escapes.
+/// Decodes the interior of a VDF quoted string using Valve's exact two-escape rule: `\\` -> `\`
+/// and `\"` -> `"`, while leaving lone backslashes before any other character (e.g. `C:\Games`)
+/// literal.
 fn decode_vdf_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -286,10 +394,14 @@ fn decode_vdf_value(raw: &str) -> String {
     out
 }
 
-/// Encode `value` for a quoted VDF string so `tokenize_spanned` reads it back unchanged. With
-/// `double_all` every backslash is doubled, as Steam writes it. Otherwise only a backslash the
-/// reader would take as an escape (before `\\`, `"` or the closing quote) is doubled, so a line
-/// written as `C:\foo` keeps its single backslash.
+/// Encodes `value` for placement inside VDF double quotes so [`decode_vdf_value`] round-trips it
+/// losslessly.
+///
+/// - When `double_all` is `true` (Steam's canonical style when `\\` was detected in the original
+///   value), every `\` becomes `\\`.
+/// - When `double_all` is `false` (hand-edited Windows paths like `C:\foo`), only backslashes that
+///   would otherwise escape a following `\`, `"`, or the closing quote at end-of-string are
+///   doubled, keeping `C:\foo` readable.
 fn encode_vdf_value(value: &str, double_all: bool) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
@@ -307,8 +419,12 @@ fn encode_vdf_value(value: &str, double_all: bool) -> String {
     out
 }
 
-/// Find unquoted wrapper words in the raw launch-options value. VDF escapes are deliberately
-/// treated as ordinary source bytes here; wrapper paths accepted by add_wrapper_at need no escapes.
+/// Locates byte ranges of all `flat3d-run` (or `.../flat3d-run`) tokens appearing before
+/// `%command%` inside a raw VDF launch-options slice.
+///
+/// Because [`crate::launch_options::add_wrapper_at`] rejects paths containing spaces, quotes, or
+/// backslashes, wrapper tokens never contain VDF escape sequences and can be scanned directly over
+/// `char_indices()`.
 fn raw_wrapper_spans(value: &str) -> Vec<std::ops::Range<usize>> {
     let mut spans = Vec::new();
     let mut start = None;
@@ -336,16 +452,31 @@ fn raw_wrapper_spans(value: &str) -> Vec<std::ops::Range<usize>> {
     spans
 }
 
+/// Validates a full `localconfig.vdf` document and locates `(decoded_value, interior_byte_range)`
+/// for `<appid>`'s `"LaunchOptions"` string inside any `"apps"` (or `"Apps"`) block.
+///
+/// `interior_byte_range` spans the exact bytes *between* (excluding) the opening and closing `"`
+/// delimiters of `"LaunchOptions"` so [`remove_recorded_wrapper`] can splice replacement text in
+/// place. Returns `Err("malformed localconfig.vdf")` if `text` fails [`parse`] (including nesting
+/// past [`MAX_DEPTH`] or unbalanced braces).
 fn launch_options_span(
     text: &str,
     appid: u32,
 ) -> Result<Option<(String, std::ops::Range<usize>)>, String> {
+    /// Byte-spanned VDF token tracking both unescaped string text and its interior byte range in
+    /// the original source buffer.
     #[derive(Debug)]
     enum SpanToken {
+        /// Quoted string with decoded value and `start..end` byte offsets inside the surrounding
+        /// double quotes.
         Text(String, std::ops::Range<usize>),
+        /// `{` block-open delimiter.
         Open,
+        /// `}` block-close delimiter.
         Close,
     }
+    /// Tokenizes VDF `text` identically to [`tokenize`] (skipping UTF-8 BOM `\u{feff}` and `//`
+    /// line comments, unescaping `\\` and `\"`) while recording exact byte spans for string values.
     fn tokenize_spanned(text: &str) -> Option<Vec<SpanToken>> {
         let mut tokens = Vec::new();
         let mut chars = text.char_indices().peekable();
@@ -398,6 +529,8 @@ fn launch_options_span(
         }
         Some(tokens)
     }
+    /// Finds the token index of the matching [`SpanToken::Close`] balancing the [`SpanToken::Open`]
+    /// at `open`.
     fn block_end(tokens: &[SpanToken], open: usize) -> Option<usize> {
         let mut depth = 0usize;
         for (index, token) in tokens.iter().enumerate().skip(open) {
@@ -414,6 +547,8 @@ fn launch_options_span(
         }
         None
     }
+    /// Searches direct children of an `"apps"` block (`tokens[start..end]`) for `<appid>` and
+    /// returns the decoded text and byte span of its `"LaunchOptions"` field if present.
     fn options_in_app(
         tokens: &[SpanToken],
         start: usize,
@@ -457,6 +592,9 @@ fn launch_options_span(
         }
         None
     }
+    /// Recursively walks VDF blocks in `tokens[start..end]` looking for `"apps"` (case-insensitive,
+    /// typically under `UserLocalConfigStore -> Software -> Valve -> Steam -> apps`) that holds a
+    /// `"LaunchOptions"` entry for `appid`.
     fn find_apps(
         tokens: &[SpanToken],
         start: usize,
@@ -499,19 +637,24 @@ fn launch_options_span(
     Ok(find_apps(&tokens, 0, tokens.len(), &appid.to_string()))
 }
 
-/// How deeply blocks may nest. Steam's files nest three or four levels; deeper is malformed, and
-/// the limit keeps a hostile file from overflowing the stack.
+/// Recursion guard capping nested `{ ... }` block depth (`64` levels) so crafted or corrupted VDF
+/// files return `None` cleanly instead of exhausting the call stack (real Steam files nest 3–6
+/// levels deep).
 const MAX_DEPTH: usize = 64;
 
-/// Parses a whole KeyValues file into its top-level pairs, or `None` when it is malformed.
+/// Parses a complete Valve KeyValues (VDF/ACF) text document into top-level `(key, Value)` pairs,
+/// returning `None` on any lexical error, unbalanced brace, missing value, or depth > [`MAX_DEPTH`].
 fn parse(text: &str) -> Option<Vec<Pair>> {
     let tokens = tokenize(text)?;
     let mut pos = 0;
     parse_pairs(&tokens, &mut pos, true, 0)
 }
 
-/// Reads pairs until the end of input (top level) or a closing brace (inside a block).
-/// `depth` is how many blocks enclose these pairs.
+/// Recursive-descent KeyValues block parser reading `(key, Value)` pairs from `tokens[*pos..]`.
+///
+/// - When `top_level == true`, runs until end-of-input and rejects stray [`Token::Close`] braces.
+/// - When `top_level == false`, consumes up to the matching [`Token::Close`] and rejects premature
+///   EOF or nesting deeper than [`MAX_DEPTH`].
 fn parse_pairs(
     tokens: &[Token],
     pos: &mut usize,
@@ -548,8 +691,16 @@ fn parse_pairs(
     }
 }
 
-/// Splits KeyValues text into quoted strings and braces. `//` runs to the end of the line.
-/// Inside quotes only `\\` and `\"` are escapes; any other backslash is kept, so Windows paths survive.
+/// Tokenizes Valve KeyValues text into quoted [`Token::Text`] literals and `{` / `}` braces.
+///
+/// # Valve VDF Lexical Edge Cases
+/// - **UTF-8 BOM (`\u{feff}`)**: Windows text editors frequently prepend a UTF-8 byte-order mark,
+///   which `char::is_whitespace()` returns `false` for in Rust; explicitly skipping `'\u{feff}'`
+///   prevents rejecting user-edited VDF files.
+/// - **`//` comments**: skip through `'\n'` (or EOF), while a lone `'/'` is rejected as malformed.
+/// - **Backslash quoting**: inside `"..."`, only `\\` and `\"` act as escape sequences; any other
+///   `\x` (such as `\n` or `\t` in Windows path `"C:\new\tools"`) preserves the literal `'\\'` so
+///   unquoted Windows paths survive intact.
 fn tokenize(text: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut chars = text.chars().peekable();
@@ -654,6 +805,7 @@ mod tests {
         assert!(parse(&nested(MAX_DEPTH + 1)).is_none());
     }
 
+    /// Creates a clean PID-scoped temporary directory for unit test isolation.
     fn fresh_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("flat3d-steam-unit-{}-{name}", std::process::id()));
@@ -662,11 +814,13 @@ mod tests {
         dir
     }
 
+    /// Writes `text` to `<root>/steamapps/libraryfolders.vdf` for unit test fixtures.
     fn write_vdf(root: &Path, text: &str) {
         fs::create_dir_all(root.join("steamapps")).unwrap();
         fs::write(root.join("steamapps").join("libraryfolders.vdf"), text).unwrap();
     }
 
+    /// Writes a minimal `StateFlags = 4` `appmanifest_<appid>.acf` fixture under `library`.
     fn add_manifest(library: &Path, appid: u32) {
         let apps = library.join("steamapps");
         fs::create_dir_all(&apps).unwrap();
@@ -894,6 +1048,7 @@ mod tests {
         assert!(parse("\"a\" \"b\" }").is_none());
     }
 
+    /// Writes an `appmanifest_<appid>.acf` fixture with a custom game `name` for sorting tests.
     fn add_named_manifest(library: &Path, appid: u32, name: &str) {
         let apps = library.join("steamapps");
         fs::create_dir_all(&apps).unwrap();

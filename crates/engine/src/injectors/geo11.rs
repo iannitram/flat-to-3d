@@ -1,14 +1,64 @@
-//! Pure planning and transactional application of the Geo-11 route.
+//! Pure planning and transactional application of the Geo-11 Direct3D 11 stereo route.
+//!
+//! # Architectural Purpose
+//! Direct3D 11 games running under Proton on Linux/SteamOS achieve native geometric stereoscopic
+//! 3D on the Xreal One Pro's `3840x1080` Full-SBS display through **Geo-11** (a modern 64-bit
+//! 3DMigoto/NVAPI geometric stereo driver). Unlike UEVR's runtime process attach, Geo-11 loads as
+//! a local Direct3D proxy DLL placed alongside the game's `.exe` (`geo11-exe`) and activated via
+//! Wine's `WINEDLLOVERRIDES`.
+//!
+//! # Two-Layer Overlay Staging & INI Configuration
+//! [`plan_files_in`] computes a pure, deterministic `Vec<FileStep>` before [`apply_in`] touches the
+//! game folder:
+//! 1. **Pre-Clean (`geo11-remove-first`)**: Optional `;`-separated relative paths under the `.exe`
+//!    directory that conflict with Geo-11 are scheduled as [`FileStep::Remove`] (moved to
+//!    `.flat3d-backup` during `apply_in` so `undo` restores them identically).
+//! 2. **Community Fix Layer (`geo11-fix`)**: When a recipe names a HelixVision / 3DMigoto community
+//!    shader fix pin, its unpacked directory (located by shallowest `d3dx.ini` or `d3d11.dll` up to
+//!    depth 3) contributes `ShaderFixes/`, custom `.ini` configs, and helper DLLs (such as
+//!    `dxgi.dll`), while filtering out root clutter (`uninstall*.bat`, `readme*`, `*.url`,
+//!    `.flat3d-fetch`).
+//! 3. **Core Geo-11 `x64` Overlay (`geo11`)**: Unless the fix already ships its own `d3dxdm.ini`
+//!    (meaning it already bundles Geo-11 direct mode), overlays `d3d11.dll`, `nvapi64.dll`, and
+//!    `d3dxdm.ini` (plus `d3dx.ini` when the fix omits one) from `<cache_dir>/geo11/<version>/.../x64/`.
+//!    Case-insensitive filename collisions between the fix (typically older 3DMigoto DLLs) and the
+//!    Geo-11 `x64` overlay resolve in favor of the Geo-11 overlay.
+//! 4. **Linux Case-Insensitive Path Matching ([`existing_case_path`])**: Windows archives often
+//!    spell `ShaderFixes/` differently from pre-existing folders on a case-sensitive Linux `ext4` /
+//!    `btrfs` partition (e.g., `shaderfixes/`). Every destination path resolves existing ASCII-case
+//!    variants on disk so files merge cleanly instead of creating split sibling directories.
+//! 5. **Direct-Mode SBS & `d3dx.ini` Patching ([`d3dx_patch`], [`patch_d3dxdm`])**:
+//!    - Root `d3dxdm.ini` is patched as a [`FileStep::Write`] with `direct_mode=sbs` (matching
+//!      Xreal One Pro `3840x1080` Full-SBS by default, configurable via `geo11-layout`),
+//!      `dm_separation` (`0..=100`, default `40`), and `dm_convergence` (`> 0.0`, default `2.0`).
+//!    - Root `d3dx.ini` is patched in place with `[Stereo] force_stereo=2` plus any `;`-delimited
+//!      `Key=Value` overrides from `geo11-d3dx`, preserving CRLF/LF endings and spacing.
+//! 6. **`WINEDLLOVERRIDES` Selection**: Emits `WINEDLLOVERRIDES="d3d11,nvapi64=n,b"`, automatically
+//!    expanding to `"d3d11,nvapi64,dxgi=n,b"` whenever any staged step writes `dxgi.dll` into the
+//!    executable's folder.
+//!
+//! # Transactional Execution & Rollback ([`apply_in`])
+//! Refuses (`refused:`) if `.flat3d-applied` or any `.flat3d-backup` file already exists in the
+//! executable directory or at any planned destination path. Creates `.flat3d-applied`, backs up
+//! removed/overwritten files via `.flat3d-backup.partial` -> `.flat3d-backup`, records newly made
+//! subdirectories via [`crate::undo::create_dir_all_recorded`], and calls [`rollback`] to leave zero
+//! trace if any file operation fails.
 
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+/// Stereoscopic frame-packing layout written to `direct_mode` in Geo-11's `d3dxdm.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
+    /// Side-by-Side left-eye-first (`direct_mode=sbs`); standard mode for Xreal One Pro `3840x1080`
+    /// Full-SBS 3D hardware mode.
     Sbs,
+    /// Top-and-Bottom (`direct_mode=tab`).
     Tab,
+    /// Reversed Side-by-Side right-eye-first (`direct_mode=sbs_reversed`).
     SbsRev,
+    /// Reversed Top-and-Bottom (`direct_mode=tab_reversed`).
     TabRev,
 }
 
@@ -18,15 +68,23 @@ use crate::injectors::RouteEnv;
 use crate::recipes::{RouteSettings, GEO11_KEYS};
 use crate::undo::{Replaced, UndoRecord};
 
+/// Validated stereo parameters and `d3dx.ini` key overrides derived from a recipe's `geo11-*` lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Geo11Settings {
+    /// Output stereo packing mode (`sbs` by default).
     pub layout: Layout,
+    /// Interaxial eye separation percentage (`0..=100`, default `40`) written to `dm_separation`.
     pub separation: u32,
+    /// Zero-parallax convergence plane distance (`> 0.0`, default `2.0`) written to `dm_convergence`.
     pub convergence: f32,
+    /// Ordered `(key, value)` edits applied to `d3dx.ini`, seeded with `("force_stereo", "2")` so
+    /// Geo-11 enables stereo rendering without requiring an NVIDIA 3D Vision USB emitter.
     pub d3dx: Vec<(String, String)>,
 }
 
 impl Default for Geo11Settings {
+    /// Default Full-SBS Geo-11 tuning (`layout: Sbs`, `separation: 40`, `convergence: 2.0`,
+    /// `force_stereo=2`).
     fn default() -> Self {
         Self {
             layout: Layout::Sbs,
@@ -38,6 +96,15 @@ impl Default for Geo11Settings {
 }
 
 impl Geo11Settings {
+    /// Parse and validate all `geo11-*` tuning keys from a recipe's [`RouteSettings`].
+    ///
+    /// Starts from [`Geo11Settings::default`] and folds in `geo11-layout`, `geo11-separation`,
+    /// `geo11-convergence`, `geo11-d3dx` (`;`-separated `k=v` pairs forbidding embedded `=`, `\r`,
+    /// or `\n`), and pre-validates `geo11-remove-first` relative paths.
+    ///
+    /// # Errors
+    /// Returns `"bad-recipe: ..."` on out-of-range numbers, unknown layouts, malformed `geo11-d3dx`
+    /// pairs, or path-escaping `geo11-remove-first` entries.
     pub fn from_route(m: &RouteSettings) -> Result<Self, String> {
         let mut s = Self::default();
         for (key, value) in m {
@@ -117,6 +184,8 @@ fn is_inside_relative(item: &str) -> bool {
         && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// Return `true` when `value` matches the lowercase alphanumeric + hyphen pin-key grammar
+/// (`[a-z0-9-]+`).
 fn is_pin_key(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -129,6 +198,7 @@ fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
+/// Map a [`Layout`] variant to the exact `direct_mode=` token consumed by Geo-11's `d3dxdm.ini`.
 pub fn direct_mode(l: Layout) -> &'static str {
     match l {
         Layout::Sbs => "sbs",
@@ -138,6 +208,8 @@ pub fn direct_mode(l: Layout) -> &'static str {
     }
 }
 
+/// Render a standalone minimal `d3dxdm.ini` payload (`direct_mode`, `dm_separation`,
+/// `dm_convergence`), formatting whole-number convergence values with one decimal place (e.g., `2.0`).
 pub fn d3dxdm_text(s: &Geo11Settings) -> String {
     let convergence = if s.convergence.fract() == 0.0 {
         format!("{:.1}", s.convergence)
@@ -153,6 +225,15 @@ pub fn d3dxdm_text(s: &Geo11Settings) -> String {
 }
 
 /// Set one INI key in-place while preserving the input's newline convention and separator.
+///
+/// Search & insertion fallback chain when `key` is not already active in `text`:
+/// 1. If an active uncommented `key = ...` line exists (case-insensitively), updates its value in
+///    place while keeping its leading indentation, original key casing, and spacing around `=`.
+/// 2. Else if a `;key=...` commented template line exists, inserts `key=value` on the line right
+///    below it (common in 3DMigoto `d3dx.ini` files).
+/// 3. Else if `section` is `Some(sec)`, inserts `key=value` right after `[sec]` (creating `[sec]`
+///    at the end of the file if missing).
+/// 4. Else if `append` is `true`, appends `key=value` at EOF; otherwise fails with `"bad-recipe: ..."`.
 fn set_ini(
     text: &str,
     file: &str,
@@ -225,6 +306,12 @@ fn set_ini(
     Ok(out)
 }
 
+/// Apply all `s.d3dx` key-value overrides onto a base `d3dx.ini` text.
+///
+/// Automatically targets `[Stereo]` for `force_stereo` and `[Device]` for `get_resolution_from` if
+/// neither an active nor `;`-commented line exists; requires any other `geo11-d3dx` key to match an
+/// active or `;`-commented key already present in `d3dx.ini` (`append = false`) so typos in recipes
+/// fail loudly with `"bad-recipe: d3dx.ini has no <key> line"`.
 pub fn d3dx_patch(ini: &str, s: &Geo11Settings) -> Result<String, String> {
     let mut out = ini.to_owned();
     for (key, value) in &s.d3dx {
@@ -238,6 +325,8 @@ pub fn d3dx_patch(ini: &str, s: &Geo11Settings) -> Result<String, String> {
     Ok(out)
 }
 
+/// Patch Geo-11's `d3dxdm.ini` text with `direct_mode`, `dm_separation`, and `dm_convergence` from
+/// `s`, appending any key missing from the upstream template (`append = true`).
 fn patch_d3dxdm(ini: &str, s: &Geo11Settings) -> Result<String, String> {
     let mut out = ini.to_owned();
     for (key, value) in [
@@ -257,20 +346,40 @@ fn patch_d3dxdm(ini: &str, s: &Geo11Settings) -> Result<String, String> {
     Ok(out)
 }
 
+/// One planned filesystem mutation produced by [`plan_files_in`] and executed by [`apply_in`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileStep {
+    /// Move a conflicting pre-existing file out of the way (to `<path>.flat3d-backup`) prior to
+    /// staging Geo-11 files (`geo11-remove-first`).
     Remove(PathBuf),
-    Copy { from: PathBuf, to: PathBuf },
-    Write { to: PathBuf, text: String },
+    /// Copy an unmodified binary or shader file from the unpacked cache (`from`) into the game
+    /// folder (`to`).
+    Copy {
+        /// Source file path in `<cache_dir>`.
+        from: PathBuf,
+        /// Case-resolved destination path under the game executable's folder.
+        to: PathBuf,
+    },
+    /// Write patched configuration text (`d3dx.ini` or `d3dxdm.ini`) to `to`.
+    Write {
+        /// Case-resolved destination INI path at the executable root.
+        to: PathBuf,
+        /// Patched INI contents preserving original newline style.
+        text: String,
+    },
 }
 
+/// Prefix `message` with `"bad-recipe: "`.
 fn bad_recipe(message: impl AsRef<str>) -> String {
     format!("bad-recipe: {}", message.as_ref())
 }
+
+/// Prefix `message` with `"not-found: "`.
 fn not_found(message: impl AsRef<str>) -> String {
     format!("not-found: {}", message.as_ref())
 }
 
+/// Read all entries in `dir` sorted lexicographically by [`PathBuf`] for deterministic planning.
 fn sorted_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut entries = fs::read_dir(dir)?
         .map(|e| e.map(|e| e.path()))
@@ -279,6 +388,8 @@ fn sorted_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+/// Return `true` when `s` is a valid non-`TBD` single folder name segment suitable for looking up
+/// `<cache_dir>/<key>/<version>/`.
 fn is_plain_folder_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with("TBD")
@@ -287,6 +398,7 @@ fn is_plain_folder_name(s: &str) -> bool {
         && !s.contains(['/', '\\', ':', '\0'])
 }
 
+/// Look up `key`'s pinned version folder name in `pins`, returning `None` if unknown or unpinned.
 fn known_pin_version(
     pins: &std::collections::BTreeMap<String, fetch::Pin>,
     key: &str,
@@ -299,6 +411,9 @@ fn known_pin_version(
     }
 }
 
+/// Return `true` for top-level children of `<cache_dir>/<key>/` that must be skipped when searching
+/// directly under `<key>/` (hidden files like `.fetch.lock`, `.tmp` staging directories, and
+/// sibling version subdirectories containing their own `.flat3d-fetch` receipt).
 fn should_skip_root_child(path: &Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
@@ -313,6 +428,9 @@ fn should_skip_root_child(path: &Path) -> bool {
     false
 }
 
+/// Resolve the cache directory to search for `key`: prefers `<cache_dir>/<key>/<pin.version>/`
+/// (with `filter_root_children = false`) when that directory exists on disk, falling back to
+/// `<cache_dir>/<key>/` (with `filter_root_children = true`) for manually unpacked fixtures.
 fn cache_search_scope(
     cache_dir: &Path,
     key: &str,
@@ -366,6 +484,8 @@ fn find_dir(
     Ok(None)
 }
 
+/// Breadth-first search up to `max_depth` below `root` for the shallowest directory containing a
+/// regular file named `name` (case-insensitively), breaking ties lexicographically.
 fn find_file_parent(
     root: &Path,
     max_depth: usize,
@@ -432,6 +552,8 @@ fn regular_files(root: &Path, filter_root_children: bool) -> io::Result<Vec<Path
     Ok(out)
 }
 
+/// Return `true` for top-level community-fix documentation, uninstaller scripts, web shortcuts, and
+/// fetch markers that should never be copied into a game's executable directory.
 fn root_ignored(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with("uninstall") && n.ends_with(".bat")
@@ -470,6 +592,8 @@ fn existing_case_path(base: &Path, rel: &Path) -> PathBuf {
     out
 }
 
+/// Plan the ordered [`FileStep`] list for staging Geo-11 into `game_dir` using the compiled-in
+/// [`fetch::PINS`] manifest. Makes zero modifications to `game_dir`.
 pub fn plan_files(
     cache_dir: &Path,
     game_dir: &Path,
@@ -478,6 +602,17 @@ pub fn plan_files(
     plan_files_in(cache_dir, game_dir, m, &fetch::parse_pins(fetch::PINS))
 }
 
+/// Pure planning engine behind [`plan_files`], parameterized by an explicit `pins` table.
+///
+/// Validates `Geo11Settings` and `geo11-exe`, locates the unpacked `geo11-fix` (if configured) and
+/// core `geo11` `x64/` directory inside `cache_dir`, merges their files with case-insensitive
+/// overlay precedence, patches root `d3dx.ini` and `d3dxdm.ini` in memory, and returns steps sorted
+/// deterministically: all [`FileStep::Remove`]s first, followed by [`FileStep::Copy`]s, followed by
+/// [`FileStep::Write`]s.
+///
+/// # Errors
+/// Returns `"bad-recipe: ..."`, `"not-found: ..."`, or `"io: ..."` if settings are invalid, the
+/// target executable or fetched pins are missing, or `d3dx.ini` lacks a requested key.
 pub fn plan_files_in(
     cache_dir: &Path,
     game_dir: &Path,
@@ -655,6 +790,9 @@ pub fn plan_files_in(
     Ok(steps)
 }
 
+/// Revert a partially completed [`apply_in`] transaction: delete created files in reverse order,
+/// rename `.flat3d-backup` files back over their targets in reverse order, and remove newly created
+/// empty subdirectories deepest-first.
 fn rollback(record: &UndoRecord) {
     for p in record.created.iter().rev() {
         let _ = fs::remove_file(p);
@@ -665,10 +803,14 @@ fn rollback(record: &UndoRecord) {
     crate::undo::remove_created_dirs(record);
 }
 
+/// Format a filesystem [`io::Error`] with the `"io: cannot <action> <path>: <e>"` coded prefix.
 fn io_error(action: &str, path: &Path, e: &io::Error) -> String {
     format!("io: cannot {action} {}: {e}", path.display())
 }
 
+/// Plan and transactionally stage the Geo-11 route into `game_dir` using the compiled-in
+/// [`fetch::PINS`] table, returning the undo record wrapped in [`Applied`] and the `WINEDLLOVERRIDES`
+/// [`RouteEnv`].
 pub fn apply(
     cache_dir: &Path,
     game_dir: &Path,
@@ -684,6 +826,13 @@ pub fn apply(
     )
 }
 
+/// Execute [`plan_files_in`] transactionally on `game_dir` against the supplied `pins` table.
+///
+/// Refuses (`"refused: ..."`) when `.flat3d-applied` or any `.flat3d-backup` file is already present
+/// in the executable directory or alongside any planned target file. Backs up replaced files via a
+/// `.flat3d-backup.partial` temporary copy before renaming to `.flat3d-backup`, rolls back every
+/// mutation if any step fails, and returns `WINEDLLOVERRIDES` set to `"d3d11,nvapi64,dxgi=n,b"` (if
+/// `dxgi.dll` was staged at the executable root) or `"d3d11,nvapi64=n,b"`.
 pub fn apply_in(
     cache_dir: &Path,
     game_dir: &Path,
@@ -829,7 +978,10 @@ pub fn apply_in(
     ))
 }
 
+/// Completed Geo-11 staging artifact holding the reversible [`UndoRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
+    /// Ordered journal of all created files, `.flat3d-backup` replacements, and newly created
+    /// directories inside the game install tree.
     pub record: UndoRecord,
 }

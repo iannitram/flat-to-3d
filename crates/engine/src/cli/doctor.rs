@@ -1,4 +1,25 @@
-//! `flat3d-inject doctor`: read-only readiness checks, each with a runnable fix.
+//! Handler for `flat3d-inject doctor`: read-only host readiness checks with runnable remediation
+//! commands.
+//!
+//! # Architectural Role & Exit-Code Semantics
+//! Both CLI operators and Desktop Mode's **Setup** screen rely on `doctor` to verify that the
+//! SteamOS host has every prerequisite in place before launching a game in Full-SBS 3D:
+//! 1. `"wrapper"`: `~/.local/bin/flat3d-run` exists as a regular file with executable mode bits
+//!    (`0o111`), fixable via `flat3d-inject install`.
+//! 2. `"steam"`: `~/.local/share/Steam/steamapps/libraryfolders.vdf` exists (Steam has run at least
+//!    once), fixable via launching `steam`.
+//! 3. `"pins"`: every external artifact in [`fetch::PINS`] (`packaging/pins`) has a locked SHA-256
+//!    digest rather than [`fetch::TBD`], fixable via `packaging/pin.sh <key>`.
+//! 4. `"injector"`: cross-built Windows helper `~/.local/share/flat3d/bin/flat3d-uevr-inject.exe`
+//!    is present, fixable via `tools/build-win.sh --install`.
+//! 5. `"system"` & `"system-<problem_id>"`: matches `/etc/os-release` and GPU identity against
+//!    `systems/*.system`. Matched profiles and their `known-problem` entries always carry
+//!    `ok: true` (advisory information, never a failure); only a syntactically broken `.system`
+//!    file produces `ok: false`.
+//!
+//! When any check has `ok: false`, `DoctorReport.ok` becomes `false` and [`super::ok_exit`] causes
+//! `flat3d-inject doctor` (including `--json`) to exit with status `1` so shell scripts and CI
+//! gates can fail fast while still parsing the full JSON report.
 
 use super::{Ctx, DoctorCommand};
 use crate::{
@@ -13,12 +34,16 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// Executes the `doctor` subcommand against `ctx.paths`, `ctx.runner`, and the compiled
+/// [`fetch::PINS`] manifest, serializing the resulting [`DoctorReport`] to a `serde_json::Value`.
 pub fn run(_cmd: &DoctorCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
     let pins = fetch::parse_pins(fetch::PINS);
     let report = doctor(ctx.paths, ctx.runner, &pins);
     serde_json::to_value(report).map_err(|e| ApiError::new("io", &e.to_string()))
 }
 
+/// Constructs a [`DoctorCheck`], automatically clearing `fix` to `""` whenever `ok` is `true` so
+/// passing checks never display stale remediation commands in UI cards or JSON output.
 fn check(name: &str, ok: bool, detail: String, fix: &str) -> DoctorCheck {
     DoctorCheck {
         name: name.into(),
@@ -28,11 +53,15 @@ fn check(name: &str, ok: bool, detail: String, fix: &str) -> DoctorCheck {
     }
 }
 
+/// Returns `true` iff `path` exists, is a regular file (following symlinks), and has at least one
+/// Unix execute permission bit (`0o111`) set.
 fn is_executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
+/// Evaluates all five host readiness categories in deterministic order and aggregates them into a
+/// [`DoctorReport`] without mutating any files on disk.
 fn doctor(
     p: &EnginePaths,
     r: &mut dyn CommandRunner,

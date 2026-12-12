@@ -1,24 +1,58 @@
-//! Host install and uninstall plans (no daemon, no root).
+//! Rootless user-space installation and clean uninstallation under `~/.local/` (`flat3d-inject
+//! install` / `uninstall`).
+//!
+//! # Architectural Role & Security Containment
+//! Post-X1 Flat-to-3D needs no root privileges, no `udev` rules, no `systemd` daemon unit, and no
+//! Vulkan layer registration. Installation places everything strictly inside two user-owned roots
+//! under `$HOME`:
+//! - `~/.local/bin/`: `flat3d-inject` and `flat3d-run` (`0o755`).
+//! - `~/.local/share/flat3d/`: `recipes/*.recipe` (`0o644`), `systems/*.system` (`0o644`), and an
+//!   additive manifest `installed.txt` tracking every installed file path.
+//!
+//! Planning (`install_plan`, `uninstall_plan`) is separated from side effects (`execute`,
+//! `execute_uninstall`) so tests can inspect exact path mappings purely and verify root-containment
+//! (`inside_roots`) against accidental or tampered paths escaping `~/.local/{bin,share/flat3d}/`.
+//! During `uninstall`, `remove_recorded_launch_options` also walks every Steam user's
+//! `userdata/*/config/localconfig.vdf` to splice out recorded `flat3d-run` launch options so games
+//! continue launching cleanly in Steam after Flat-to-3D is removed.
 
+/// Remediation hint attached when a caller passes an [`InstallPlan`] with paths outside
+/// `~/.local/{bin,share/flat3d}/`.
 const FIX_PLAN: &str = "build the plan with install::install_plan(home, src_dir)";
+
+/// Remediation hint attached when `flat3d-inject` or `flat3d-run` is missing from `src_dir`.
 const FIX_MISSING_BINARY: &str =
     "run flat3d-inject install from the release folder that holds flat3d-inject and flat3d-run";
+
+/// Remediation hint attached when `uninstall` encounters an unremovable file or unreadable directory.
 const FIX_UNINSTALL: &str = "remove that file by hand, then re-run flat3d-inject uninstall";
+
+/// Remediation hint attached when `install` encounters a filesystem permission or write error.
 const IO_INSTALL: &str = "make that folder writable, then re-run flat3d-inject install";
 
+/// Formats the target user-space executable directory `<home>/.local/bin`.
 pub fn bin_dir(home: &str) -> String {
     format!("{home}/.local/bin")
 }
 
+/// Pure specification of directories, binary file copies, data directory trees, and manifest path
+/// to materialize during `flat3d-inject install`.
 #[derive(Debug, Clone)]
 pub struct InstallPlan {
+    /// `(source_file, destination_file)` pairs for user-space executables (`0o755`).
     pub copies: Vec<(String, String)>,
+    /// Target `$HOME` directory string anchoring root-containment checks in [`execute`].
     pub home: String,
+    /// Directories to `create_dir_all` before copying files.
     pub dirs: Vec<String>,
+    /// `(source_dir, destination_dir)` pairs for shipped data folders (`recipes/`, `systems/`).
     pub trees: Vec<(String, String)>,
+    /// Path to `~/.local/share/flat3d/installed.txt` recording every written file for `uninstall`.
     pub manifest: String,
 }
 
+/// Constructs the canonical user-space [`InstallPlan`] copying binaries and data folders from
+/// `src_dir` into `home` (`~/.local/bin` and `~/.local/share/flat3d`).
 pub fn install_plan(home: &str, src_dir: &str) -> InstallPlan {
     let bin_dir = bin_dir(home);
     let copies = vec![
@@ -53,14 +87,23 @@ pub fn install_plan(home: &str, src_dir: &str) -> InstallPlan {
     }
 }
 
+/// Pure specification of binaries, manifest, and launch-option audit folder to clean up during
+/// `flat3d-inject uninstall`.
 #[derive(Debug, Clone)]
 pub struct UninstallPlan {
+    /// Core binary paths (`~/.local/bin/{flat3d-inject,flat3d-run}`) always removed even if
+    /// `installed.txt` was deleted manually.
     pub removes: Vec<String>,
+    /// Target `$HOME` directory string anchoring root-containment and Steam `userdata/` lookup.
     pub home: String,
+    /// Path to `~/.local/share/flat3d/installed.txt` listing all data files written by `install`.
     pub manifest: String,
+    /// Directory (`~/.local/share/flat3d/launch-options`) holding per-game [`crate::launch_options::LaunchRecord`]
+    /// JSON files to splice out of Steam's `localconfig.vdf`.
     pub launch_records: String,
 }
 
+/// Constructs the canonical user-space [`UninstallPlan`] rooted at `home`.
 pub fn uninstall_plan(home: &str) -> UninstallPlan {
     let bin_dir = bin_dir(home);
     UninstallPlan {
@@ -74,6 +117,20 @@ pub fn uninstall_plan(home: &str) -> UninstallPlan {
     }
 }
 
+/// Executes an [`InstallPlan`] on disk, atomically staging executables (`0o755`) and data files
+/// (`0o644`) and recording all written paths in `plan.manifest`.
+///
+/// # Safety & Partial-Failure Recovery
+/// - Validates every destination file, tree, manifest, and directory against `inside_roots`
+///   before touching disk, returning `ApiError("refused", ...)` if any path escapes
+///   `~/.local/bin/` or `~/.local/share/flat3d/` or contains `..`.
+/// - Pre-checks that every binary in `plan.copies` exists as a regular file before creating
+///   directories, returning `ApiError("io", ...)` with `FIX_MISSING_BINARY` otherwise.
+/// - Filters `recipes/` to `.recipe` files and `systems/` to `.system` files so `README.md` or
+///   editor swap files in a source checkout are never copied into `~/.local/share/flat3d/`.
+/// - If an error occurs midway after some files were already copied, flushes those partial paths
+///   into `installed.txt` best-effort before returning `Err` so a subsequent `uninstall` can still
+///   clean everything up cleanly.
 pub fn execute(
     plan: &InstallPlan,
     _r: &mut dyn crate::exec::CommandRunner,
@@ -178,6 +235,17 @@ pub fn execute(
     })
 }
 
+/// Executes an [`UninstallPlan`], restoring recorded Steam `localconfig.vdf` launch options,
+/// deleting all installed binaries and manifest-listed files inside `~/.local/`, and pruning empty
+/// directories deepest-first.
+///
+/// # Containment & Idempotency
+/// - Any tampered line inside `installed.txt` pointing outside `install_roots` is skipped and
+///   noted as `"refused <path>"` in [`crate::api::InstallReport::summary`] rather than unlinked.
+/// - Missing files (`ErrorKind::NotFound`) are ignored so running `uninstall` twice succeeds.
+/// - Uses non-recursive `fs::remove_dir` on `created_dirs` in deepest-first order so shared user
+///   directories like `~/.local/bin` or `~/.local/share` are removed *only* when completely empty
+///   and never touch unrelated user programs or data.
 pub fn execute_uninstall(
     plan: &UninstallPlan,
     _r: &mut dyn crate::exec::CommandRunner,
@@ -218,6 +286,15 @@ pub fn execute_uninstall(
     })
 }
 
+/// Iterates over saved `<appid>.json` records in `plan.launch_records` and splices `flat3d-run` out
+/// of every Steam user profile's `~/.local/share/Steam/userdata/<id>/config/localconfig.vdf`.
+///
+/// # Why Corrupt or Unrestorable Records Are Kept
+/// If a record is unreadable, has an unknown schema version, fails JSON deserialization, or one of
+/// the Steam `localconfig.vdf` files could not be parsed or atomically written (`all_done == false`),
+/// a warning is printed to stderr and that `<appid>.json` record is intentionally preserved on disk
+/// so the user does not lose the audit trail needed for a retry once Steam closes or permissions
+/// are repaired.
 fn remove_recorded_launch_options(plan: &UninstallPlan) -> Result<(), crate::api::ApiError> {
     use std::{fs, io::ErrorKind, path::Path};
     let records = Path::new(&plan.launch_records);
@@ -308,10 +385,14 @@ fn remove_recorded_launch_options(plan: &UninstallPlan) -> Result<(), crate::api
     Ok(())
 }
 
+/// Formats a filesystem `std::io::Error` into an `ApiError("io", "<path>: <error>; fix: <fix>")`.
 fn io_error(path: &str, error: &std::io::Error, fix: &str) -> crate::api::ApiError {
     crate::api::ApiError::new("io", &format!("{path}: {error}; fix: {fix}"))
 }
 
+/// Returns the two trailing-slash-terminated prefixes (`<home>/.local/bin/` and
+/// `<home>/.local/share/flat3d/`) inside which `install` and `uninstall` are permitted to write or
+/// delete files.
 fn install_roots(home: &str) -> Vec<String> {
     vec![
         format!("{home}/.local/bin/"),
@@ -319,6 +400,9 @@ fn install_roots(home: &str) -> Vec<String> {
     ]
 }
 
+/// Returns directories created by `install` ordered deepest-first so non-recursive `fs::remove_dir`
+/// during `uninstall` prunes empty directories cleanly up to `<home>/.local` without failing on
+/// parents before children are removed.
 fn created_dirs(home: &str) -> Vec<String> {
     [
         ".local/share/flat3d/recipes",
@@ -333,6 +417,8 @@ fn created_dirs(home: &str) -> Vec<String> {
     .collect()
 }
 
+/// Verifies that `path` contains no `..` (`Component::ParentDir`) traversal segments and starts
+/// with one of the allowed `roots` prefixes.
 fn inside_roots(path: &str, roots: &[String]) -> bool {
     !std::path::Path::new(path)
         .components()
@@ -340,6 +426,11 @@ fn inside_roots(path: &str, roots: &[String]) -> bool {
         && roots.iter().any(|root| path.starts_with(root))
 }
 
+/// Merges newly written `files` into any existing entries in `installed.txt` (deduplicated while
+/// preserving insertion order) and writes the newline-terminated manifest to `path`.
+///
+/// Merging rather than overwriting ensures re-running `install` from a partial directory never
+/// forgets files written by an earlier install run before `uninstall` cleans them up.
 fn write_manifest(path: &str, files: &[String]) -> Result<(), crate::api::ApiError> {
     let mut all: Vec<String> = Vec::new();
     if let Ok(existing) = std::fs::read_to_string(path) {
@@ -363,10 +454,15 @@ fn write_manifest(path: &str, files: &[String]) -> Result<(), crate::api::ApiErr
     std::fs::write(path, body).map_err(|e| io_error(path, &e, IO_INSTALL))
 }
 
+/// Copies `src` to `dst` via a sibling `<dst>.tmp` staging file with Unix permissions `mode`, then
+/// atomically renames `<dst>.tmp` over `dst` (avoiding `ETXTBSY` text-file-busy failures when
+/// upgrading a running `flat3d-inject` binary in place).
 fn copy_chmod(src: &str, dst: &str, mode: u32) -> Result<(), crate::api::ApiError> {
     place(dst, mode, |tmp| std::fs::copy(src, tmp).map(|_| ()))
 }
 
+/// Stages file content into `<dst>.tmp` via `fill`, applies Unix permissions `mode`, and renames
+/// over `dst`, unlinking `<dst>.tmp` on any failure.
 fn place(
     dst: &str,
     mode: u32,

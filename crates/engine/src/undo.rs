@@ -1,4 +1,50 @@
-//! The undo record: how to put a game back to flat. docs/code-map.md, Parts.
+//! Durable undo journaling (`flat3d-undo 1`) and reversible flat restoration (`undo`).
+//!
+//! # Architectural Purpose
+//! Every stereo route that writes DLLs, profiles, markers, or JSON/Python settings into a user's
+//! game installation or Proton prefix records an [`UndoRecord`] persisted under `<data_dir>/undo/`.
+//! That journal guarantees that turning 3D off or running `flat3d-inject undo <target>` restores the
+//! game folder and prefix to its exact pre-injection flat state—even across reboots, recipe updates,
+//! or interrupted sessions.
+//!
+//! # On-Disk `flat3d-undo 1` Journal Format
+//! - **Steam records**: `<data_dir>/undo/<appid>.txt` (identified by `appid\t<u32>`).
+//! - **Epic records**: `<data_dir>/undo/epic-<app_name>.txt` (identified by `store-key\tepic:<name>`).
+//!
+//! Every field value is escaped via [`escape`] (`\\`, `\n`, `\t`) so arbitrary POSIX/Windows paths
+//! and launch option strings occupy exactly one tab-delimited line:
+//! ```text
+//! flat3d-undo 1
+//! appid\t2651280
+//! launch-options\t-novid %command%
+//! created\t/path/to/game/.flat3d-applied
+//! created\t/path/to/game/d3d11.dll
+//! replaced\t/path/to/game/d3dx.ini\t/path/to/game/d3dx.ini.flat3d-backup
+//! created-dir\t/path/to/compatdata/2651280/pfx/.../UnrealVRMod
+//! created-dir\t/path/to/compatdata/2651280/pfx/.../UnrealVRMod/Game-Win64-Shipping
+//! ```
+//!
+//! # Step-by-Step Restoration Lifecycle ([`undo_actions`] & [`undo_game_keyed`])
+//! 1. **Single-Recovery-Point Protection ([`save_record_keyed`])**: Refuses (`refused`) to overwrite
+//!    an existing undo record so a second injection can never replace the true flat baseline with an
+//!    already-injected backup.
+//! 2. **Reverse File Removal (`UndoAction::RemoveFile`)**: Iterates `record.created` in **reverse**
+//!    creation order, deleting every file we added. Missing files (`ErrorKind::NotFound`) are
+//!    treated as idempotent success (`"already gone ..."`).
+//! 3. **Reverse Backup Restoration (`UndoAction::RestoreFile`)**: Iterates `record.replaced` in
+//!    **reverse** order, copying `backup` back over `path` before unlinking `backup` (copy-then-unlink
+//!    ensures `backup` survives if copying fails mid-way so a retry can finish the restore).
+//! 4. **Deepest-First Empty Directory Pruning (`UndoAction::RemoveDir`)**: Sorts `record.created_dirs`
+//!    by path component depth descending (breaking ties in reverse creation order via
+//!    [`deepest_first`]) and calls `fs::remove_dir` on each. Non-empty directories (e.g., where the
+//!    game or UEVR later wrote user logs or saves) are preserved safely (`"kept <dir> (not empty)"`
+//!    and excluded from the numeric mutation count).
+//! 5. **Commit-Last Record Deletion**: The `<data_dir>/undo/*.txt` file is unlinked **only after**
+//!    every file and directory step succeeds, making `undo` crash-safe and retryable.
+//! 6. **Launch Option Separation**: Although [`undo_actions`] ends with
+//!    [`UndoAction::SetLaunchOptions`], [`undo_game_keyed`] intentionally leaves Steam
+//!    `localconfig.vdf` launch option edits to the Decky plugin / `launch remove` workflow so only
+//!    the `flat3d-run` token is stripped without clobbering user flags added after 3D setup.
 
 use crate::api::{ApiError, UndoResult};
 use crate::recipes::StoreKey;
@@ -6,45 +52,55 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// A file an injector replaced, and the backup it made first.
+/// Pairing of an original game/prefix file overwritten by an injector and its saved flat backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replaced {
-    /// The file in the game folder that we replaced.
+    /// Destination path in the game folder or Proton prefix that the injector overwrote or moved.
     pub path: PathBuf,
-    /// Where the original file was saved.
+    /// Sibling or shared backup path holding the exact pre-injection bytes of `path`.
     pub backup: PathBuf,
 }
 
-/// What an injector did, as written to `<data_dir>/undo/<appid>.txt`.
+/// Complete, serializable journal of filesystem mutations performed when staging a game for 3D,
+/// persisted at `<data_dir>/undo/<appid>.txt` (Steam) or `<data_dir>/undo/epic-<app_name>.txt` (Epic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoRecord {
-    /// The Steam app id of the game.
+    /// Steam application ID (`> 0` for Steam titles, or `0` when representing an Epic title whose
+    /// `epic:<app_name>` identifier is carried in `launch_options_before`).
     pub appid: u32,
-    /// The game's launch options before we touched them, verbatim.
+    /// Original Steam launch options captured prior to injection (or `"epic:<app_name>"` for Epic
+    /// store records).
     pub launch_options_before: String,
-    /// Files we created, in order.
+    /// Regular files newly created by the injector, in chronological creation order.
     pub created: Vec<PathBuf>,
-    /// Files we replaced, with the backup we made.
+    /// Pre-existing files backed up and replaced by the injector, in chronological order.
     pub replaced: Vec<Replaced>,
-    /// Folders we made, one entry per level, in the order made (`created-dir` lines, owner
-    /// ruling 2026-11-12, DECISIONS ruling 54). Undo removes them deepest first, only when empty.
+    /// Directory levels newly created during staging, recorded shallowest-first (owner ruling
+    /// 2026-11-12, DECISIONS ruling 54) and pruned deepest-first when empty upon undo.
     pub created_dirs: Vec<PathBuf>,
 }
 
-/// One ordered step for undoing an injection.
+/// One discrete, ordered step in the reversal plan computed by [`undo_actions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoAction {
+    /// Delete a file that was newly created during route staging.
     RemoveFile(PathBuf),
+    /// Restore an overwritten or moved file from its `backup` copy and remove `backup`.
     RestoreFile {
+        /// Path holding the saved pre-injection file bytes.
         backup: PathBuf,
+        /// Target path to restore.
         path: PathBuf,
     },
-    /// Remove a folder we made, only when it is empty.
+    /// Remove a directory created during staging, succeeding silently if already gone or non-empty.
     RemoveDir(PathBuf),
+    /// Advisory marker carrying the pre-injection `launch_options_before` string for callers that
+    /// also manage launcher options.
     SetLaunchOptions(String),
 }
 
-/// The created folders, deepest first; among equal depths, the one recorded last goes first.
+/// Order `dirs` deepest-first by path component count so child folders are removed before their
+/// parents; ties at equal depth are broken in reverse recording order (last-created first).
 fn deepest_first(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = dirs.iter().rev().cloned().collect();
     out.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
@@ -87,7 +143,9 @@ pub(crate) fn remove_created_dirs_reported(record: &UndoRecord) -> io::Result<Ve
         .collect()
 }
 
-/// What removing one created folder did, as a `restored` line; `Err` for a real failure.
+/// Attempt `fs::remove_dir(dir)` for one recorded directory, translating `Ok`, `NotFound`, and
+/// `DirectoryNotEmpty` into human-readable `UndoResult::restored` audit lines while propagating
+/// genuine permission or I/O failures.
 fn remove_dir_step(dir: &Path) -> Result<String, io::Error> {
     match fs::remove_dir(dir) {
         Ok(()) => Ok(format!("removed folder {}", dir.display())),
@@ -101,7 +159,12 @@ fn remove_dir_step(dir: &Path) -> Result<String, io::Error> {
     }
 }
 
-/// List the steps that restore the game, without changing the record.
+/// Compute the deterministic sequence of [`UndoAction`]s required to revert `record` without
+/// performing any filesystem I/O:
+/// 1. `RemoveFile` for `record.created` in reverse order,
+/// 2. `RestoreFile` for `record.replaced` in reverse order,
+/// 3. `RemoveDir` for `record.created_dirs` ordered [`deepest_first`],
+/// 4. `SetLaunchOptions` carrying `record.launch_options_before`.
 pub fn undo_actions(record: &UndoRecord) -> Vec<UndoAction> {
     let mut actions = Vec::with_capacity(
         record.created.len() + record.replaced.len() + record.created_dirs.len() + 1,
@@ -135,7 +198,9 @@ pub fn undo_actions(record: &UndoRecord) -> Vec<UndoAction> {
     actions
 }
 
-/// Escape `\`, newline and tab so one value stays on one line.
+/// Escape `\`, `\n`, and `\t` as `\\`, `\n`, and `\t` so arbitrary string fields serialize cleanly
+/// inside tab-separated, newline-delimited journal files (`flat3d-undo 1`, `flat3d-env 1`,
+/// `flat3d-ini-patch 1`).
 pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -149,8 +214,7 @@ pub(crate) fn escape(s: &str) -> String {
     out
 }
 
-/// Reverse [`escape`]: `\n` and `\t` come back as themselves, and a backslash followed by
-/// any other character gives that character.
+/// Reverse [`escape`]: `\n` and `\t` decode to newline and tab, and `\<other>` decodes to `<other>`.
 pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -184,7 +248,7 @@ impl UndoRecord {
         }
     }
 
-    /// The exact text of the undo record file.
+    /// Serialize this [`UndoRecord`] into the `flat3d-undo 1` tab-escaped wire format.
     pub fn to_text(&self) -> String {
         let mut text = String::new();
         text.push_str("flat3d-undo 1\n");
@@ -220,7 +284,8 @@ impl UndoRecord {
         text
     }
 
-    /// Read an undo record, or say why the text is not one.
+    /// Parse a `flat3d-undo 1` text payload back into an [`UndoRecord`], validating the version
+    /// header, store key / `appid`, mandatory `launch-options` field, and every action tag.
     pub fn from_text(text: &str) -> Result<UndoRecord, String> {
         let mut lines = text.split('\n');
         if lines.next() != Some("flat3d-undo 1") {
@@ -306,7 +371,7 @@ pub fn record_path_keyed(data_dir: &Path, key: &StoreKey) -> PathBuf {
     }
 }
 
-/// Where one game's undo record lives, `<data_dir>/undo/<appid>.txt`.
+/// Where one Steam game's undo record lives: `<data_dir>/undo/<appid>.txt`.
 pub fn record_path(data_dir: &Path, appid: u32) -> PathBuf {
     record_path_keyed(data_dir, &StoreKey::Steam(appid))
 }
@@ -323,10 +388,12 @@ pub fn data_dir(xdg_data_home: Option<&str>, home: &str) -> PathBuf {
     }
 }
 
+/// Build a structured `"io"` [`ApiError`] formatted as `"<what> <path>: <error>"`.
 fn io_error(what: &str, path: &Path, e: &io::Error) -> ApiError {
     ApiError::new("io", &format!("{} {}: {}", what, path.display(), e))
 }
 
+/// Render a [`StoreKey`] as its CLI-facing target argument (`"<appid>"` or `"epic:<app_name>"`).
 fn key_label(key: &StoreKey) -> String {
     match key {
         StoreKey::Steam(appid) => appid.to_string(),
@@ -334,7 +401,8 @@ fn key_label(key: &StoreKey) -> String {
     }
 }
 
-/// Persist an undo record atomically for the given store key, refusing to replace an existing recovery point.
+/// Persist an undo record atomically for the given store key, refusing (`refused`) to overwrite an
+/// existing recovery point so the original flat baseline can never be lost.
 pub fn save_record_keyed(
     data_dir: &Path,
     key: &StoreKey,
@@ -357,12 +425,18 @@ pub fn save_record_keyed(
     Ok(path)
 }
 
-/// Persist an undo record atomically, refusing to replace an existing recovery point.
+/// Persist `rec` atomically under `rec.key()`, refusing (`refused`) if a recovery point already
+/// exists for that game.
 pub fn save_record(data_dir: &Path, rec: &UndoRecord) -> Result<PathBuf, ApiError> {
     save_record_keyed(data_dir, &rec.key(), rec)
 }
 
-/// Attempt every file restoration step and collect a line describing each outcome.
+/// Best-effort rollback sweep executing every file and directory action in [`undo_actions`]`(rec)`
+/// without stopping on errors and without deleting any on-disk undo journal file.
+///
+/// Used by [`crate::injectors::ensure_applied_in`] when saving `<appid>.txt` or `<appid>.env` fails
+/// after route files were already staged, ensuring as much of the game folder as possible returns to
+/// flat immediately while collecting a diagnostic line per step.
 pub fn put_back(rec: &UndoRecord) -> Vec<String> {
     let mut restored = Vec::new();
     for action in undo_actions(rec) {
@@ -405,8 +479,14 @@ pub fn put_back(rec: &UndoRecord) -> Vec<String> {
     restored
 }
 
-/// Read one game's undo record for the given store key: `not-found` when there is none, and an
-/// error when the file is not a record or is for another key.
+/// Read and validate one game's undo journal for `key`.
+///
+/// # Errors
+/// Returns [`ApiError`] with code:
+/// - `"not-found"` when no journal exists at [`record_path_keyed`],
+/// - `"io"` on filesystem read failure,
+/// - `"command-failed"` when the file fails `flat3d-undo 1` parsing or its internal key does not
+///   match `key` (protecting against cross-copied or misnamed journal files).
 pub fn read_record_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoRecord, ApiError> {
     let path = record_path_keyed(data_dir, key);
     let label = key_label(key);
@@ -431,7 +511,12 @@ pub fn read_record_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoRecord, 
     Ok(record)
 }
 
-/// Put a game back to flat from its undo record for the given store key.
+/// Restore a game (Steam `appid` or `epic:<app_name>`) to flat from its on-disk undo journal and
+/// delete the journal file only after every step succeeds.
+///
+/// Unlike [`put_back`], this fails fast with `"io"` if any file removal, backup copy, backup
+/// deletion, or directory removal encounters an unexpected OS error—keeping the journal file on
+/// disk so the user can fix permissions/mounts and re-run `undo` safely.
 pub fn undo_game_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoResult, ApiError> {
     let path = record_path_keyed(data_dir, key);
     let record = read_record_keyed(data_dir, key)?;
@@ -486,7 +571,7 @@ pub fn undo_game_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoResult, Ap
     })
 }
 
-/// Put a game back to flat from its undo record (`undo <appid>`).
+/// Put a Steam game back to flat from its undo record (`undo <appid>`).
 ///
 /// Runs the file steps of [`undo_actions`] on disk: created files are removed, replaced files
 /// get their backups copied back, then the folders the apply made are removed deepest first;
