@@ -1,9 +1,12 @@
-//! Locked tests for E9a: the 3D Ready set and the collection diff. Pure.
+//! Tests for the `"3D Ready"` set (`three_d_ready_appids`) and collection diff (`#432`, M30).
 
 use flat3d_inject::api::Game;
 use flat3d_inject::collection::{
     collection_diff, three_d_ready_appids, CollectionDiff, COLLECTION_NAME,
 };
+use flat3d_inject::recipes::{Recipe, StoreKey};
+use flat3d_inject::switches::Settings;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn g(appid: u32, status: &str, has_recipe: bool) -> Game {
     Game {
@@ -14,6 +17,31 @@ fn g(appid: u32, status: &str, has_recipe: bool) -> Game {
         has_recipe,
     }
 }
+
+fn r(appid: u32, status: &str, route: &str, safe: &str) -> (StoreKey, Recipe) {
+    (
+        StoreKey::Steam(appid),
+        Recipe {
+            appid,
+            name: format!("G{appid}"),
+            status: status.into(),
+            route: route.into(),
+            engine: "custom".into(),
+            api: "dx12".into(),
+            mod_url: "none".into(),
+            free: "yes".into(),
+            safe: safe.into(),
+            checked: "2026-12-11".into(),
+        },
+    )
+}
+
+fn settings(off: &[u32]) -> Settings {
+    Settings {
+        off: BTreeSet::from_iter(off.iter().copied()),
+    }
+}
+
 fn d(add: &[u32], remove: &[u32]) -> CollectionDiff {
     CollectionDiff {
         add: add.to_vec(),
@@ -22,7 +50,7 @@ fn d(add: &[u32], remove: &[u32]) -> CollectionDiff {
 }
 
 #[test]
-fn only_works_now_games_with_a_recipe_count_sorted() {
+fn only_injectable_works_now_games_with_switch_on_count_sorted() {
     let games = vec![
         g(30, "works-now", true),
         g(10, "works-now", true),
@@ -31,17 +59,42 @@ fn only_works_now_games_with_a_recipe_count_sorted() {
         g(50, "not-safe", true),
         g(60, "build", true),
         g(70, "works-now", false),
+        g(80, "works-now", true), // unsafe
+        g(90, "works-now", true), // no route
     ];
-    assert_eq!(three_d_ready_appids(&games), vec![10, 30]);
+    let recipes = BTreeMap::from([
+        r(30, "works-now", "geo-11", "yes"),
+        r(10, "works-now", "uevr", "yes"),
+        r(20, "likely", "uevr", "yes"),
+        r(50, "not-safe", "uevr", "no"),
+        r(60, "build", "build: port", "yes"),
+        r(80, "works-now", "uevr", "no"),
+        r(90, "works-now", "none", "yes"),
+    ]);
+    assert_eq!(
+        three_d_ready_appids(&games, &recipes, &settings(&[])),
+        vec![10, 30]
+    );
+    // Turning game 10's 3D switch off drops it from "3D Ready".
+    assert_eq!(
+        three_d_ready_appids(&games, &recipes, &settings(&[10])),
+        vec![30]
+    );
+    assert!(three_d_ready_appids(&games, &recipes, &settings(&[10, 30])).is_empty());
 }
 
 #[test]
 fn no_repeats_and_an_empty_list() {
+    let recipes = BTreeMap::from([r(5, "works-now", "uevr", "yes")]);
     assert_eq!(
-        three_d_ready_appids(&[g(5, "works-now", true), g(5, "works-now", true)]),
+        three_d_ready_appids(
+            &[g(5, "works-now", true), g(5, "works-now", true)],
+            &recipes,
+            &settings(&[])
+        ),
         vec![5]
     );
-    assert!(three_d_ready_appids(&[]).is_empty());
+    assert!(three_d_ready_appids(&[], &recipes, &settings(&[])).is_empty());
 }
 
 #[test]

@@ -3,6 +3,7 @@ mod scenes;
 
 use flat3d_inject::{
     cli::{self, AnyCommand, Ctx, ViewCommand},
+    switches::{write_settings, Settings},
     testing::FakeRunner,
 };
 use serde_json::json;
@@ -113,4 +114,49 @@ fn view_commands_return_expected_values() {
         cli::view::run(&ViewCommand::Logs { limit: 2 }, &mut ctx).unwrap(),
         json!({"lines":["4 run: d","3 run: c"],"text":"4 run: d\n3 run: c"})
     );
+}
+
+#[test]
+fn collection_and_rows_honor_per_game_switch_via_launch_decision() {
+    let paths = scenes::two_libs_new_vdf("view-decision");
+    scenes::write_recipe(
+        &paths,
+        "100-beta.recipe",
+        "name: Beta Game\nstereo-status: works-now\nstereo-route: uevr\nstereo-engine: UE4\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-12-11\n",
+    );
+    let mut runner = FakeRunner::new();
+    let mut ctx = Ctx {
+        paths: &paths,
+        runner: &mut runner,
+        json: true,
+    };
+
+    let plan_on = cli::view::run(&ViewCommand::Collection { current: None }, &mut ctx).unwrap();
+    assert_eq!(plan_on["wanted"], json!([100]));
+
+    let mut s = Settings::default();
+    s.set_game(100, false);
+    write_settings(&paths.settings(), &s).unwrap();
+
+    let plan_off = cli::view::run(
+        &ViewCommand::Collection {
+            current: Some(vec![100]),
+        },
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(plan_off["wanted"], json!([]));
+    assert_eq!(plan_off["remove"], json!([100]));
+
+    let rows = cli::view::run(
+        &ViewCommand::Rows {
+            filter: "all".into(),
+        },
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(rows[0]["appid"], json!(100));
+    assert_eq!(rows[0]["flat_reason"], json!("3D switch is off"));
+    assert_eq!(rows[1]["appid"], json!(200));
+    assert_eq!(rows[1]["flat_reason"], json!("No recipe yet"));
 }

@@ -1,3 +1,4 @@
+use flat3d_inject::api::GlassesState;
 use flat3d_inject::injectors::RouteEnv;
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::recipes::{parse_recipe, Recipe};
@@ -6,7 +7,7 @@ use flat3d_inject::state;
 use flat3d_inject::switches::Settings;
 use flat3d_inject::testing::FakeRunner;
 use flat3d_inject::wrapper::{
-    exec_spec_with, prepare_with_route, record_text, run_with_glasses, Plan,
+    exec_spec_with, prepare_with_route, record_text, run_with_glasses, FlatReason, Plan,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -40,7 +41,7 @@ fn prepare_with_route_merges_winedlloverrides_and_sets_proton_service() {
     let launch = prepare_with_route(
         &argv,
         &env,
-        true,
+        GlassesState::ThreeD,
         Ok(&settings),
         Ok(Some(&rec)),
         &mut route,
@@ -77,34 +78,47 @@ fn flat_launch_leaves_argv_and_env_untouched_and_writes_reason() {
     std::fs::write(paths.recipe_dirs[0].join("42-test.recipe"), RECIPE).unwrap();
 
     let argv = s(&["game.exe", "-novid"]);
-    let (launch, res) = run_with_glasses(
-        &argv,
-        &env,
-        &paths,
-        false,
-        77,
-        1000,
-        &mut FakeRunner::new(),
-        |planned| {
-            assert_eq!(
-                planned.command,
-                exec_spec_with(
-                    &Plan::Flat {
-                        reason: flat3d_inject::wrapper::FlatReason::GlassesNot3d
-                    },
-                    &argv,
-                    &RouteEnv::default()
-                )
-            );
-            Ok(0)
-        },
-    );
-    assert_eq!(res.unwrap(), 0);
-    let rec_file = std::fs::read_to_string(state::run_record_path(
-        &paths.state_dir.to_string_lossy(),
-        77,
-    ))
-    .unwrap();
-    assert_eq!(parse_run_record(&rec_file).unwrap().mode, RunMode::Flat);
-    assert!(record_text(&launch).contains("reason\tglasses-not-3d\n"));
+    for (glasses, reason, code) in [
+        (
+            GlassesState::NotConnected,
+            FlatReason::GlassesNotConnected,
+            "glasses-not-connected",
+        ),
+        (
+            GlassesState::Normal,
+            FlatReason::GlassesNormalMode,
+            "glasses-normal-mode",
+        ),
+    ] {
+        let (launch, res) = run_with_glasses(
+            &argv,
+            &env,
+            &paths,
+            glasses,
+            77,
+            1000,
+            &mut FakeRunner::new(),
+            |planned| {
+                assert_eq!(
+                    planned.command,
+                    exec_spec_with(
+                        &Plan::Flat {
+                            reason: reason.clone(),
+                        },
+                        &argv,
+                        &RouteEnv::default()
+                    )
+                );
+                Ok(0)
+            },
+        );
+        assert_eq!(res.unwrap(), 0);
+        let rec_file = std::fs::read_to_string(state::run_record_path(
+            &paths.state_dir.to_string_lossy(),
+            77,
+        ))
+        .unwrap();
+        assert_eq!(parse_run_record(&rec_file).unwrap().mode, RunMode::Flat);
+        assert!(record_text(&launch).contains(&format!("reason\t{code}\n")));
+    }
 }
