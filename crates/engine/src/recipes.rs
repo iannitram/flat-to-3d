@@ -1,11 +1,40 @@
-//! Recipes: each game's machine-readable stereo keys (docs/notes/DECISIONS.md, "Recipe keys").
-//! They live as a data file in this repo under `recipes/` (the owner's 2026-10-26 ruling, #15);
-//! for 1.0 the engine needs Spider-Man 2's (SPEC M12).
+//! Store-keyed stereo `.recipe` parser, value validator, and route-settings loader.
+//!
+//! # Architectural Role
+//! Each supported or evaluated game is described by a flat, human-auditable `key: value` data file
+//! shipped under `recipes/` (installed to `~/.local/share/flat3d/recipes/` and optionally shadowed
+//! by `$FLAT3D_SRC_DIR/recipes/`). Both user faces and the launch pipeline rely on this module:
+//! - **Catalog & UI faces**: [`crate::catalog::catalog`] parses matched `.recipe` files so Desktop
+//!   Mode (`crates/app`) and Game Mode (`decky/` via `list`, `rows`, and `collection`) display
+//!   verified status badges, graphics APIs, anti-cheat safety, and `"3D Ready"` eligibility.
+//! - **Launch wrapper (`flat3d-run`) & route handlers (`injectors/`)**: read both core [`Recipe`]
+//!   metadata and per-route key/value tuning ([`route_settings`] / [`check_route_settings`]) to
+//!   configure UEVR profiles, Geo-11 `d3dx.ini` patches, or custom C++/Rust Full-SBS proxy DLLs.
+//!
+//! # On-Disk `.recipe` File Grammar & Filename Conventions
+//! - **Filenames**:
+//!   - Steam titles: `<appid>-<slug>.recipe` (for example `2651280-spider-man-2.recipe`), or an
+//!     exact `<appid>.recipe` override when searched via [`crate::catalog::find_recipe`].
+//!   - Other stores: `<store>-<slug>.recipe` (for example `epic-alan-wake-2.recipe`), which **must**
+//!     also include an explicit `store-key: epic:<AppName>` line inside the file.
+//! - **Syntax**: UTF-8 lines; blank lines and `#` comment lines are ignored; every active line has
+//!   the shape `key: value` (split on the *first* `:` so URLs like `https://...` in `stereo-mod`
+//!   survive intact). Optional outer double quotes `"..."` around values are stripped once.
+//! - **Required core keys ([`KEYS`])**: `name`, `stereo-status`, `stereo-route`, `stereo-engine`,
+//!   `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe`, and `stereo-checked` (`YYYY-MM-DD`).
+//! - **Optional route-specific keys**: `uevr-*`, `geo11-*`, `port-*`, `aw2-*`, and plain `exe:`
+//!   (normalized to [`EPIC_EXE_KEY`]). [`parse_recipe_keyed`] ignores non-core keys while
+//!   [`route_settings`] extracts them for [`check_route_settings`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// Ordered map of route-specific tuning parameters (`uevr-*`, `geo11-*`, `exe`, etc.) extracted
+/// from a `.recipe` file by [`route_settings`].
 pub type RouteSettings = BTreeMap<String, String>;
+
+/// Allowed route-setting keys for Unreal Engine VR (`Route::Uevr`) recipes; `"uevr-exe"` (index 0)
+/// is mandatory whenever the UEVR route is active.
 pub const UEVR_KEYS: [&str; 6] = [
     "uevr-exe",
     "uevr-rendering",
@@ -14,6 +43,9 @@ pub const UEVR_KEYS: [&str; 6] = [
     "uevr-delay",
     "uevr-profile",
 ];
+
+/// Allowed route-setting keys for DirectX 11 Geo-11 (`Route::Geo11`) recipes; `"geo11-fix"` and
+/// `"geo11-exe"` (indices `0..2`) are mandatory whenever the Geo-11 route is active.
 pub const GEO11_KEYS: [&str; 7] = [
     "geo11-fix",
     "geo11-exe",
@@ -23,13 +55,29 @@ pub const GEO11_KEYS: [&str; 7] = [
     "geo11-d3dx",
     "geo11-remove-first",
 ];
+
+/// Allowed route-setting keys for bespoke in-process C++ port hooks (`Route::Port`); port routes
+/// accept zero recipe tuning keys because hook parameters are compiled into the game module.
 pub const PORT_KEYS: [&str; 0] = [];
+
+/// Allowed route-setting keys for Alan Wake 2's Northlight `version.dll` proxy route (`Route::Aw2`).
 pub const AW2_KEYS: [&str; 0] = [];
-/// The route-settings key that carries a recipe's plain `exe:` line. It belongs to no route,
-/// so [`check_route_settings`] ignores it.
+
+/// Synthetic [`RouteSettings`] key under which a recipe's plain `exe:` line is stored.
+///
+/// Store recipes (especially Epic Games titles) declare their target Windows executable with
+/// `exe: <Binary.exe>` regardless of which stereo route they use. Mapping `exe` to `"epic-exe"`
+/// keeps it accessible in [`RouteSettings`] while allowing [`check_route_settings`] to strip and
+/// ignore it during per-route key validation.
 pub const EPIC_EXE_KEY: &str = "epic-exe";
 
-/// Read only route-specific settings from a recipe text.
+/// Extracts route-specific `key: value` settings (`uevr-*`, `geo11-*`, `port-*`, `aw2-*`, and
+/// `exe:` -> [`EPIC_EXE_KEY`]) from raw `.recipe` text.
+///
+/// Ignores blank lines, `#` comments, malformed lines lacking `:`, and the nine core metadata
+/// [`KEYS`] (which are parsed separately by [`parse_recipe_keyed`]). Strips a single pair of
+/// surrounding double quotes from values if present. Later duplicate lines overwrite earlier ones
+/// in the returned map (duplicate core keys are rejected by [`parse_recipe_keyed`]).
 pub fn route_settings(text: &str) -> RouteSettings {
     let mut result = BTreeMap::new();
     for line in text.lines() {
@@ -62,7 +110,20 @@ pub fn route_settings(text: &str) -> RouteSettings {
     result
 }
 
-/// Validate route settings against the selected recipe route and its value rules.
+/// Validates extracted [`RouteSettings`] against the `stereo-route` identifier and each key's
+/// domain constraints.
+///
+/// # Validation Rules & Edge Cases
+/// - Strips [`EPIC_EXE_KEY`] (`exe:`) up front because executable hints are store metadata rather
+///   than route-specific knobs.
+/// - `Route::Uevr` requires `"uevr-exe"` and permits only keys in `UEVR_KEYS` (`uevr-delay <= 120`,
+///   `uevr-rendering` in `{"native", "synced"}`, `uevr-profile` matching `packaging/pins` key
+///   syntax).
+/// - `Route::Geo11` requires `"geo11-fix"` and `"geo11-exe"`, checks `geo11-separation <= 100`,
+///   `geo11-convergence > 0.0`, semicolon-separated `k=v` pairs in `geo11-d3dx`, and traversal-safe
+///   relative paths in `geo11-remove-first`.
+/// - `Route::Port` and `Route::NoRoute` reject *any* route settings so typos or mismatched route
+///   keys never go unnoticed silently.
 pub fn check_route_settings(route: &str, settings: &RouteSettings) -> Result<(), String> {
     use crate::injectors::{route_of, Route};
     let mut settings = settings.clone();
@@ -120,6 +181,8 @@ pub fn check_route_settings(route: &str, settings: &RouteSettings) -> Result<(),
     Ok(())
 }
 
+/// Checks that `value` is a valid `packaging/pins` artifact identifier (non-empty lowercase ASCII
+/// letters, digits, and `'-'` hyphens only).
 fn is_pin_key(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -127,6 +190,8 @@ fn is_pin_key(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Validates a semicolon-delimited list of `key=value` INI override pairs for `geo11-d3dx`,
+/// requiring non-empty keys and values with no unescaped secondary `'='` inside values.
 fn valid_pairs(value: &str) -> bool {
     !value.is_empty()
         && value.split(';').all(|pair| {
@@ -135,6 +200,11 @@ fn valid_pairs(value: &str) -> bool {
         })
 }
 
+/// Validates a semicolon-delimited list of relative cleanup paths for `geo11-remove-first`.
+///
+/// Rejects empty entries, absolute paths (`/etc/...`), current-dir (`.`), and parent-traversal
+/// (`..`) components so a recipe can never instruct the Geo-11 installer to delete files outside
+/// the game's directory tree.
 fn valid_relative_paths(value: &str) -> bool {
     !value.is_empty()
         && value.split(';').all(|entry| {
@@ -147,7 +217,7 @@ fn valid_relative_paths(value: &str) -> bool {
         })
 }
 
-/// Allowed `stereo-status` values.
+/// Exhaustive allowlist of `stereo-status` readiness values permitted in `.recipe` files.
 pub const STATUSES: [&str; 6] = [
     "works-now",
     "likely",
@@ -156,15 +226,23 @@ pub const STATUSES: [&str; 6] = [
     "wont-work",
     "untested",
 ];
-/// Allowed `stereo-api` values.
+
+/// Exhaustive allowlist of `stereo-api` graphics backend values permitted in `.recipe` files.
 pub const APIS: [&str; 6] = ["dx9", "dx11", "dx12", "vulkan", "opengl", "unknown"];
-/// Allowed `stereo-free` values.
+
+/// Exhaustive allowlist of `stereo-free` cost classifications permitted in `.recipe` files.
 pub const FREES: [&str; 3] = ["yes", "no", "unclear"];
-/// Allowed `stereo-safe` values.
+
+/// Exhaustive allowlist of `stereo-safe` anti-cheat safety classifications permitted in `.recipe`
+/// files.
 pub const SAFES: [&str; 2] = ["yes", "no"];
-/// Known stores supported by the recipe loader.
+
+/// Known digital store prefixes accepted in `<store>-<slug>.recipe` filenames and `store-key:`
+/// identifiers.
 pub const STORES: [&str; 2] = ["steam", "epic"];
-/// The keys one recipe file must give, in the order a missing one is reported.
+
+/// Mandatory core keys every `.recipe` file must provide, ordered in the deterministic sequence
+/// [`parse_recipe_keyed`] reports missing keys.
 pub const KEYS: [&str; 9] = [
     "name",
     "stereo-status",
@@ -177,14 +255,19 @@ pub const KEYS: [&str; 9] = [
     "stereo-checked",
 ];
 
-/// A recipe's store-scoped identifier.
+/// Store-qualified game identifier (`steam:<appid>` or `epic:<AppName>`) used as the primary key
+/// across multi-store recipe maps and catalog tie-breakers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StoreKey {
+    /// Valve Steam application identified by its unsigned 32-bit `appid` (`steam:2651280`).
     Steam(u32),
+    /// Epic Games Store title identified by its non-empty trimmed application ID/slug
+    /// (`epic:AlanWake2`).
     Epic(String),
 }
 
 impl std::fmt::Display for StoreKey {
+    /// Formats the key in canonical `<store>:<id>` wire syntax (`steam:<appid>` or `epic:<name>`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreKey::Steam(appid) => write!(f, "steam:{appid}"),
@@ -196,6 +279,15 @@ impl std::fmt::Display for StoreKey {
 impl std::str::FromStr for StoreKey {
     type Err = RecipeError;
 
+    /// Parses a `<store>:<id>` string into a [`StoreKey`].
+    ///
+    /// # Validation & Errors
+    /// - Missing `:` or an empty store prefix returns [`RecipeError::BadStoreKey`].
+    /// - `"steam:<id>"` requires `<id>` to parse cleanly as a base-10 `u32` (else
+    ///   [`RecipeError::BadStoreKey`]).
+    /// - `"epic:<id>"` trims ASCII whitespace around `<id>` and rejects empty or multi-line values
+    ///   (else [`RecipeError::BadStoreKey`]).
+    /// - Any prefix outside [`STORES`] returns [`RecipeError::UnknownStore`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let Some((prefix, id)) = s.split_once(':') else {
             return Err(RecipeError::BadStoreKey(s.to_string()));
@@ -222,63 +314,72 @@ impl std::str::FromStr for StoreKey {
     }
 }
 
-/// One game's stereo keys.
+/// Validated or freshly parsed core stereo metadata from a single `.recipe` file.
+///
+/// Projected into [`crate::api::Recipe`] for UI faces and JSON responses, and inspected directly by
+/// [`crate::catalog`], [`crate::wrapper`], and [`crate::injectors`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
-    /// The Steam appid; 0 for a recipe from another store, whose [`StoreKey`] is its key in
-    /// [`load_recipes_keyed`]. No `StoreKey` field here: the locked tests build `Recipe` literals.
+    /// Steam application ID (`0` for non-Steam store recipes such as `epic:*`, whose identity is
+    /// tracked by [`StoreKey`] in [`load_recipes_keyed`]; omitting a `StoreKey` field here preserves
+    /// struct-literal compatibility with locked contract tests).
     pub appid: u32,
+    /// Human-readable game title (`name:`).
     pub name: String,
-    /// `stereo-status`, one of [`STATUSES`].
+    /// Readiness status tier (`stereo-status:`, validated against [`STATUSES`]).
     pub status: String,
-    /// `stereo-route`, e.g. "build: port spidy stereo screen".
+    /// Stereo route descriptor (`stereo-route:`, e.g. `"uevr"`, `"geo11"`, `"aw2"`, or
+    /// `"build: port ..."`).
     pub route: String,
-    /// `stereo-engine`.
+    /// Game engine family (`stereo-engine:`, free text such as `"Decima"` or `"Unreal Engine 4"`).
     pub engine: String,
-    /// `stereo-api`, one of [`APIS`].
+    /// Graphics API (`stereo-api:`, validated against [`APIS`]).
     pub api: String,
-    /// `stereo-mod`: a URL or "none".
+    /// Reference mod URL or `"none"` (`stereo-mod:`).
     pub mod_url: String,
-    /// `stereo-free`: "yes" | "no" | "unclear".
+    /// Whether the stereo mod/hook is free (`stereo-free:`, validated against [`FREES`]).
     pub free: String,
-    /// `stereo-safe`: "yes" | "no".
+    /// Anti-cheat safety flag (`stereo-safe:`, validated against [`SAFES`]).
     pub safe: String,
-    /// `stereo-checked`: YYYY-MM-DD.
+    /// Last verification date in `YYYY-MM-DD` format (`stereo-checked:`).
     pub checked: String,
 }
 
-/// Why a recipe file did not parse or load.
+/// Structured syntax, schema, filename, or filesystem error raised while parsing or loading
+/// `.recipe` files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecipeError {
-    /// A line with no `:`.
+    /// Non-empty, non-comment line missing a `:` separator (`line` is 1-based).
     BadLine { line: usize, text: String },
-    /// A key given twice; `line` is the second one.
+    /// Core key (or `store-key`) specified more than once (`line` is the 1-based duplicate line).
     DuplicateKey { key: String, line: usize },
-    /// A key in [`KEYS`] that never appeared.
+    /// Mandatory key from [`KEYS`] (or `store-key` on non-Steam files) omitted from the file.
     MissingKey(String),
-    /// A value the key does not allow; `key` is the file's key, e.g. "stereo-status".
+    /// Value outside the allowed domain for `key` (or mismatched `store-key`).
     BadValue { key: String, value: String },
-    /// A file whose name is not a recipe file name.
+    /// `.recipe` filename missing the required `<prefix>-<slug>.recipe` structure or numeric Steam
+    /// appid.
     BadFileName(String),
-    /// Two files for one appid; file names, sorted.
+    /// Two `.recipe` files in the same directory resolved to the same Steam `appid` (`first` and
+    /// `second` are sorted filenames).
     DuplicateAppid {
         appid: u32,
         first: String,
         second: String,
     },
-    /// Two files for one store key; file names, sorted.
+    /// Two `.recipe` files in the same directory resolved to the same non-Steam [`StoreKey`].
     DuplicateStoreKey {
         key: String,
         first: String,
         second: String,
     },
-    /// An unknown store prefix in a store key or file name.
+    /// Unrecognised store prefix (not in [`STORES`]) in a filename or `store-key:` value.
     UnknownStore(String),
-    /// A key with no `:` or an empty/invalid id.
+    /// Malformed `store-key` lacking `:`, carrying a non-`u32` Steam appid, or having an empty ID.
     BadStoreKey(String),
-    /// A file could not be read.
+    /// Filesystem read error on a recipe folder or file, naming the path.
     Io { path: String, message: String },
-    /// A file's own error; `file` is the file name only.
+    /// Wraps a per-file [`RecipeError`] with the offending `.recipe` basename (`file`).
     InFile {
         file: String,
         error: Box<RecipeError>,
@@ -286,6 +387,8 @@ pub enum RecipeError {
 }
 
 impl std::fmt::Display for RecipeError {
+    /// Formats human-readable diagnostics surfaced inside `ApiError("bad-recipe", ...)` and CLI
+    /// stderr messages.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RecipeError::BadLine { line, text } => {
@@ -322,13 +425,25 @@ impl std::fmt::Display for RecipeError {
 
 impl std::error::Error for RecipeError {}
 
-/// Parse one recipe file's `key: value` text into its [`Recipe`]. Values are not checked here.
+/// Convenience wrapper around [`parse_recipe_keyed`] for a Steam `appid` (`StoreKey::Steam(appid)`).
+///
+/// Checks syntax, duplicate core keys, and presence of all nine [`KEYS`]; call [`check_recipe`]
+/// afterwards to validate allowed value domains.
 pub fn parse_recipe(appid: u32, text: &str) -> Result<Recipe, RecipeError> {
     parse_recipe_keyed(StoreKey::Steam(appid), text)
 }
 
-/// Parse one recipe file's `key: value` text into its [`Recipe`] for the given [`StoreKey`].
-/// Values are not checked here.
+/// Parses a single `.recipe` file's `key: value` text into a [`Recipe`] associated with `key`.
+///
+/// # Parsing Mechanics & Edge Cases
+/// - Blank lines and `#` comment lines are skipped; any other line without `:` fails immediately
+///   with [`RecipeError::BadLine`] (1-based line number), even if its key would not be in [`KEYS`].
+/// - Non-core keys (such as `store-key`, `exe`, `uevr-*`, `geo11-*`) are ignored here so core
+///   parsing stays orthogonal to `extract_store_key` and [`route_settings`].
+/// - Duplicate core keys fail with [`RecipeError::DuplicateKey`] naming the second occurrence's
+///   line number.
+/// - Missing core keys are checked in [`KEYS`] array order so error reporting is deterministic.
+/// - Sets `Recipe::appid` to `id` for [`StoreKey::Steam`] and `0` for non-Steam stores.
 pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeError> {
     let mut values: BTreeMap<&str, String> = BTreeMap::new();
     for (index, raw) in text.lines().enumerate() {
@@ -382,8 +497,13 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
     })
 }
 
-/// Check a recipe's values against the allowed lists; reports the first bad key.
-/// Only the five checked keys are looked at: free text is not checked.
+/// Validates the five constrained fields of a parsed [`Recipe`] (`stereo-status`, `stereo-api`,
+/// `stereo-free`, `stereo-safe`, and `stereo-checked`), returning the first [`RecipeError::BadValue`]
+/// encountered.
+///
+/// Free-text descriptive fields (`name`, `stereo-route`, `stereo-engine`, `stereo-mod`) are
+/// intentionally unconstrained here; route settings are validated separately via
+/// [`check_route_settings`].
 pub fn check_recipe(recipe: &Recipe) -> Result<(), RecipeError> {
     let bad = |key: &str, value: &str| RecipeError::BadValue {
         key: key.to_string(),
@@ -407,7 +527,8 @@ pub fn check_recipe(recipe: &Recipe) -> Result<(), RecipeError> {
     Ok(())
 }
 
-/// `YYYY-MM-DD` by shape only: 10 bytes, `-` at 4 and 7, ASCII digits elsewhere.
+/// Checks whether `text` matches the 10-byte ISO date pattern `YYYY-MM-DD` (ASCII digits with
+/// `'-'` at byte indices `4` and `7`).
 fn is_date_shape(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 10
@@ -417,6 +538,8 @@ fn is_date_shape(text: &str) -> bool {
         })
 }
 
+/// Scans raw `.recipe` text for an optional `store-key:` declaration, stripping outer double quotes
+/// and rejecting duplicate `store-key:` lines with [`RecipeError::DuplicateKey`].
 pub(crate) fn extract_store_key(text: &str) -> Result<Option<String>, RecipeError> {
     let mut found: Option<(String, usize)> = None;
     for (index, raw) in text.lines().enumerate() {
@@ -445,8 +568,13 @@ pub(crate) fn extract_store_key(text: &str) -> Result<Option<String>, RecipeErro
     Ok(found.map(|(v, _)| v))
 }
 
-/// The text of the first `.recipe` file in `dirs` whose `store-key:` line names `key`.
-/// A missing folder is skipped; a file with no `store-key:` line is not a match.
+/// Searches `dirs` in priority order and returns the raw UTF-8 text of the first `.recipe` file
+/// whose explicit `store-key:` line parses to `key`.
+///
+/// Missing directories (`ErrorKind::NotFound`) are skipped; files within each directory are sorted
+/// by path for deterministic precedence; files without a `store-key:` line do not match. Used by
+/// non-Steam routes (such as Alan Wake 2 under `epic:*`) where filenames do not carry a numeric
+/// Steam `appid` prefix.
 pub fn find_recipe_text_keyed(
     dirs: &[std::path::PathBuf],
     key: &StoreKey,
@@ -475,8 +603,19 @@ pub fn find_recipe_text_keyed(
     Ok(None)
 }
 
-/// Every `.recipe` file under `folder`, parsed and checked, keyed by [`StoreKey`].
-/// Other files are ignored. A file's own error comes back as [`RecipeError::InFile`] naming it.
+/// Loads, parses, and validates every `*.recipe` file in `folder`, returning a [`BTreeMap`] keyed
+/// by [`StoreKey`].
+///
+/// # Filename, `store-key`, & Uniqueness Invariants
+/// - Non-`.recipe` files (such as `recipes/README.md`) are ignored.
+/// - Every `.recipe` file must be named `<prefix>-<slug>.recipe` with non-empty `<prefix>` and
+///   `<slug>` (bare `12345.recipe` without a slug is rejected here with [`RecipeError::BadFileName`]).
+/// - All-digit `<prefix>` values parse as `StoreKey::Steam(appid)`; if the file also declares
+///   `store-key:`, it must match `steam:<appid>` identically.
+/// - Non-numeric `<prefix>` values must belong to [`STORES`] (e.g. `epic`), and the file **must**
+///   contain a matching `store-key: <prefix>:<id>` line.
+/// - Files are processed in sorted filename order so [`RecipeError::DuplicateAppid`] and
+///   [`RecipeError::DuplicateStoreKey`] always report `(first, second)` deterministically.
 pub fn load_recipes_keyed(folder: &Path) -> Result<BTreeMap<StoreKey, Recipe>, RecipeError> {
     let entries = std::fs::read_dir(folder).map_err(|e| RecipeError::Io {
         path: folder.display().to_string(),
@@ -584,11 +723,13 @@ pub fn load_recipes_keyed(folder: &Path) -> Result<BTreeMap<StoreKey, Recipe>, R
     Ok(recipes)
 }
 
-/// Every `<appid>-<slug>.recipe` file under `folder`, parsed and checked, keyed by Steam appid.
-/// Other files are ignored. A file's own error comes back as [`RecipeError::InFile`] naming it.
-/// A `.recipe` name that starts with neither an appid nor a known store stays
-/// [`RecipeError::BadFileName`] here, as before store keys; [`load_recipes_keyed`] calls it
-/// [`RecipeError::UnknownStore`].
+/// Steam-scoped view over [`load_recipes_keyed`], returning validated Steam recipes keyed by `u32`
+/// `appid`.
+///
+/// Validates all `.recipe` files in `folder` (including non-Steam store recipes) while preserving
+/// backwards-compatible [`RecipeError::BadFileName`] reporting when a filename's prefix before `'-'`
+/// is neither an ASCII-digit Steam `appid` nor a known store in [`STORES`] (whereas an unknown
+/// store inside a `store-key:` line continues to surface as `InFile { UnknownStore }`).
 pub fn load_recipes(folder: &Path) -> Result<BTreeMap<u32, Recipe>, RecipeError> {
     let keyed = load_recipes_keyed(folder).map_err(|e| match e {
         // Only a bad file-name prefix is a bad file name; an unknown store in a `store-key:`

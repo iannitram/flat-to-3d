@@ -1,4 +1,34 @@
-//! Flat to 3D engine: installed games, recipes, stereo routes and the launch wrapper.
+//! Core library crate (`flat3d_inject`) for the Linux/SteamOS + Xreal One Pro Full-SBS 3D engine.
+//!
+//! # Architectural Role
+//! `flat3d_inject` is the single Rust domain engine behind the entire Flat-to-3D stack. Neither
+//! user interface implements store discovery, stereo recipe validation, launch-option splicing,
+//! route patching, or status colouring on its own:
+//! - **Desktop Mode (`crates/app`, native `iced` GUI)** links this library crate directly by path
+//!   and calls Rust functions and data structures in-process without spawning CLI subprocesses.
+//! - **Game Mode (`decky/`, Decky Loader Quick Access Menu plugin)** invokes the companion
+//!   `flat3d-inject <command> --json` CLI binary via a thin Python subprocess shim (`decky/main.py`)
+//!   and consumes single-line JSON [`api::Response`] envelopes serialized from [`api`].
+//! - **Steam Launch Wrapper (`flat3d-run %command%`)** links this crate to evaluate per-game
+//!   switches and recipes at game launch, idempotently apply or undo in-process `3840x1080`
+//!   Full-SBS stereo hooks inside Proton/game directories, record active session metadata under
+//!   `$XDG_RUNTIME_DIR/flat3d/runs/`, and `exec` the game process directly without a background
+//!   daemon, root privileges, OpenXR viewer sidecar, or SteamVR runtime.
+//!
+//! # Module Layout
+//! - **Contract & Presentation**: [`api`] (shared serde types and error catalog), [`status`]
+//!   (readiness tiers, hex colours, sorting), and [`face`] ([`collection`], [`logs`], [`rows`]).
+//! - **Discovery & Profiles**: [`steam`] (VDF/ACF library discovery and `localconfig.vdf` splice
+//!   cleanup), [`recipes`] (store-keyed `.recipe` parser and validator), [`catalog`] (installed
+//!   games joined with recipes), and [`systems`] (OS/GPU profile matching for `doctor`).
+//! - **Launch & Persistence**: [`wrapper`] (`flat3d-run` execution pipeline), [`injectors`]
+//!   (stereo route handlers and SHA-256-pinned downloads), [`undo`] and [`ini_patch`] (reversible
+//!   game-tree edits), [`launch_options`] (`flat3d-run %command%` composition), [`switches`]
+//!   (`~/.config/flat3d/settings`), [`install`] (`~/.local/` user-space installer), [`runs`], and
+//!   [`state`].
+//! - **Infrastructure & CLI**: [`paths`] (`EnginePaths` XDG resolution), [`fsx`] (atomic file
+//!   writes), [`exec`] (process-runner trait seam), [`sys`] (UID and epoch helpers), [`cli`]
+//!   (argument parser and command handlers), and [`testing`] (scripted runner double for tests).
 
 pub mod api;
 pub mod catalog;
@@ -29,11 +59,18 @@ pub use face::{collection, logs, rows};
 
 use std::fmt;
 
-/// The one error a stub returns, so tests and callers can tell "not built yet" apart.
+/// Sentinel error returned by unimplemented roadmap stubs so callers, CLI exit-code mappers,
+/// and architecture contract tests can distinguish planned work packages from runtime failures.
+///
+/// Converting `NotBuilt` into [`api::ApiError`] yields error code `"not-built"` (CLI exit code `2`,
+/// non-retryable). Architecture scanner tests verify that every `NotBuilt` payload cites a valid
+/// `(WP-XX)` work-package identifier from `docs/ROADMAP.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotBuilt(pub &'static str);
 
 impl fmt::Display for NotBuilt {
+    /// Formats the stub description with the canonical `"not built yet: <detail>"` prefix
+    /// expected by [`api::ApiError`] and human-readable CLI diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "not built yet: {}", self.0)
     }
