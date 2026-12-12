@@ -14,8 +14,7 @@ Each line is one `key: value` pair, split at the first `:`. A line starting with
 and blank lines are skipped. One pair of double quotes around a value is dropped, so `"yes"` and
 `yes` are the same. A `|` separates alternatives inside one value.
 
-Every file must give `name`, `match-os`, `desktop-session`, `game-session`, `steam-install` and
-`wivrn-install`. Any other single key must be one of the keys below; an unknown key is refused so
+Every file must give `name`, `match-os`, `desktop-session`, `game-session` and `steam-install`. Any other single key must be one of the keys below; an unknown key is refused so
 a typo does not pass silently.
 
 | Key | Meaning | Allowed values |
@@ -27,7 +26,6 @@ a typo does not pass silently.
 | `desktop-session` | The desktop session | any non-empty text, e.g. `plasma` |
 | `game-session` | The session a game runs in | any non-empty text, e.g. `gamescope` |
 | `steam-install` | How Steam is installed | any non-empty text, e.g. `preinstalled` or `flatpak com.valvesoftware.Steam` |
-| `wivrn-install` | How WiVRn is installed | any non-empty text, e.g. `flatpak io.github.wivrn.wivrn` |
 | `tool` | One required tool; the key may repeat | any non-empty text |
 
 A `match-gpu` name matches when it appears in the detected GPU name, without case and with `_`,
@@ -78,15 +76,12 @@ match-gpu: Strix Halo | Radeon 8060S | 8060S
 desktop-session: plasma
 game-session: gamescope
 steam-install: preinstalled
-wivrn-install: flatpak io.github.wivrn.wivrn
 tool: gamescope
-tool: pipewire
-tool: flatpak
 
-known-problem: pipewire-capture
-problem-summary: Capture must use PipeWire because x11grab gives black frames.
-problem-workaround: Capture through PipeWire instead of x11grab.
-problem-status: worked-around
+known-problem: gamescope-vulkan-crash
+problem-summary: gamescope 3.16.30 can crash in the Radeon Vulkan driver; the cause is unknown.
+problem-workaround: none yet
+problem-status: open
 ```
 
 ## Matching and search
