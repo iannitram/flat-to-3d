@@ -1,21 +1,28 @@
-//! Pure set-diffing and eligibility logic for Steam's `"3D Ready"` library collection.
+//! Pure set-diffing and eligibility logic for Steam's `"3D Ready"` library collection (`#432`,
+//! `SPEC.md` M30).
 //!
 //! # Architectural Role & Steam Integration
 //! In SteamOS Game Mode, Decky's TypeScript front-end can read and mutate Steam library
 //! collections through `SteamClient` / `collectionStore`, whereas the Rust engine owns catalog
-//! discovery and recipe readiness status. To keep TypeScript thin and deterministic:
+//! discovery, recipe injectability, and per-game 3D switches. To keep TypeScript thin and
+//! deterministic:
 //! 1. Decky passes the current app IDs in Steam's `"3D Ready"` collection to
 //!    `flat3d-inject collection --current 2651280,502500 --json`.
-//! 2. [`three_d_ready_appids`] selects installed games with a validated recipe whose status is
-//!    `"works-now"`.
+//! 2. [`three_d_ready_appids`] queries [`crate::launch_decision::decide`] assuming
+//!    [`crate::api::GlassesState::ThreeD`], selecting installed games whose recipe is injectable
+//!    (`safe == "yes"`, `status == "works-now"`, valid stereo route) **and** whose per-game 3D
+//!    switch in `~/.config/flat3d/settings` is `on`.
 //! 3. [`collection_diff`] computes the minimal sorted `add` and `remove` sets serialized in
 //!    [`crate::api::CollectionPlan`], which Decky applies to `collectionStore` only when non-empty.
 //!
 //! Desktop Mode (`crates/app`) calls these functions directly in Rust to show `"3D Ready"` counts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::api::Game;
+use crate::api::{Game, GlassesState};
+use crate::launch_decision::{decide, LaunchDecision};
+use crate::recipes::{Recipe, StoreKey};
+use crate::switches::Settings;
 
 /// Canonical display title (`"3D Ready"`) of the managed Steam library collection.
 pub const COLLECTION_NAME: &str = "3D Ready";
@@ -34,13 +41,24 @@ pub struct CollectionDiff {
 /// Computes the sorted, deduplicated list of Steam `appid`s eligible for the `"3D Ready"`
 /// collection.
 ///
-/// A game qualifies iff `g.has_recipe` is `true` and `g.status == "works-now"`, ensuring
-/// `"build"`, `"likely"`, `"not-safe"`, `"wont-work"`, and `"untested"` titles never clutter the
-/// user's `"3D Ready"` shelf in Game Mode.
-pub fn three_d_ready_appids(games: &[Game]) -> Vec<u32> {
+/// Queries [`crate::launch_decision::decide`] with [`GlassesState::ThreeD`], the user's per-game
+/// 3D switch (`settings.game_on(g.appid)`), and the game's validated [`Recipe`] from `recipes`.
+/// Consequently, `"3D Ready"` holds **exactly** the injectable `works-now` games whose per-game 3D
+/// switch is `on` (`SPEC.md` M30).
+pub fn three_d_ready_appids(
+    games: &[Game],
+    recipes: &BTreeMap<StoreKey, Recipe>,
+    settings: &Settings,
+) -> Vec<u32> {
     let set: BTreeSet<u32> = games
         .iter()
-        .filter(|g| g.status == "works-now" && g.has_recipe)
+        .filter(|g| {
+            let recipe = g.has_recipe.then(|| recipes.get(&g.key())).flatten();
+            matches!(
+                decide(GlassesState::ThreeD, settings.game_on(g.appid), recipe),
+                LaunchDecision::ThreeD { .. }
+            )
+        })
         .map(|g| g.appid)
         .collect();
     set.into_iter().collect()

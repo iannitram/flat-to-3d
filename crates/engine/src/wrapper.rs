@@ -1,32 +1,32 @@
-//! Launch wrapper orchestration: the 3D-or-flat decision, environment assembly, and run records.
+//! Launch wrapper orchestration: 3D-or-flat execution via [`crate::launch_decision`], environment
+//! assembly, and active session run records (`#432`, `SPEC.md` M9, M30, M40).
 //!
 //! # Architectural Purpose
-//! Whenever Steam launches a wrapped title (`flat3d-run %command%`), this module decides whether
-//! to engage a Full-SBS (`3840x1080`) stereoscopic 3D route for the Xreal One Pro glasses or hand
-//! off an untouched 2D ("flat") launch, prepares any required Proton prefix / game directory files,
-//! computes the environment delta, writes an observable run record before `exec`, and invokes the
-//! caller-supplied launcher closure.
+//! Whenever Steam launches a wrapped title (`flat3d-run %command%`), this module queries
+//! [`crate::launch_decision::decide`] with the live [`GlassesState`], per-game 3D switch, and
+//! validated [`Recipe`] to decide whether to engage a Full-SBS (`3840x1080`) stereoscopic 3D route
+//! or hand off an untouched 2D ("flat") launch, prepares any required Proton prefix / game
+//! directory files, computes the environment delta, writes an observable run record before `exec`,
+//! and invokes the caller-supplied launcher closure. No snapshot file (`link.json`) is ever read.
 //!
 //! # The "Never Break Flat Launch" Guarantee
 //! A core safety invariant of `flat3d-run` is that **no engine error, missing pin, malformed
-//! recipe, unreadable switch file, or disconnected Xreal One Pro headset may block a game from
+//! recipe, unreadable switch file, or disconnected Xreal One Pro display may block a game from
 //! starting**. Every failure path inside [`prepare_with_route`] and [`run_with_glasses`] is caught
-//! and converted into [`Plan::Flat`] with [`FlatReason::NotInjectable`] and an empty [`ExecSpec`]
+//! and converted into a flat [`Launch`] with [`RunMode::Flat`] and an empty [`ExecSpec`]
 //! environment delta (`env: []`, `unset: []`), ensuring Steam launches the game in normal flat
-//! mode while recording the exact fallback reason for the Decky UI and CLI diagnostics.
+//! mode while recording the exact fallback reason code in `<state_dir>/runs/` and `run.log`.
 //!
 //! # Step-by-Step Lifecycle ([`run_with_glasses`])
-//! 1. **Read User Switches**: Loads `<config_dir>/settings.conf` (global master 3D toggle and
-//!    per-`appid` overrides). Errors are tagged with `"settings: ..."`.
+//! 1. **Read User Switches**: Loads `~/.config/flat3d/settings` (per-`appid` overrides). Errors
+//!    are prefixed with `"settings: ..."` (`reason` code `"settings-error"`).
 //! 2. **Resolve & Validate Recipe**: Extracts `SteamAppId` (falling back to `SteamGameId`), locates
 //!    `<appid>-*.recipe` across `paths.recipe_dirs`, parses core metadata, and validates allowed
-//!    field values. Errors are tagged with `"recipe: ..."`.
-//! 3. **Pure 3D/Flat Planning ([`plan`])**: Evaluates four gates in strict order:
-//!    - Recipe exists (`no-recipe` if missing),
-//!    - Master & per-game 3D switch is enabled (`switch-off` if disabled),
-//!    - Xreal One Pro glasses are active in Full-SBS 3D mode (`glasses-not-3d` if 2D/unplugged),
-//!    - Recipe passes [`check_injectable`] (`stereo-safe: yes`, `stereo-status: works-now`, and a
-//!      recognized stereo route).
+//!    field values. Errors are prefixed with `"recipe: ..."` (`reason` code `"recipe-error"`).
+//! 3. **Unified 3D/Flat Decision ([`plan`] -> [`crate::launch_decision::decide`])**: Evaluates
+//!    static recipe gates (`no-recipe`, `not-safe`, `not-works-now`, `no-route`), the per-game 3D
+//!    switch (`game-switch-off`), and [`GlassesState`] (`glasses-not-connected`,
+//!    `glasses-normal-mode`, or `ThreeD { route }`).
 //! 4. **Route Application & `WINEDLLOVERRIDES` Merging**: When [`Plan::ThreeD`] is selected,
 //!    verifies `HOME` is non-empty, locates the installed Steam game folder, validates
 //!    route-specific keys, and calls [`ensure_applied`] to fetch pins and stage DLLs/profiles. If
@@ -38,11 +38,11 @@
 //!    `STEAM_COMPAT_LAUNCHER_SERVICE=proton` for 3D launches (required so Proton honors
 //!    `PROTON_REMOTE_DEBUG_CMD` for UEVR helper injection), applies route `env` overrides, and
 //!    schedules `unset` variables (such as `XR_RUNTIME_JSON`) that are not explicitly set.
-//! 6. **Run Record & Log Persistence**: Atomically writes `<state_dir>/runs/<pid>` via
-//!    [`fsx::write_atomic`] and appends a timestamped summary line to `<state_dir>/run.log` before
+//! 6. **Run Record & Log Persistence**: Atomically writes `<state_dir>/runs/run-<pid>.txt` via
+//!    [`fsx::write_atomic`] and appends a timestamped summary line to `<log_dir>/run.log` before
 //!    invoking `launcher(&launch)`.
 //!
-//! # On-Disk Run Record Format (`<state_dir>/runs/<pid>`)
+//! # On-Disk Run Record Format (`<state_dir>/runs/run-<pid>.txt`)
 //! Built on [`RunRecord::to_text`], with `reason` and `note` tab-separated lines appended whenever
 //! `mode` is `flat`:
 //! ```text
@@ -50,19 +50,26 @@
 //! appid\t2651280
 //! pid\t41820
 //! mode\tflat
-//! reason\tglasses-not-3d
-//! note\tglasses are not in 3D mode
+//! reason\tglasses-normal-mode
+//! note\tGlasses are in normal mode (switch to 3D mode)
 //! ```
 
+use crate::api::GlassesState;
 use crate::exec::CommandRunner;
-use crate::injectors::{check_injectable, ensure_applied, route_of, Route, RouteEnv};
+use crate::injectors::{ensure_applied, RouteEnv};
 use crate::paths::EnginePaths;
 use crate::recipes::{self, Recipe};
 use crate::runs::{RunMode, RunRecord};
-use crate::{fsx, state, steam};
+use crate::{fsx, launch_decision, state, steam};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+
+/// Re-exported unified flat-launch reason enum from [`crate::launch_decision::FlatReason`].
+pub type FlatReason = launch_decision::FlatReason;
+
+/// Re-exported unified 3D-or-flat launch decision from [`crate::launch_decision::LaunchDecision`].
+pub type Plan = launch_decision::LaunchDecision;
 
 /// Fully resolved launch decision, environment specification, and audit record produced before
 /// handing process control to Steam/Proton.
@@ -71,7 +78,7 @@ pub struct Launch {
     /// Arguments, environment additions/overrides, and variable removals to apply at `exec` time.
     pub command: ExecSpec,
     /// Structured run metadata (`appid`, wrapper `pid`, and `3d` vs `flat` mode) persisted to
-    /// `<state_dir>/runs/<pid>`.
+    /// `<state_dir>/runs/run-<pid>.txt`.
     pub record: RunRecord,
     /// Human-readable one-line status summary (`"3d: <Route>"` or `"flat: <reason>"`) written to
     /// `run.log` and encoded into flat run records.
@@ -83,7 +90,7 @@ pub struct Launch {
 /// Checks `SteamAppId` first (standard Steam client variable) and falls back to `SteamGameId`
 /// (set by Steam Game Mode / reaper in some launch paths). Rejects `0` and non-numeric strings
 /// with `"missing or invalid Steam appid"` so non-Steam or malformed environments safely fall back
-/// to a flat launch with reason code `"appid"`.
+/// to a flat launch with reason code `"missing-appid"`.
 fn appid(env: &BTreeMap<String, String>) -> Result<u32, String> {
     env.get("SteamAppId")
         .or_else(|| env.get("SteamGameId"))
@@ -92,54 +99,10 @@ fn appid(env: &BTreeMap<String, String>) -> Result<u32, String> {
         .ok_or_else(|| "missing or invalid Steam appid".into())
 }
 
-/// Reason why the launch planner or route preparation fell back to a 2D flat launch instead of
-/// engaging stereoscopic 3D injection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FlatReason {
-    /// No `<appid>-*.recipe` exists in the configured recipe directories for this game.
-    NoRecipe,
-    /// Either the global 3D switch or this game's per-app 3D toggle is turned off in `settings.conf`.
-    SwitchOff,
-    /// The Xreal One Pro display is unplugged or currently running in 2D (`1920x1080`) rather than
-    /// Full-SBS 3D (`3840x1080`) mode.
-    GlassesNot3d,
-    /// Injection was refused or failed during preparation (e.g., `stereo-safe` is not `"yes"`,
-    /// `stereo-status` is not `"works-now"`, `HOME` is missing, or route staging returned an error).
-    NotInjectable(String),
-}
-
-impl FlatReason {
-    /// Render the human-readable diagnostic phrase stored in `Launch::message` and mapped by
-    /// [`reason_code`] into one of the stable [`FLAT_REASONS`] tokens.
-    pub fn text(&self) -> String {
-        match self {
-            FlatReason::NoRecipe => "no recipe".to_string(),
-            FlatReason::SwitchOff => "3D switch is off".to_string(),
-            FlatReason::GlassesNot3d => "glasses are not in 3D mode".to_string(),
-            FlatReason::NotInjectable(message) => message.clone(),
-        }
-    }
-}
-
-/// High-level launch mode decision for a single game invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Plan {
-    /// Engage stereoscopic 3D using the specified engine [`Route`].
-    ThreeD {
-        /// Stereo backend selected from the recipe's `stereo-route` field.
-        route: Route,
-    },
-    /// Launch the game unaltered in 2D flat mode, recording why 3D was skipped.
-    Flat {
-        /// Structured cause of the flat launch fallback.
-        reason: FlatReason,
-    },
-}
-
 /// Process execution specification applied on top of the wrapper's inherited environment.
 ///
-/// For [`Plan::Flat`], `env` and `unset` are always empty so the game sees the exact unmodified
-/// environment Steam prepared.
+/// For [`Plan::Flat`] (and any pre-exec I/O fallback), `env` and `unset` are always empty so the
+/// game sees the exact unmodified environment Steam prepared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecSpec {
     /// Command vector (`argv[0]` executable followed by arguments) to invoke.
@@ -152,36 +115,39 @@ pub struct ExecSpec {
 }
 
 /// Canonical list of machine-readable `reason` codes that can appear in a flat launch's run
-/// record, exported in a fixed order for Decky UI contract verification.
-pub const FLAT_REASONS: [&str; 9] = [
-    "appid",
-    "settings",
-    "recipe",
+/// record: the seven [`FlatReason::code`] tokens from [`crate::launch_decision`] followed by the
+/// four pre-exec I/O fallback codes.
+pub const FLAT_REASONS: [&str; 11] = [
     "no-recipe",
-    "switch-off",
-    "glasses-not-3d",
-    "not-injectable",
-    "home",
-    "route",
+    "not-safe",
+    "not-works-now",
+    "no-route",
+    "game-switch-off",
+    "glasses-not-connected",
+    "glasses-normal-mode",
+    "missing-appid",
+    "settings-error",
+    "recipe-error",
+    "route-error",
 ];
 
-/// Map a [`Launch::message`] string to one of the nine canonical [`FLAT_REASONS`] codes.
+/// Map a [`Launch::message`] string to one of the eleven canonical [`FLAT_REASONS`] codes.
 ///
 /// Strips any leading `"flat: "` prefix and any trailing `"; run record: <io error>"` suffix so
-/// secondary disk errors while saving the run record do not obscure the primary flat-launch cause.
+/// secondary disk errors while saving the run record do not obscure the primary flat-launch cause,
+/// delegates policy reasons to [`FlatReason::code_from_ui_reason`], and maps pre-exec runtime
+/// errors to `"missing-appid"`, `"settings-error"`, `"recipe-error"`, or `"route-error"`.
 fn reason_code(message: &str) -> &'static str {
     let text = message.strip_prefix("flat: ").unwrap_or(message);
     let text = text.split("; run record: ").next().unwrap_or(text);
+    if let Some(code) = FlatReason::code_from_ui_reason(text) {
+        return code;
+    }
     match text {
-        "missing or invalid Steam appid" => "appid",
-        "no recipe" => "no-recipe",
-        "3D switch is off" => "switch-off",
-        "glasses are not in 3D mode" => "glasses-not-3d",
-        "HOME is missing" => "home",
-        _ if text.starts_with("settings: ") => "settings",
-        _ if text.starts_with("recipe: ") => "recipe",
-        _ if text.starts_with("route: ") => "route",
-        _ => "not-injectable",
+        "missing or invalid Steam appid" => "missing-appid",
+        _ if text.starts_with("settings: ") => "settings-error",
+        _ if text.starts_with("recipe: ") => "recipe-error",
+        _ => "route-error",
     }
 }
 
@@ -191,11 +157,11 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-/// Serialize a [`Launch`] into the exact on-disk text for `<state_dir>/runs/<pid>`.
+/// Serialize a [`Launch`] into the exact on-disk text for `<state_dir>/runs/run-<pid>.txt`.
 ///
 /// Starts with [`RunRecord::to_text`] (`flat3d-run 1`, `appid`, `pid`, `mode`) and, for flat
 /// launches, appends `reason\t<code>` and `note\t<single-line detail>` so status commands and the
-/// Decky plugin can display why 3D injection did not activate.
+/// UI faces can display why 3D injection did not activate.
 pub fn record_text(launch: &Launch) -> String {
     let mut text = launch.record.to_text();
     if launch.record.mode == RunMode::Flat {
@@ -212,7 +178,7 @@ pub fn record_text(launch: &Launch) -> String {
     text
 }
 
-/// Compute the filesystem path `<state_dir>/runs/<pid>` for a given wrapper process ID.
+/// Compute the filesystem path `<state_dir>/runs/run-<pid>.txt` for a given wrapper process ID.
 fn record_path(paths: &EnginePaths, pid: u32) -> PathBuf {
     PathBuf::from(state::run_record_path(
         &paths.state_dir.to_string_lossy(),
@@ -222,15 +188,14 @@ fn record_path(paths: &EnginePaths, pid: u32) -> PathBuf {
 
 /// Create `<state_dir>/runs/` if needed and atomically write a run record file for `pid`.
 ///
-/// Uses [`fsx::write_atomic`] so concurrent readers (such as the Decky plugin polling active
-/// runs) never observe a half-written record.
+/// Uses [`fsx::write_atomic`] so concurrent readers never observe a half-written record.
 fn save_record(paths: &EnginePaths, pid: u32, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(state::runs_dir(&paths.state_dir.to_string_lossy()))?;
     fsx::write_atomic(&record_path(paths, pid), text.as_bytes())
 }
 
 /// Best-effort append of a timestamped `<now> appid=<id> pid=<pid> <message>` audit entry to
-/// `<state_dir>/run.log`. Write errors are intentionally ignored so logging never aborts a launch.
+/// `<log_dir>/run.log`. Write errors are intentionally ignored so logging never aborts a launch.
 fn log_run(paths: &EnginePaths, launch: &Launch, now: u64, message: &str) {
     let _ = fsx::append_line(
         &paths.run_log(),
@@ -341,21 +306,32 @@ fn merge_dll_overrides(inherited: &str, route: &str) -> String {
     pieces.join(";")
 }
 
+/// Prefix `error` with `tag` (for example `"settings: "`) unless it already starts with `tag`,
+/// keeping error category prefixes normalized for [`reason_code`].
+fn tag_error(tag: &str, error: String) -> String {
+    if error.starts_with(tag) {
+        error
+    } else {
+        format!("{tag}{error}")
+    }
+}
+
 /// Pure, dependency-injected core of launch preparation.
 ///
-/// Evaluates `appid(env)`, `settings`, `recipe`, and [`plan`]; if 3D injection is selected, checks
-/// that `HOME` is present, invokes the `route(appid, recipe)` callback to stage files and obtain a
-/// [`RouteEnv`], merges any inherited `WINEDLLOVERRIDES` into the route's `WINEDLLOVERRIDES`, and
-/// packages the resulting [`Launch`].
+/// Evaluates `appid(env)`, `settings`, `recipe`, and [`plan`] (delegating to
+/// [`crate::launch_decision::decide`]); if 3D injection is selected, checks that `HOME` is
+/// present, invokes the `route(appid, recipe)` callback to stage files and obtain a [`RouteEnv`],
+/// merges any inherited `WINEDLLOVERRIDES` into the route's `WINEDLLOVERRIDES`, and packages the
+/// resulting [`Launch`].
 ///
 /// Any `Err(msg)` from `appid`, `settings`, `recipe`, missing `HOME`, or `route` is caught and
-/// converted into a safe 2D flat [`Launch`] with [`FlatReason::NotInjectable`] (`appid` defaults to
-/// `0` in [`RunRecord`] if `SteamAppId`/`SteamGameId` was missing or invalid).
+/// converted into a safe 2D flat [`Launch`] with empty environment modifications (`appid` defaults
+/// to `0` in [`RunRecord`] if `SteamAppId`/`SteamGameId` was missing or invalid).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn prepare_with_route(
     argv: &[String],
     env: &BTreeMap<String, String>,
-    glasses_3d: bool,
+    glasses: GlassesState,
     settings: Result<&crate::switches::Settings, String>,
     recipe: Result<Option<&Recipe>, String>,
     route: &mut dyn FnMut(u32, &Recipe) -> Result<RouteEnv, String>,
@@ -365,16 +341,16 @@ pub fn prepare_with_route(
     let home = env.get("HOME").map(String::as_str).unwrap_or_default();
     let decision = (|| -> Result<(Plan, RouteEnv), String> {
         let id = *appid.as_ref().map_err(Clone::clone)?;
-        let settings = settings?;
-        let recipe = recipe?;
-        let plan = plan(glasses_3d, settings.game_on(id), recipe);
+        let settings = settings.map_err(|e| tag_error("settings: ", e))?;
+        let recipe = recipe.map_err(|e| tag_error("recipe: ", e))?;
+        let plan = plan(glasses, settings.game_on(id), recipe);
         let (Plan::ThreeD { .. }, Some(recipe)) = (&plan, recipe) else {
             return Ok((plan, RouteEnv::default()));
         };
         if home.is_empty() {
             return Err("HOME is missing".into());
         }
-        let mut route_env = route(id, recipe)?;
+        let mut route_env = route(id, recipe).map_err(|e| tag_error("route: ", e))?;
         if let Some(inherited) = env
             .get("WINEDLLOVERRIDES")
             .filter(|value| !value.is_empty())
@@ -387,40 +363,45 @@ pub fn prepare_with_route(
         }
         Ok((plan, route_env))
     })();
-    let (plan, route_env, message) = match decision {
+    let (mode, command, message) = match decision {
         Ok((plan, route_env)) => {
             let message = match &plan {
-                Plan::Flat { reason } => format!("flat: {}", reason.text()),
+                Plan::Flat { reason } => format!("flat: {}", reason.ui_reason()),
                 Plan::ThreeD { route } => format!("3d: {route:?}"),
             };
-            (plan, route_env, message)
+            let mode = if matches!(plan, Plan::ThreeD { .. }) {
+                RunMode::ThreeD
+            } else {
+                RunMode::Flat
+            };
+            let command = exec_spec_with(&plan, argv, &route_env);
+            (mode, command, message)
         }
         Err(message) => (
-            Plan::Flat {
-                reason: FlatReason::NotInjectable(message.clone()),
+            RunMode::Flat,
+            ExecSpec {
+                argv: argv.to_vec(),
+                env: Vec::new(),
+                unset: Vec::new(),
             },
-            RouteEnv::default(),
             format!("flat: {message}"),
         ),
     };
     Launch {
-        command: exec_spec_with(&plan, argv, &route_env),
+        command,
         record: RunRecord {
             appid: appid.unwrap_or(0),
             pid,
-            mode: if matches!(plan, Plan::ThreeD { .. }) {
-                RunMode::ThreeD
-            } else {
-                RunMode::Flat
-            },
+            mode,
         },
         message,
     }
 }
 
-/// Read launch inputs through `paths`, apply the recipe's route when in 3D mode, persist the
-/// decision, and call the launcher once. Temporarily passes `glasses_3d = false` ("always flat")
-/// until X2 (#431) and A1 (#432) wire live DRM display detection.
+/// Probes live DRM [`GlassesState`] via [`crate::glasses::detect_in_paths`] (degrading to
+/// [`GlassesState::NotConnected`] if `.display` parsing ever fails so `flat3d-run` never blocks a
+/// flat launch), applies the recipe's route when in 3D mode, persists the run record, and calls
+/// `launcher` once.
 pub fn run_with<T>(
     argv: &[String],
     env: &BTreeMap<String, String>,
@@ -430,25 +411,25 @@ pub fn run_with<T>(
     runner: &mut dyn CommandRunner,
     launcher: impl FnOnce(&Launch) -> io::Result<T>,
 ) -> (Launch, io::Result<T>) {
-    run_with_glasses(argv, env, paths, false, pid, now, runner, launcher)
+    let glasses = crate::glasses::detect_in_paths(paths)
+        .map(|report| report.state)
+        .unwrap_or(GlassesState::NotConnected);
+    run_with_glasses(argv, env, paths, glasses, pid, now, runner, launcher)
 }
 
-/// End-to-end launch orchestration with an explicit `glasses_3d` hardware state flag.
+/// End-to-end launch orchestration with an explicit [`GlassesState`] hardware classification.
 ///
-/// Reads `<config_dir>/settings.conf`, discovers and validates the game's recipe from
+/// Reads `~/.config/flat3d/settings`, discovers and validates the game's recipe from
 /// `paths.recipe_dirs`, resolves the Steam install directory under `DEFAULT_STEAM_ROOT` and calls
-/// [`ensure_applied`] when 3D is planned, saves `<state_dir>/runs/<pid>` and logs to
-/// `<state_dir>/run.log`, and finally invokes `launcher(&launch)` once (logging `"exec: <err>"` if
+/// [`ensure_applied`] when 3D is planned, saves `<state_dir>/runs/run-<pid>.txt` and logs to
+/// `<log_dir>/run.log`, and finally invokes `launcher(&launch)` once (logging `"exec: <err>"` if
 /// `launcher` fails).
-///
-/// Separated from [`run_with`] so integration tests and upcoming DRM connector detection can drive
-/// both `glasses_3d = true` (Full-SBS `3840x1080` active) and `glasses_3d = false` deterministically.
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_glasses<T>(
     argv: &[String],
     env: &BTreeMap<String, String>,
     paths: &EnginePaths,
-    glasses_3d: bool,
+    glasses: GlassesState,
     pid: u32,
     now: u64,
     runner: &mut dyn CommandRunner,
@@ -492,7 +473,7 @@ pub fn run_with_glasses<T>(
     let mut launch = prepare_with_route(
         argv,
         env,
-        glasses_3d,
+        glasses,
         settings.as_ref().map_err(Clone::clone),
         recipe.as_ref().map(Option::as_ref).map_err(Clone::clone),
         &mut route,
@@ -511,34 +492,8 @@ pub fn run_with_glasses<T>(
 
 /// Pure policy gate deciding whether a launch engages its recipe's 3D route or runs flat.
 ///
-/// Checks conditions in priority order so the reported [`FlatReason`] matches user mental models:
-/// 1. `recipe` is `None` -> [`FlatReason::NoRecipe`],
-/// 2. `switch_on` is `false` -> [`FlatReason::SwitchOff`],
-/// 3. `glasses_3d` is `false` -> [`FlatReason::GlassesNot3d`],
-/// 4. [`check_injectable`] rejects the recipe -> [`FlatReason::NotInjectable`],
-/// 5. Otherwise returns [`Plan::ThreeD`] with [`route_of`]`(&recipe.route)`.
-pub fn plan(glasses_3d: bool, switch_on: bool, recipe: Option<&Recipe>) -> Plan {
-    let Some(recipe) = recipe else {
-        return Plan::Flat {
-            reason: FlatReason::NoRecipe,
-        };
-    };
-    if !switch_on {
-        return Plan::Flat {
-            reason: FlatReason::SwitchOff,
-        };
-    };
-    if !glasses_3d {
-        return Plan::Flat {
-            reason: FlatReason::GlassesNot3d,
-        };
-    }
-    if let Err(message) = check_injectable(recipe) {
-        return Plan::Flat {
-            reason: FlatReason::NotInjectable(message),
-        };
-    }
-    Plan::ThreeD {
-        route: route_of(&recipe.route),
-    }
+/// Thin wrapper delegating directly to [`crate::launch_decision::decide`] so `flat3d-run` shares
+/// the exact same decision order and [`FlatReason`] taxonomy as `inject`, `rows`, and `collection`.
+pub fn plan(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -> Plan {
+    launch_decision::decide(glasses, switch_on, recipe)
 }

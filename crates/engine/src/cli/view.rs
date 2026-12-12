@@ -8,14 +8,16 @@
 //! queries those exact same presentation functions through these four `--json` subcommands:
 //! - **`rows [--filter <status>|all]`**: returns sorted, filtered [`crate::api::GameRow`] items
 //!   combining Steam discovery, `.recipe` readiness, `#RRGGBB` status badge colours, per-game
-//!   switches from `~/.config/flat3d/settings`, and `plays_3d` / `flat_reason`.
+//!   switches from `~/.config/flat3d/settings`, and `plays_3d` / `flat_reason` from
+//!   [`crate::launch_decision::decide`].
 //! - **`launch add|remove [--appid <appid>] --options <string>`**: inserts `~/.local/bin/flat3d-run`
 //!   into (or strips `flat3d-run` from) a Steam launch-option string; when `add` actually modifies
 //!   the string and `--appid` is provided, atomically records a [`crate::launch_options::LaunchRecord`]
 //!   under `~/.local/share/flat3d/launch-options/<appid>.json` so `flat3d-inject uninstall` can
 //!   restore `localconfig.vdf` later even if Decky is uninstalled first.
 //! - **`collection [--current <csv>]`**: computes the `"3D Ready"` Steam collection diff
-//!   ([`crate::api::CollectionPlan`]) against a comma-separated list of current Steam app IDs.
+//!   ([`crate::api::CollectionPlan`]) against a comma-separated list of current Steam app IDs,
+//!   honoring both `.recipe` injectability and per-game 3D switches in `~/.config/flat3d/settings`.
 //! - **`logs [--limit <n>]`**: returns the newest `n` (`> 0`, default `500`) merged diagnostic
 //!   lines from `~/.local/state/flat3d/run.log` and `$XDG_RUNTIME_DIR/flat3d/runs/`
 //!   ([`crate::api::LogLines`]).
@@ -151,23 +153,36 @@ pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, Ap
     }
 }
 
-/// Loads the installed catalog and `~/.config/flat3d/settings`, returning filtered and sorted
-/// [`face::rows::GameRow`] entries (`glasses_3d` currently `false` until `X2` `#431` wires live DRM
-/// display detection).
+/// Loads the installed catalog, `~/.config/flat3d/settings`, and live DRM [`api::GlassesState`]
+/// via [`crate::glasses::detect_in_paths`], returning filtered and sorted [`face::rows::GameRow`]
+/// entries for Desktop Mode and Decky.
 fn rows(p: &crate::paths::EnginePaths, filter: &str) -> Result<Vec<face::rows::GameRow>, ApiError> {
-    let games = crate::catalog::catalog(p)?.games;
+    let cat = crate::catalog::catalog(p)?;
     let settings =
         crate::switches::read_settings(&p.settings()).map_err(|e| ApiError::new("io", &e))?;
-    Ok(face::rows::game_rows(&games, filter, &settings, false))
+    let glasses = crate::glasses::detect_in_paths(p)
+        .map_err(|e| ApiError::new("io", &e.to_string()))?
+        .state;
+    Ok(face::rows::game_rows(
+        &cat.games,
+        &cat.recipes,
+        filter,
+        &settings,
+        glasses,
+    ))
 }
 
 /// Computes the [`api::CollectionPlan`] (`"3D Ready"`) comparing `current` (defaulting to `&[]`
-/// when `--current` was omitted) against [`face::collection::three_d_ready_appids`].
+/// when `--current` was omitted) against [`face::collection::three_d_ready_appids`] using both
+/// `cat.recipes` and `~/.config/flat3d/settings`.
 fn collection(
     p: &crate::paths::EnginePaths,
     current: &Option<Vec<u32>>,
 ) -> Result<api::CollectionPlan, ApiError> {
-    let wanted = face::collection::three_d_ready_appids(&crate::catalog::catalog(p)?.games);
+    let cat = crate::catalog::catalog(p)?;
+    let settings =
+        crate::switches::read_settings(&p.settings()).map_err(|e| ApiError::new("io", &e))?;
+    let wanted = face::collection::three_d_ready_appids(&cat.games, &cat.recipes, &settings);
     let diff = face::collection::collection_diff(current.as_deref().unwrap_or_default(), &wanted);
     Ok(api::CollectionPlan {
         name: face::collection::COLLECTION_NAME.into(),
