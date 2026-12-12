@@ -1,0 +1,51 @@
+# DEATH STRANDING 2: ON THE BEACH (Steam appid 3280350, store key steam:3280350)
+#
+# Target binary & runtime:
+#   - Store / install: Steam appid 3280350, installed on the Strix Halo SteamOS machine
+#   - Engine / API: Decima Engine, Direct3D 12 under Proton (vkd3d-proton); exact retail
+#     executable name, SHA-256, Steam build id, and PlayStation PC SDK / overlay behavior
+#     are recorded in D1 (#443) before any DLL is loaded (SPEC M36, ruling 7)
+#   - Safety (ruling 7, SPEC M36): single-player offline verification in D1 (#443) gates
+#     all injection steps; social strand features stay offline during 3D sessions
+#
+# Initial 3D / Full SBS settings for Xreal One Pro glasses (rulings 44, 56, 57, 66, 67):
+#   - Display mode: Xreal One Pro switched to 3D mode (Full SBS, 3840x1080 @ 60.00 Hz,
+#     1920x1080 per eye); screen size, distance, and spatial anchor stay on the glasses
+#   - Window mode: borderless windowed at 3840x1080 so the game backbuffer spans both eyes
+#   - Graphics baseline: FSR / dynamic upscaling enabled, VSync off, motion blur and
+#     chromatic aberration disabled for clean stereo fusion
+#   - Frame-rate & stereo mode rule (rulings 44, 66, 71): two real views per frame if
+#     GPU holds >= 30 real fps at 1920x1080 per eye; otherwise alternate-eye rendering
+#     (AER) at >= 30 real fps per eye (60 real frames/s total across left/right)
+#
+# Stereo hook architecture (rulings 52, 64, 71; issues #444-#447):
+#   - Hook-point research first (DR, #444): headless Ghidra + RTTI/string xrefs + Decima
+#     type layouts (reading aids: ShadelessFox/odradek, ahvonenj/ds2-arachnophobia-mod)
+#     produce verified RVAs and unique .text byte patterns in
+#     docs/hooks/3280350-death-stranding-2.md; zero hardcoded addresses in runtime code
+#   - Custom Windows x64 proxy DLL in games/death-stranding-2/, cross-compiled on Linux
+#     with clang-cl + lld-link + xwin (or rustc --target x86_64-pc-windows-msvc)
+#   - Camera & projection shift (D2, #445): hooks Decima's view-projection matrix / camera
+#     constant buffer to apply symmetric lateral IPD offset and frustum convergence shift
+#   - Full SBS frame output (D3, #446): preserves per-eye previous view-projection state
+#     for temporal upscaling/TAA and writes left eye to x=[0..1920) and right eye to
+#     x=[1920..3840) in the game's 3840x1080 DX12 backbuffer at Present
+#   - Screen-depth UI (D4, #447): isolates Decima's HUD, menu, and cutscene video pass
+#     so UI elements render unshifted at ~0 px disparity in both halves
+#
+# Route transition to works-now (D1 #443 -> DR #444 -> D2-D4 #445-#447 -> D6 #448 -> D5 #449):
+#   - Stays stereo-status: build during D1-D6 development so flat3d-run launches flat
+#   - D6 (#448) adds crates/engine/src/injectors/decima.rs behind A2's route seam (#434)
+#     with A3 change-journal apply/undo (#435) and adds explicit `route: decima` (#433)
+#   - D5 (#449) promotes stereo-status to works-now only after a full session (delivery,
+#     fight, cutscene, pause) passes on Xreal One Pro glasses at the ruling 66 bar (M38)
+
+name: DEATH STRANDING 2: ON THE BEACH
+stereo-status: build
+stereo-route: build: decima camera hook, full sbs 3840x1080
+stereo-engine: decima
+stereo-api: dx12
+stereo-mod: none
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-11
