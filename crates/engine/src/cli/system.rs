@@ -77,8 +77,8 @@ pub fn run(cmd: &SystemCommand, ctx: &mut super::Ctx<'_>) -> Result<serde_json::
 /// environment snapshot (`env`), `src_dir`, and `exec` closure.
 ///
 /// Notice that for [`SystemCommand::Uninstall`], `plan.launch_records` is pointed at
-/// `ctx.paths.data.join("launch-options")` so custom `$XDG_DATA_HOME` overrides are honored when
-/// cleaning up recorded Steam `localconfig.vdf` launch options.
+/// `ctx.paths.data.join("undo")` so custom `$XDG_DATA_HOME` overrides are honored when cleaning up
+/// recorded Steam `localconfig.vdf` launch options from per-game change journals.
 fn run_with(
     cmd: &SystemCommand,
     ctx: &mut super::Ctx<'_>,
@@ -122,12 +122,7 @@ fn run_with(
         SystemCommand::Uninstall => {
             let home = ctx.paths.home.to_string_lossy();
             let mut plan = crate::install::uninstall_plan(&home);
-            plan.launch_records = ctx
-                .paths
-                .data
-                .join("launch-options")
-                .to_string_lossy()
-                .into_owned();
+            plan.launch_records = ctx.paths.data.join("undo").to_string_lossy().into_owned();
             let report = crate::install::execute_uninstall(&plan, ctx.runner)?;
             serde_json::to_value(report)
                 .map_err(|error| ApiError::new("command-failed", &error.to_string()))?

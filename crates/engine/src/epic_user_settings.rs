@@ -27,34 +27,33 @@
 //! # Reference-Counted Shared Origin Backup Design
 //! Because multiple Epic titles (`epic:AppA`, `epic:AppB`, ...) share the single
 //! `user_settings.py` file, storing a point-in-time snapshot per game would corrupt `AppB` if
-//! `AppA` were undone later. Instead, every Epic game's undo journal
+//! `AppA` were undone later. Instead, every Epic game's change [`Journal`]
 //! (`<data_dir>/undo/epic-<app_name>.txt`) records the **shared pre-3D origin** of
 //! `user_settings.py`:
 //! - **Pre-existing file**: The first enabled Epic game saves the untouched bytes once to
-//!   `<data_dir>/undo/user_settings.py.flat3d-epic.bak` and records a [`Replaced`] entry pointing
-//!   to that shared backup.
+//!   `<data_dir>/undo/user_settings.py.flat3d-epic.bak` and records a
+//!   [`JournalEntry::ReplacedFile`] pointing to that shared backup.
 //! - **Newly created file**: If `user_settings.py` did not exist, the first game initializes it from
-//!   [`CREATED_TEXT`] and records `user_settings.py` in `created` plus any newly made parent
-//!   folders (`~/.config/epic-proton`) in `created_dirs`.
-//! - **Subsequent peer games ([`peer_records`])**: Copy that exact origin metadata (`replaced` or
-//!   `created` + `created_dirs`) from an existing peer record so every active Epic journal agrees
-//!   on how `user_settings.py` began.
+//!   [`CREATED_TEXT`] and records [`JournalEntry::CreatedDir`] for any newly made parent folders
+//!   (`~/.config/epic-proton`) followed by [`JournalEntry::CreatedFile`] for `user_settings.py`.
+//! - **Subsequent peer games ([`peer_records`])**: Copy that exact origin metadata from an
+//!   existing peer journal so every active Epic journal agrees on how `user_settings.py` began.
 //! - **Selective vs. Final Undo ([`undo`] & [`put_back_original`])**:
 //!   - While other `flat-to-3d` blocks remain in `user_settings.py`, [`undo`] splices out *only*
 //!     `epic:<app_name>`'s block and deletes `epic-<app_name>.txt`, keeping the shared backup and
 //!     directories alive for remaining peers.
-//!   - When the **last** `flat-to-3d` block is removed and no peer records remain,
+//!   - When the **last** `flat-to-3d` block is removed and no peer journals remain,
 //!     [`put_back_original`] checks whether the remaining bytes equal the original pre-3D file
 //!     (accounting for the trailing `\n` added if the original lacked one): if unedited outside our
 //!     blocks, it restores the exact original bytes (or unlinks the [`CREATED_TEXT`] file and prunes
-//!     empty `created_dirs`) and deletes the shared `.bak`; if the user manually edited
+//!     empty created directories) and deletes the shared `.bak`; if the user manually edited
 //!     `user_settings.py` outside our blocks in the meantime, those user edits are preserved!
 
 use crate::api::{ApiError, UndoResult};
 use crate::injectors::RouteEnv;
 use crate::paths::EnginePaths;
 use crate::recipes::StoreKey;
-use crate::undo::{Replaced, UndoRecord};
+use crate::undo::{Journal, JournalEntry};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -80,7 +79,7 @@ pub fn user_settings_path(home: &Path) -> PathBuf {
 }
 
 /// Return `<data_dir>/undo/user_settings.py.flat3d-epic.bak`, the single shared backup holding the
-/// pre-3D bytes of `user_settings.py` referenced by every active Epic `user_settings.py` undo record.
+/// pre-3D bytes of `user_settings.py` referenced by every active Epic `user_settings.py` journal.
 pub fn shared_backup_path(data: &Path) -> PathBuf {
     data.join("undo").join("user_settings.py.flat3d-epic.bak")
 }
@@ -90,7 +89,7 @@ pub fn begin_marker(app_name: &str) -> String {
     format!("{BEGIN_PREFIX}{app_name}{BEGIN_SUFFIX}")
 }
 
-/// Format the closing comment delimiter `# <<< flat-to-3d epic:<app_name> <<<`.
+/// Format the closing comment delimiter `# <<< flat-to-3d epic:{app_name} <<<`.
 pub fn end_marker(app_name: &str) -> String {
     format!("# <<< flat-to-3d epic:{app_name} <<<")
 }
@@ -101,7 +100,7 @@ pub enum Applied {
     /// A new block was appended or an outdated block for `app_name` was replaced in place.
     Added,
     /// An identical block for `app_name` is already present in `user_settings.py` and backed by a
-    /// valid undo record for `epic:<app_name>`.
+    /// valid change journal for `epic:<app_name>`.
     AlreadyThere,
 }
 
@@ -324,13 +323,17 @@ fn read_file(file: &Path) -> Result<Option<(Vec<u8>, String)>, ApiError> {
     }
 }
 
-/// Check whether `record` tracks `user_settings.py` (`file` appears in `record.replaced` or
-/// `record.created`), distinguishing it from undo records for other Epic mechanisms.
-fn is_ours(record: &UndoRecord, file: &Path) -> bool {
-    record.replaced.iter().any(|r| r.path == file) || record.created.iter().any(|p| p == file)
+/// Check whether `journal` tracks `user_settings.py` (`file` appears in a `ReplacedFile` or
+/// `CreatedFile` entry), distinguishing it from journals for other Epic mechanisms.
+fn is_ours(journal: &Journal, file: &Path) -> bool {
+    journal.entries.iter().any(|entry| match entry {
+        JournalEntry::ReplacedFile { path, .. } => path == file,
+        JournalEntry::CreatedFile(path) => path == file,
+        _ => false,
+    })
 }
 
-/// Load every other Epic game's `epic-*.txt` undo record that also manages `user_settings.py`
+/// Load every other Epic game's `epic-*.txt` change journal that also manages `user_settings.py`
 /// (`file`), excluding `except`, sorted by `app_name`.
 ///
 /// Used both during [`apply`] (to inherit shared origin metadata when another Epic game already
@@ -340,7 +343,7 @@ fn peer_records(
     paths: &EnginePaths,
     file: &Path,
     except: &str,
-) -> Result<Vec<(String, UndoRecord)>, ApiError> {
+) -> Result<Vec<(String, Journal)>, ApiError> {
     let dir = paths.data.join("undo");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -363,9 +366,9 @@ fn peer_records(
         if app == except || crate::undo::record_path_keyed(&paths.data, &key) != path {
             continue;
         }
-        let record = crate::undo::read_record_keyed(&paths.data, &key)?;
-        if record.key() == key && is_ours(&record, file) {
-            peers.push((app, record));
+        let journal = crate::undo::read_journal_keyed(&paths.data, &key)?;
+        if journal.key == key && is_ours(&journal, file) {
+            peers.push((app, journal));
         }
     }
     peers.sort_by(|a, b| a.0.cmp(&b.0));
@@ -373,18 +376,18 @@ fn peer_records(
 }
 
 /// Write our marked 3D environment block for `epic:<app_name>` into `user_settings.py` and persist
-/// its reference-counted undo record.
+/// its reference-counted change [`Journal`].
 ///
 /// - Validates `app_name`, `exe`, and ensures `env.unset` is empty (Proton's `user_settings` dict
 ///   can only set variables, not unset inherited ones).
 /// - If `epic-<app_name>.txt` already exists for `user_settings.py`, either returns
 ///   [`Applied::AlreadyThere`] when the on-disk block matches byte-for-byte or atomically splices
 ///   the updated block in place.
-/// - Refuses (`"refused"`) orphan blocks that lack an undo record so unrecorded states are never
+/// - Refuses (`"refused"`) orphan blocks that lack a change journal so unrecorded states are never
 ///   silently adopted.
 /// - Records the shared origin (inheriting from [`peer_records`], writing
-///   [`shared_backup_path`], or recording `created` + `created_dirs`), saves `epic-<app_name>.txt`
-///   *before* mutating `user_settings.py`, and rolls back new backups/folders/records on failure.
+///   [`shared_backup_path`], or recording `CreatedDir` + `CreatedFile`), saves `epic-<app_name>.txt`
+///   *before* mutating `user_settings.py`, and rolls back new backups/folders/journals on failure.
 pub fn apply(
     paths: &EnginePaths,
     app_name: &str,
@@ -411,12 +414,12 @@ pub fn apply(
     let record_path = crate::undo::record_path_keyed(&paths.data, &key);
 
     if record_path.exists() {
-        let own = crate::undo::read_record_keyed(&paths.data, &key)?;
+        let own = crate::undo::read_journal_keyed(&paths.data, &key)?;
         if !is_ours(&own, &file) {
             return Err(ApiError::new(
                 "refused",
                 &format!(
-                    "an undo record for epic:{app_name} already exists for another change; \
+                    "a change journal for epic:{app_name} already exists for another change; \
                      undo it first"
                 ),
             ));
@@ -433,7 +436,7 @@ pub fn apply(
         return Err(ApiError::new(
             "refused",
             &format!(
-                "{} already holds a flat-to-3d block for epic:{app_name} with no undo record; \
+                "{} already holds a flat-to-3d block for epic:{app_name} with no change journal; \
                  delete the lines from `{}` to `{}`, then turn 3D on again",
                 file.display(),
                 begin_marker(app_name),
@@ -443,20 +446,14 @@ pub fn apply(
     }
     let peers = peer_records(paths, &file, app_name)?;
     let others = block_names(&base);
-    let mut record = UndoRecord {
-        appid: 0,
-        launch_options_before: format!("epic:{app_name}"),
-        created: vec![],
-        replaced: vec![],
-        created_dirs: vec![],
-    };
+    let mut journal = Journal::epic(app_name);
     let mut backup_made = None;
     if let Some((_, peer)) = peers.first() {
         if existing.is_none() {
             return Err(ApiError::new(
                 "refused",
                 &format!(
-                    "{} is gone but undo records for it remain (epic:{}); undo those first",
+                    "{} is gone but change journals for it remain (epic:{}); undo those first",
                     file.display(),
                     peers
                         .iter()
@@ -466,25 +463,23 @@ pub fn apply(
                 ),
             ));
         }
-        // Every record for the file names the same origin; take it from the first.
-        record.replaced = peer
-            .replaced
+        // Every journal for the file names the same origin; copy it in chronological order.
+        journal.entries = peer
+            .entries
             .iter()
-            .filter(|r| r.path == file)
+            .filter(|entry| match entry {
+                JournalEntry::ReplacedFile { path, .. } => path == &file,
+                JournalEntry::CreatedFile(path) => path == &file,
+                JournalEntry::CreatedDir(_) => true,
+                _ => false,
+            })
             .cloned()
             .collect();
-        record.created = peer
-            .created
-            .iter()
-            .filter(|p| **p == file)
-            .cloned()
-            .collect();
-        record.created_dirs = peer.created_dirs.clone();
     } else if !others.is_empty() {
         return Err(ApiError::new(
             "refused",
             &format!(
-                "{} holds flat-to-3d blocks with no undo record (epic:{}); delete them first",
+                "{} holds flat-to-3d blocks with no change journal (epic:{}); delete them first",
                 file.display(),
                 others.join(", epic:")
             ),
@@ -494,52 +489,49 @@ pub fn apply(
             Some((bytes, _)) => {
                 let backup = shared_backup_path(&paths.data);
                 crate::fsx::write_atomic(&backup, bytes).map_err(io_error)?;
-                record.replaced.push(Replaced {
-                    path: file.clone(),
-                    backup: backup.clone(),
-                });
+                journal.record_replaced_file(file.clone(), backup.clone());
                 backup_made = Some(backup);
             }
             None => {
                 if let Some(parent) = file.parent() {
-                    crate::undo::create_dir_all_recorded(parent, &mut record).map_err(io_error)?;
+                    journal.create_dir_all(parent).map_err(io_error)?;
                 }
-                record.created.push(file.clone());
+                journal.record_created_file(file.clone());
             }
         }
     }
     // Rollback removes only what this call made; copied peer folders are not ours to remove.
-    let rollback = |record: &UndoRecord| {
+    let rollback = |journal: &Journal| {
         if let Some(backup) = &backup_made {
             let _ = fs::remove_file(backup);
         }
         if peers.is_empty() {
-            crate::undo::remove_created_dirs(record);
+            crate::undo::remove_created_dirs(journal);
         }
     };
-    if let Err(e) = crate::undo::save_record_keyed(&paths.data, &key, &record) {
-        rollback(&record);
+    if let Err(e) = crate::undo::save_record_keyed(&paths.data, &key, &journal) {
+        rollback(&journal);
         return Err(e);
     }
     let updated = splice(&file, &base, app_name, &new_block).map_err(io_error)?;
     if let Err(e) = crate::fsx::write_atomic(&file, updated.as_bytes()) {
         let _ = fs::remove_file(&record_path);
-        rollback(&record);
+        rollback(&journal);
         return Err(io_error(e));
     }
     Ok(Applied::Added)
 }
 
-/// Undo an Epic game's change from its undo record. For a `user_settings.py` record only this
-/// game's block is removed; when it was the last of our blocks, the file goes back to its
-/// original bytes, or is deleted with the folders we made. A record for another change (an
+/// Undo an Epic game's change from its change [`Journal`]. For a `user_settings.py` journal only
+/// this game's block is removed; when it was the last of our blocks, the file goes back to its
+/// original bytes, or is deleted with the folders we made. A journal for another change (an
 /// external launcher config) is undone the usual way via [`crate::undo::undo_game_keyed`].
 pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError> {
     check_app_name(app_name)?;
     let key = StoreKey::Epic(app_name.to_string());
-    let record = crate::undo::read_record_keyed(&paths.data, &key)?;
+    let journal = crate::undo::read_journal_keyed(&paths.data, &key)?;
     let file = user_settings_path(&paths.home);
-    if !is_ours(&record, &file) {
+    if !is_ours(&journal, &file) {
         return crate::undo::undo_game_keyed(&paths.data, &key);
     }
     let peers = peer_records(paths, &file, app_name)?;
@@ -556,7 +548,7 @@ pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError>
                 ));
             }
             if block_names(&left).is_empty() {
-                restored.extend(put_back_original(&file, &record, &left)?);
+                restored.extend(put_back_original(&file, &journal, &left)?);
             } else {
                 last = false;
                 if left != text {
@@ -571,18 +563,25 @@ pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError>
     }
     if last && peers.is_empty() {
         if !file.exists() {
-            restored.extend(crate::undo::remove_created_dirs_reported(&record).map_err(io_error)?);
+            restored.extend(crate::undo::remove_created_dirs_reported(&journal).map_err(io_error)?);
         }
-        for r in record.replaced.iter().filter(|r| r.path == file) {
-            match fs::remove_file(&r.backup) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(e)),
+        for entry in &journal.entries {
+            if let JournalEntry::ReplacedFile { path, backup } = entry {
+                if path == &file {
+                    match fs::remove_file(backup) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
             }
         }
     }
     let record_path = crate::undo::record_path_keyed(&paths.data, &key);
     fs::remove_file(&record_path).map_err(io_error)?;
+    if let Some(undo_dir) = record_path.parent() {
+        let _ = fs::remove_dir(undo_dir);
+    }
     let changes = restored
         .iter()
         .filter(|l| !l.starts_with("kept ") && !l.starts_with("already "))
@@ -596,20 +595,20 @@ pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError>
 
 /// Finalize `user_settings.py` once the last `flat-to-3d` block has been stripped (`left`).
 ///
-/// - If `user_settings.py` pre-existed (`record.replaced`) and `left` equals the shared backup bytes
-///   (or equals the backup bytes plus the single `\n` [`splice`] added when the original lacked a
-///   final newline), atomically restores the exact original backup bytes.
+/// - If `user_settings.py` pre-existed (`JournalEntry::ReplacedFile`) and `left` equals the shared
+///   backup bytes (or equals the backup bytes plus the single `\n` [`splice`] added when the
+///   original lacked a final newline), atomically restores the exact original backup bytes.
 /// - If `user_settings.py` was created by us and `left` equals [`CREATED_TEXT`], deletes `file`.
 /// - Otherwise (the user edited `user_settings.py` outside our blocks after 3D was enabled),
 ///   atomically writes `left` so our block is gone while every user edit survives.
-fn put_back_original(
-    file: &Path,
-    record: &UndoRecord,
-    left: &str,
-) -> Result<Vec<String>, ApiError> {
+fn put_back_original(file: &Path, journal: &Journal, left: &str) -> Result<Vec<String>, ApiError> {
     let mut restored = Vec::new();
-    if let Some(r) = record.replaced.iter().find(|r| r.path == file) {
-        let original = match fs::read(&r.backup) {
+    let backup = journal.entries.iter().find_map(|entry| match entry {
+        JournalEntry::ReplacedFile { path, backup } if path == file => Some(backup),
+        _ => None,
+    });
+    if let Some(backup) = backup {
+        let original = match fs::read(backup) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_error(e)),
@@ -629,7 +628,7 @@ fn put_back_original(
                 restored.push(format!(
                     "restored {} from {}",
                     file.display(),
-                    r.backup.display()
+                    backup.display()
                 ));
             }
             None => {

@@ -13,7 +13,8 @@
 //! Planning (`install_plan`, `uninstall_plan`) is separated from side effects (`execute`,
 //! `execute_uninstall`) so tests can inspect exact path mappings purely and verify root-containment
 //! (`inside_roots`) against accidental or tampered paths escaping `~/.local/{bin,share/flat3d}/`.
-//! During `uninstall`, `remove_recorded_launch_options` also walks every Steam user's
+//! During `uninstall`, `remove_recorded_launch_options` scans `<data_dir>/undo/<appid>.txt` change
+//! journals carrying [`crate::undo::JournalEntry::LaunchOptions`] and walks every Steam user's
 //! `userdata/*/config/localconfig.vdf` to splice out recorded `flat3d-run` launch options so games
 //! continue launching cleanly in Steam after Flat-to-3D is removed.
 
@@ -94,7 +95,7 @@ pub fn install_plan(home: &str, src_dir: &str) -> InstallPlan {
     }
 }
 
-/// Pure specification of binaries, manifest, and launch-option audit folder to clean up during
+/// Pure specification of binaries, manifest, and change-journal directory to clean up during
 /// `flat3d-inject uninstall`.
 #[derive(Debug, Clone)]
 pub struct UninstallPlan {
@@ -105,8 +106,8 @@ pub struct UninstallPlan {
     pub home: String,
     /// Path to `~/.local/share/flat3d/installed.txt` listing all data files written by `install`.
     pub manifest: String,
-    /// Directory (`~/.local/share/flat3d/launch-options`) holding per-game [`crate::launch_options::LaunchRecord`]
-    /// JSON files to splice out of Steam's `localconfig.vdf`.
+    /// Directory (`~/.local/share/flat3d/undo`) holding per-game [`crate::undo::Journal`] files
+    /// whose recorded `LaunchOptions` entries are spliced out of Steam's `localconfig.vdf`.
     pub launch_records: String,
 }
 
@@ -120,7 +121,7 @@ pub fn uninstall_plan(home: &str) -> UninstallPlan {
         ],
         home: home.to_string(),
         manifest: format!("{home}/.local/share/flat3d/installed.txt"),
-        launch_records: format!("{home}/.local/share/flat3d/launch-options"),
+        launch_records: format!("{home}/.local/share/flat3d/undo"),
     }
 }
 
@@ -296,15 +297,20 @@ pub fn execute_uninstall(
     })
 }
 
-/// Iterates over saved `<appid>.json` records in `plan.launch_records` and splices `flat3d-run` out
-/// of every Steam user profile's `~/.local/share/Steam/userdata/<id>/config/localconfig.vdf`.
+/// Iterates over Steam `<appid>.txt` change journals in `plan.launch_records` (`<data_dir>/undo`)
+/// and splices `flat3d-run` out of every Steam user profile's
+/// `~/.local/share/Steam/userdata/<id>/config/localconfig.vdf`.
 ///
-/// # Why Corrupt or Unrestorable Records Are Kept
-/// If a record is unreadable, has an unknown schema version, fails JSON deserialization, or one of
-/// the Steam `localconfig.vdf` files could not be parsed or atomically written (`all_done == false`),
-/// a warning is printed to stderr and that `<appid>.json` record is intentionally preserved on disk
-/// so the user does not lose the audit trail needed for a retry once Steam closes or permissions
-/// are repaired.
+/// # Why Corrupt, Future-Version, or Active-Route Journals Are Preserved
+/// - If a `<appid>.txt` journal is unreadable, uses an unrecognized format version, fails
+///   `flat3d-journal 1` parsing, or one of the Steam `localconfig.vdf` files could not be parsed
+///   or atomically written (`all_done == false`), a warning is printed to stderr and that journal
+///   file is kept untouched on disk so the user never loses the original launch-line audit trail.
+/// - Once `flat3d-run` is removed across all readable `localconfig.vdf` files, the
+///   [`crate::undo::JournalEntry::LaunchOptions`] entry is removed from the journal: if no route
+///   changes remain (`!journal.has_route_changes()`), `<appid>.txt` is deleted; otherwise the
+///   journal is atomically re-saved so staged game files remain undoable.
+/// - Prunes `plan.launch_records` (`<data_dir>/undo`) when empty after cleanup.
 fn remove_recorded_launch_options(plan: &UninstallPlan) -> Result<(), crate::api::ApiError> {
     use std::{fs, io::ErrorKind, path::Path};
     let records = Path::new(&plan.launch_records);
@@ -327,37 +333,45 @@ fn remove_recorded_launch_options(plan: &UninstallPlan) -> Result<(), crate::api
     };
     for entry in entries {
         let entry = entry.map_err(|error| io_error(&plan.launch_records, &error, FIX_UNINSTALL))?;
-        let Some(appid) = entry
-            .path()
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("txt") {
+            continue;
+        }
+        let Some(appid) = path
             .file_stem()
             .and_then(|value| value.to_str())
             .and_then(|value| value.parse::<u32>().ok())
         else {
             continue;
         };
-        let text = match fs::read_to_string(entry.path()) {
+        let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
-                eprintln!("warning: keeping unreadable launch-options record for {appid}: {error}");
+                eprintln!("warning: keeping unreadable change journal for {appid}: {error}");
                 continue;
             }
         };
-        let record: crate::launch_options::LaunchRecord = match serde_json::from_str::<
-            crate::launch_options::LaunchRecord,
-        >(&text)
-        {
-            Ok(record) if record.version == crate::launch_options::LAUNCH_RECORD_VERSION => record,
-            Ok(record) => {
+        let mut journal = match crate::undo::Journal::from_text(&text) {
+            Ok(journal) if journal.key == crate::recipes::StoreKey::Steam(appid) => journal,
+            Ok(journal) => {
                 eprintln!(
-                    "warning: keeping launch-options record for {appid}: unsupported version {}",
-                    record.version
+                    "warning: keeping mismatched change journal for {appid}: key is {}",
+                    journal.key
                 );
                 continue;
             }
             Err(error) => {
-                eprintln!("warning: keeping corrupt launch-options record for {appid}: {error}");
+                eprintln!("warning: keeping corrupt change journal for {appid}: {error}");
                 continue;
             }
+        };
+        let Some((before, applied)) = journal.launch_options() else {
+            continue;
+        };
+        let record = crate::launch_options::LaunchRecord {
+            version: crate::launch_options::LAUNCH_RECORD_VERSION,
+            before: before.to_string(),
+            applied: applied.to_string(),
         };
         let mut all_done = true;
         for user in &userdata {
@@ -386,9 +400,18 @@ fn remove_recorded_launch_options(plan: &UninstallPlan) -> Result<(), crate::api
             }
         }
         if all_done {
-            fs::remove_file(entry.path()).map_err(|error| {
-                io_error(&entry.path().display().to_string(), &error, FIX_UNINSTALL)
-            })?;
+            journal
+                .entries
+                .retain(|item| !matches!(item, crate::undo::JournalEntry::LaunchOptions { .. }));
+            if journal.has_route_changes() {
+                crate::fsx::write_atomic(&path, journal.to_text().as_bytes()).map_err(|error| {
+                    io_error(&path.display().to_string(), &error, FIX_UNINSTALL)
+                })?;
+            } else {
+                fs::remove_file(&path).map_err(|error| {
+                    io_error(&path.display().to_string(), &error, FIX_UNINSTALL)
+                })?;
+            }
         }
     }
     let _ = fs::remove_dir(records);
@@ -418,6 +441,7 @@ fn created_dirs(home: &str) -> Vec<String> {
         ".local/share/flat3d/recipes",
         ".local/share/flat3d/displays",
         ".local/share/flat3d/systems",
+        ".local/share/flat3d/undo",
         ".local/share/flat3d",
         ".local/share",
         ".local/bin",

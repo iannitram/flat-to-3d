@@ -1,8 +1,7 @@
-//! Alan Wake 2 (Remedy Northlight engine) reversible renderer patching and `version.dll` staging
-//! (`route: aw2`).
+//! Alan Wake 2 (Remedy Northlight engine) reversible renderer patching and `version.dll` staging.
 //!
 //! # Architectural Purpose
-//! Remedy's Northlight engine in *Alan Wake 2* (`route: aw2`, M32 / W6) uses a custom Direct3D 12
+//! Remedy's Northlight engine in *Alan Wake 2* (`Route::Aw2`, M32 / W6) uses a custom Direct3D 12
 //! pipeline rather than Unreal Engine or Direct3D 11, so it cannot use UEVR or Geo-11. Instead,
 //! stereoscopic Full-SBS rendering on Linux/Proton + Xreal One Pro requires two coordinated on-disk
 //! changes before launch:
@@ -22,21 +21,20 @@
 //!
 //! # Idempotency, Backup Safety & Rollback Lifecycle ([`apply`])
 //! - **Idempotency Marker (`.flat3d-aw2`)**: Placed last in `<game_dir>/.flat3d-aw2` and tracked in
-//!   [`UndoRecord::created`]. If `.flat3d-aw2` already exists when [`apply`] is called, [`apply`]
-//!   returns an empty [`UndoRecord`] as a safe no-op so the original first-apply undo journal
+//!   the game's [`Journal`]. If `.flat3d-aw2` already exists when [`apply`] is called, [`apply`]
+//!   returns an empty [`Journal`] as a safe no-op so the original first-apply change journal
 //!   remains the authoritative flat recovery point.
 //! - **Stale-Backup Refusal**: Before writing anything, verifies neither `renderer.ini.flat3d-backup`
 //!   nor `version.dll.flat3d-backup` already exists (`refused:`), preventing an orphaned backup
 //!   from an unrecorded state from being clobbered.
-//! - **Atomic Replacement & Reverse Rollback**: Backs up `renderer.ini`, atomically writes the
-//!   pretty-printed JSON update via [`crate::fsx::write_atomic`], backs up any pre-existing
-//!   `version.dll` (or records `version.dll` in `created`), copies `proxy_source` to `version.dll`,
-//!   and writes `.flat3d-aw2`. Any mid-flight error invokes [`crate::undo::rollback`] to delete
-//!   newly created files and restore backups in reverse order.
+//! - **Atomic Replacement & Unified Rollback**: Backs up `renderer.ini` and writes the
+//!   pretty-printed JSON update via [`Journal::write_file`], stages `proxy_source` into
+//!   `version.dll` via [`Journal::copy_file`], and writes `.flat3d-aw2`. Any mid-flight error
+//!   invokes [`crate::undo::rollback`] to reverse recorded entries in reverse order.
 
 use crate::injectors::{ApplyContext, RouteEnv, RouteHandler};
 use crate::recipes::RouteSettings;
-use crate::undo::{Replaced, UndoRecord};
+use crate::undo::{self, Journal};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,7 +73,7 @@ impl RouteHandler for Aw2Route {
 
     /// Reports the roadmap-tagged diagnostic when invoked through the Steam-folder `ensure_applied`
     /// path before Epic store game-folder discovery (`#450`) is wired.
-    fn apply(&self, _ctx: &ApplyContext<'_>) -> Result<(UndoRecord, RouteEnv), String> {
+    fn apply(&self, _ctx: &ApplyContext<'_>) -> Result<(Journal, RouteEnv), String> {
         Err(
             "not-built: AW2 route needs the Epic store seam through ensure_applied: #450 (WP-31)"
                 .into(),
@@ -94,7 +92,7 @@ impl RouteHandler for Aw2Route {
 const RENDERER_REL: &str = "drive_c/users/steamuser/AppData/Local/Remedy/AlanWake2/renderer.ini";
 
 /// Sentinel file written into `<game_dir>/.flat3d-aw2` once `renderer.ini` and `version.dll` are
-/// both staged; recorded in `UndoRecord::created` so `undo` removes it automatically.
+/// both staged; recorded in [`Journal::entries`] so `undo` removes it automatically.
 const MARKER: &str = ".flat3d-aw2";
 
 /// Filename suffix appended to `renderer.ini` and any pre-existing `version.dll` when saving flat
@@ -102,27 +100,26 @@ const MARKER: &str = ".flat3d-aw2";
 const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Stage Alan Wake 2's stereo `renderer.ini` settings in `prefix` and install `proxy_source` as
-/// `<game_dir>/version.dll`, returning an [`UndoRecord`] capturing every created or replaced file.
+/// `<game_dir>/version.dll`, returning a [`Journal`] capturing every created or replaced file.
 ///
-/// If `<game_dir>/.flat3d-aw2` is already present, returns an empty [`UndoRecord`] immediately
-/// without modifying files so the initial apply's undo record stays intact.
+/// If `<game_dir>/.flat3d-aw2` is already present, returns an empty [`Journal`] immediately
+/// without modifying files so the initial apply's journal stays intact.
 ///
 /// # Errors
 /// Returns coded error strings:
 /// - `"not-found: ..."` when `proxy_source` does not exist as a regular file,
 /// - `"refused: ..."` when `.flat3d-backup` files exist without the `.flat3d-aw2` marker,
 /// - `"bad-recipe: ..."` when `renderer.ini` is not valid JSON or its root value is not a JSON object,
-/// - `"io: ..."` when reading, backing up, or writing files fails (after running
-///   [`crate::undo::rollback`]).
+/// - `"io: ..."` when reading, backing up, or writing files fails (after running [`undo::rollback`]).
 pub fn apply(
     appid: u32,
     game_dir: &Path,
     prefix: &Path,
     proxy_source: &Path,
-) -> Result<UndoRecord, String> {
+) -> Result<Journal, String> {
     let marker = game_dir.join(MARKER);
     if marker.exists() {
-        return Ok(empty_record(appid));
+        return Ok(Journal::steam(appid));
     }
     if !proxy_source.is_file() {
         return Err(format!(
@@ -163,63 +160,28 @@ pub fn apply(
     let updated = serde_json::to_vec_pretty(&settings)
         .map_err(|e| format!("bad-recipe: cannot encode renderer settings: {e}"))?;
 
-    let mut record = empty_record(appid);
+    let mut journal = Journal::steam(appid);
     let result = (|| {
-        backup_and_replace(&renderer, &original, &updated, &mut record)?;
-        if proxy.exists() {
-            let backup = backup_path(&proxy);
-            fs::copy(&proxy, &backup).map_err(|e| io_error("back up", &proxy, e))?;
-            record.replaced.push(Replaced {
-                path: proxy.clone(),
-                backup,
-            });
-        } else {
-            record.created.push(proxy.clone());
-        }
-        fs::copy(proxy_source, &proxy).map_err(|e| io_error("install", &proxy, e))?;
+        journal
+            .write_file(&renderer, &updated, &backup_path(&renderer))
+            .map_err(|e| io_error("write", &renderer, e))?;
+        journal
+            .copy_file(proxy_source, &proxy, &backup_path(&proxy))
+            .map_err(|e| io_error("install", &proxy, e))?;
         fs::write(&marker, b"flat3d-aw2\n").map_err(|e| io_error("write", &marker, e))?;
-        record.created.push(marker.clone());
+        journal.record_created_file(marker.clone());
         Ok::<(), String>(())
     })();
     if let Err(error) = result {
-        crate::undo::rollback(&record);
+        undo::rollback(&journal);
         return Err(error);
     }
-    Ok(record)
-}
-
-/// Construct an empty [`UndoRecord`] initialized for `appid` with no recorded file mutations.
-fn empty_record(appid: u32) -> UndoRecord {
-    UndoRecord {
-        appid,
-        launch_options_before: String::new(),
-        created: Vec::new(),
-        replaced: Vec::new(),
-        created_dirs: Vec::new(),
-    }
+    Ok(journal)
 }
 
 /// Compute the sibling backup path `<path>.flat3d-backup` for a target file.
 fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}{}", path.to_string_lossy(), BACKUP_SUFFIX))
-}
-
-/// Save `original` bytes to `<path>.flat3d-backup`, append a [`Replaced`] entry to `record` before
-/// mutating `path` (so [`crate::undo::rollback`] restores `path` even if the atomic write fails),
-/// and atomically replace `path` with `updated`.
-fn backup_and_replace(
-    path: &Path,
-    original: &[u8],
-    updated: &[u8],
-    record: &mut UndoRecord,
-) -> Result<(), String> {
-    let backup = backup_path(path);
-    fs::write(&backup, original).map_err(|e| io_error("back up", path, e))?;
-    record.replaced.push(Replaced {
-        path: path.to_path_buf(),
-        backup,
-    });
-    crate::fsx::write_atomic(path, updated).map_err(|e| io_error("write", path, e))
 }
 
 /// Format an I/O error with the `"io: cannot <action> <path>: <error>"` coded prefix expected by

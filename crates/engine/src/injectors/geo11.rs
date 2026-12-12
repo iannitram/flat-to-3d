@@ -1,5 +1,4 @@
-//! Pure planning and transactional application of the Geo-11 Direct3D 11 stereo route
-//! (`route: geo11`).
+//! Pure planning and transactional application of the Geo-11 Direct3D 11 stereo route.
 //!
 //! # Architectural Purpose
 //! Direct3D 11 games running under Proton on Linux/SteamOS achieve native geometric stereoscopic
@@ -38,11 +37,10 @@
 //!    expanding to `"d3d11,nvapi64,dxgi=n,b"` whenever any staged step writes `dxgi.dll` into the
 //!    executable's folder.
 //!
-//! # Transactional Execution & Rollback ([`apply_in`])
+//! # Transactional Execution & Unified Rollback ([`apply_in`])
 //! Refuses (`refused:`) if `.flat3d-applied` or any `.flat3d-backup` file already exists in the
-//! executable directory or at any planned destination path. Creates `.flat3d-applied`, backs up
-//! removed/overwritten files via `.flat3d-backup.partial` -> `.flat3d-backup`, records newly made
-//! subdirectories via [`crate::undo::create_dir_all_recorded`], and calls
+//! executable directory or at any planned destination path. Creates `.flat3d-applied`, records
+//! removed/copied/written files and newly created directories into a [`Journal`], and calls
 //! [`crate::undo::rollback`] to leave zero trace if any file operation fails.
 
 use std::fs;
@@ -63,10 +61,11 @@ pub enum Layout {
     TabRev,
 }
 
+use crate::injectors::fetch;
 use crate::injectors::uevr::MARKER_FILE;
-use crate::injectors::{fetch, ApplyContext, RouteEnv, RouteHandler};
+use crate::injectors::{ApplyContext, RouteEnv, RouteHandler};
 use crate::recipes::{self, RouteSettings, GEO11_KEYS};
-use crate::undo::{Replaced, UndoRecord};
+use crate::undo::{self, Journal};
 
 /// [`RouteHandler`] implementation for Direct3D 11 Geo-11 (`route: geo11`, `#434`).
 pub struct Geo11Route;
@@ -126,7 +125,7 @@ impl RouteHandler for Geo11Route {
 
     /// Stages the Geo-11 overlay and shader fixes into the game folder and produces the
     /// `WINEDLLOVERRIDES` [`RouteEnv`].
-    fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(UndoRecord, RouteEnv), String> {
+    fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(Journal, RouteEnv), String> {
         let (applied, env) = apply_in(
             &ctx.paths.cache(),
             &ctx.game.install_dir,
@@ -212,7 +211,7 @@ impl Geo11Settings {
                         let Some((k, v)) = part.split_once('=') else {
                             return Err(bad_recipe(format!("invalid geo11-d3dx pair: {part}")));
                         };
-                        // Same rule as Geo11Route::check_settings, plus no line breaks,
+                        // Same rule as recipes::check_route_settings, plus no line breaks,
                         // which would inject extra lines into d3dx.ini.
                         let (k, v) = (k.trim(), v.trim());
                         if k.is_empty()
@@ -244,7 +243,7 @@ impl Geo11Settings {
 }
 
 /// A relative path made only of normal components (no `..`, `.`, root or drive prefix),
-/// the rule `Geo11Route::check_settings` uses for `geo11-remove-first`.
+/// the rule `recipes::check_route_settings` uses for `geo11-remove-first`.
 fn is_inside_relative(item: &str) -> bool {
     let p = Path::new(item);
     !item.is_empty()
@@ -252,6 +251,15 @@ fn is_inside_relative(item: &str) -> bool {
         && !item.starts_with(['/', '\\'])
         && item.as_bytes().get(1) != Some(&b':')
         && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Return `true` when `value` matches the lowercase alphanumeric + hyphen pin-key grammar
+/// (`[a-z0-9-]+`).
+fn is_pin_key(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// True for a real directory; a symlink to a directory is not walked (no loops).
@@ -713,7 +721,7 @@ pub fn plan_files_in(
     let fix_name = m.get("geo11-fix");
     let mut fix_filter = false;
     let fix_root = if let Some(name) = fix_name {
-        if !recipes::is_pin_key(name) {
+        if !is_pin_key(name) {
             return Err(bad_recipe(format!(
                 "geo11-fix must be a pin key ([a-z0-9-]+): {name}"
             )));
@@ -857,8 +865,8 @@ fn io_error(action: &str, path: &Path, e: &io::Error) -> String {
 }
 
 /// Plan and transactionally stage the Geo-11 route into `game_dir` using the compiled-in
-/// [`fetch::PINS`] table, returning the undo record wrapped in [`Applied`] and the `WINEDLLOVERRIDES`
-/// [`RouteEnv`].
+/// [`fetch::PINS`] table, returning the change [`Journal`] wrapped in [`Applied`] and the
+/// `WINEDLLOVERRIDES` [`RouteEnv`].
 pub fn apply(
     cache_dir: &Path,
     game_dir: &Path,
@@ -877,9 +885,9 @@ pub fn apply(
 /// Execute [`plan_files_in`] transactionally on `game_dir` against the supplied `pins` table.
 ///
 /// Refuses (`"refused: ..."`) when `.flat3d-applied` or any `.flat3d-backup` file is already present
-/// in the executable directory or alongside any planned target file. Backs up replaced files via a
-/// `.flat3d-backup.partial` temporary copy before renaming to `.flat3d-backup`, rolls back every
-/// mutation via [`crate::undo::rollback`] if any step fails, and returns `WINEDLLOVERRIDES` set to
+/// in the executable directory or alongside any planned target file. Records all created directories,
+/// created files, and `.flat3d-backup` replacements into a [`Journal`], rolls back every mutation via
+/// [`undo::rollback`] if any step fails, and returns `WINEDLLOVERRIDES` set to
 /// `"d3d11,nvapi64,dxgi=n,b"` (if `dxgi.dll` was staged at the executable root) or
 /// `"d3d11,nvapi64=n,b"`.
 pub fn apply_in(
@@ -921,16 +929,10 @@ pub fn apply_in(
             e.display()
         ));
     }
-    let mut record = UndoRecord {
-        appid,
-        launch_options_before: String::new(),
-        created: Vec::new(),
-        replaced: Vec::new(),
-        created_dirs: Vec::new(),
-    };
+    let mut journal = Journal::steam(appid);
     let result = (|| {
         fs::write(&marker, "").map_err(|err| io_error("write", &marker, &err))?;
-        record.created.push(marker.clone());
+        journal.record_created_file(marker.clone());
         for step in &steps {
             match step {
                 FileStep::Remove(path) => {
@@ -938,70 +940,27 @@ pub fn apply_in(
                         let backup =
                             PathBuf::from(format!("{}.flat3d-backup", path.to_string_lossy()));
                         fs::rename(path, &backup).map_err(|err| io_error("back up", path, &err))?;
-                        record.replaced.push(Replaced {
-                            path: path.clone(),
-                            backup,
-                        });
+                        journal.record_replaced_file(path.clone(), backup);
                     }
                 }
                 FileStep::Copy { from, to } => {
-                    if let Some(parent) = to.parent() {
-                        crate::undo::create_dir_all_recorded(parent, &mut record)
-                            .map_err(|err| io_error("create", parent, &err))?;
-                    }
-                    if to.exists() {
-                        let backup =
-                            PathBuf::from(format!("{}.flat3d-backup", to.to_string_lossy()));
-                        let partial =
-                            PathBuf::from(format!("{}.partial", backup.to_string_lossy()));
-                        if let Err(err) =
-                            fs::copy(to, &partial).and_then(|_| fs::rename(&partial, &backup))
-                        {
-                            let _ = fs::remove_file(&partial);
-                            return Err(io_error("back up", to, &err));
-                        }
-                        record.replaced.push(Replaced {
-                            path: to.clone(),
-                            backup,
-                        });
-                    } else {
-                        record.created.push(to.clone());
-                    }
-                    fs::copy(from, to)
-                        .map(|_| ())
+                    let backup = PathBuf::from(format!("{}.flat3d-backup", to.to_string_lossy()));
+                    journal
+                        .copy_file(from, to, &backup)
                         .map_err(|err| io_error("write", to, &err))?;
                 }
                 FileStep::Write { to, text } => {
-                    if let Some(parent) = to.parent() {
-                        crate::undo::create_dir_all_recorded(parent, &mut record)
-                            .map_err(|err| io_error("create", parent, &err))?;
-                    }
-                    if to.exists() {
-                        let backup =
-                            PathBuf::from(format!("{}.flat3d-backup", to.to_string_lossy()));
-                        let partial =
-                            PathBuf::from(format!("{}.partial", backup.to_string_lossy()));
-                        if let Err(err) =
-                            fs::copy(to, &partial).and_then(|_| fs::rename(&partial, &backup))
-                        {
-                            let _ = fs::remove_file(&partial);
-                            return Err(io_error("back up", to, &err));
-                        }
-                        record.replaced.push(Replaced {
-                            path: to.clone(),
-                            backup,
-                        });
-                    } else {
-                        record.created.push(to.clone());
-                    }
-                    fs::write(to, text).map_err(|err| io_error("write", to, &err))?;
+                    let backup = PathBuf::from(format!("{}.flat3d-backup", to.to_string_lossy()));
+                    journal
+                        .write_file(to, text.as_bytes(), &backup)
+                        .map_err(|err| io_error("write", to, &err))?;
                 }
             }
         }
         Ok::<(), String>(())
     })();
     if let Err(err) = result {
-        crate::undo::rollback(&record);
+        undo::rollback(&journal);
         return Err(err);
     }
     let _ = Geo11Settings::from_route(m)?;
@@ -1019,7 +978,7 @@ pub fn apply_in(
         "d3d11,nvapi64=n,b"
     };
     Ok((
-        Applied { record },
+        Applied { record: journal },
         RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), env_value.into())],
             unset: Vec::new(),
@@ -1027,10 +986,10 @@ pub fn apply_in(
     ))
 }
 
-/// Completed Geo-11 staging artifact holding the reversible [`UndoRecord`].
+/// Completed Geo-11 staging artifact holding the reversible [`Journal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// Ordered journal of all created files, `.flat3d-backup` replacements, and newly created
-    /// directories inside the game install tree.
-    pub record: UndoRecord,
+    /// Ordered journal of all created directories, created files, and `.flat3d-backup` replacements
+    /// inside the game install tree.
+    pub record: Journal,
 }

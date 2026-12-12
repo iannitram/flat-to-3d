@@ -12,7 +12,7 @@
 //! # On-Disk Directory Map (Default XDG Layout)
 //! - `config`: `~/.config/flat3d` (`settings` file for per-game 3D switches).
 //! - `data`: `$XDG_DATA_HOME/flat3d` or `~/.local/share/flat3d` (`recipes/`, `displays/`,
-//!   `systems/`, `pins`, `undo/`, `launch/`, `env/`, `installed.txt`).
+//!   `systems/`, `pins`, `undo/`, `installed.txt`).
 //! - `cache_dir`: `$XDG_CACHE_HOME/flat3d` or `~/.cache/flat3d` (downloaded SHA-256-verified pins
 //!   and unpacked `uevr/` payloads).
 //! - `state_dir`: `$XDG_RUNTIME_DIR/flat3d` or `/tmp/flat3d-<uid>` (ephemeral `runs/run-<pid>.txt`
@@ -158,12 +158,6 @@ impl EnginePaths {
     /// Directory holding unpacked UEVR runtime artifacts (`~/.cache/flat3d/uevr`).
     pub fn uevr_cache(&self) -> PathBuf {
         self.cache().join("uevr")
-    }
-
-    /// Per-game environment override file (`<data>/env/<appid>.env`, e.g. `WINEDLLOVERRIDES`
-    /// staged by stereo routes and merged by [`crate::wrapper`]).
-    pub fn env_file(&self, appid: u32) -> PathBuf {
-        self.data.join("env").join(format!("{appid}.env"))
     }
 
     /// Installed path of the Steam launch-option wrapper executable (`~/.local/bin/flat3d-run`).

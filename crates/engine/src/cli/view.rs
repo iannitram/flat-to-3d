@@ -12,9 +12,10 @@
 //!   [`crate::launch_decision::decide`].
 //! - **`launch add|remove [--appid <appid>] --options <string>`**: inserts `~/.local/bin/flat3d-run`
 //!   into (or strips `flat3d-run` from) a Steam launch-option string; when `add` actually modifies
-//!   the string and `--appid` is provided, atomically records a [`crate::launch_options::LaunchRecord`]
-//!   under `~/.local/share/flat3d/launch-options/<appid>.json` so `flat3d-inject uninstall` can
-//!   restore `localconfig.vdf` later even if Decky is uninstalled first.
+//!   the string and `--appid` is provided, atomically records
+//!   [`crate::undo::JournalEntry::LaunchOptions`] inside `~/.local/share/flat3d/undo/<appid>.txt`
+//!   so `flat3d-inject uninstall` can restore `localconfig.vdf` later even if Decky is uninstalled
+//!   first.
 //! - **`collection [--current <csv>]`**: computes the `"3D Ready"` Steam collection diff
 //!   ([`crate::api::CollectionPlan`]) against a comma-separated list of current Steam app IDs,
 //!   honoring both `.recipe` injectability and per-game 3D switches in `~/.config/flat3d/settings`.
@@ -120,9 +121,9 @@ pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
 /// Executes a parsed [`ViewCommand`] against `ctx.paths` and serializes its [`crate::api`] DTO into
 /// a `serde_json::Value` for [`super::render`].
 ///
-/// Note on `ViewCommand::Launch`: a [`crate::launch_options::LaunchRecord`] is saved **only** when
+/// Note on `ViewCommand::Launch`: launch options are recorded into the game's journal **only** when
 /// `*add` is `true`, `appid` is `Some`, and `options != original`—preventing redundant idempotent
-/// `launch add` calls from overwriting `LaunchRecord.before` with an already-wrapped launch line!
+/// `launch add` calls from overwriting `before` with an already-wrapped launch line!
 pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
     let p = ctx.paths;
     match cmd {
