@@ -1,26 +1,30 @@
 //! Centralized filesystem layout (`EnginePaths`) derived purely from an explicit environment map.
 //!
 //! # Architectural Role & Hermeticity
-//! No engine module reads `std::env::var("HOME")` or hardcodes `/etc/os-release` directly during
-//! business logic. Instead, the CLI entry point (`cli.rs`), the launch wrapper (`flat3d-run`),
-//! Desktop Mode (`crates/app`), and integration tests snapshot environment variables into a
-//! `BTreeMap<String, String>` and construct [`EnginePaths::from_env`]. That single value threads
-//! every XDG, cache, log, binary, recipe, and hardware-profile path through the engine, making
-//! parallel integration tests completely isolated inside temporary directories.
+//! No engine module reads `std::env::var("HOME")` or hardcodes `/etc/os-release` or
+//! `/sys/class/drm` directly during business logic. Instead, the CLI entry point (`cli.rs`), the
+//! launch wrapper (`flat3d-run`), Desktop Mode (`crates/app`), and integration tests snapshot
+//! environment variables into a `BTreeMap<String, String>` and construct [`EnginePaths::from_env`].
+//! That single value threads every XDG, cache, log, binary, recipe, display-profile, DRM sysfs,
+//! and hardware-profile path through the engine, making parallel integration tests completely
+//! isolated inside temporary directories.
 //!
 //! # On-Disk Directory Map (Default XDG Layout)
 //! - `config`: `~/.config/flat3d` (`settings` file for per-game 3D switches).
-//! - `data`: `$XDG_DATA_HOME/flat3d` or `~/.local/share/flat3d` (`recipes/`, `systems/`, `pins`,
-//!   `undo/`, `launch/`, `env/`, `installed.txt`).
+//! - `data`: `$XDG_DATA_HOME/flat3d` or `~/.local/share/flat3d` (`recipes/`, `displays/`,
+//!   `systems/`, `pins`, `undo/`, `launch/`, `env/`, `installed.txt`).
 //! - `cache_dir`: `$XDG_CACHE_HOME/flat3d` or `~/.cache/flat3d` (downloaded SHA-256-verified pins
 //!   and unpacked `uevr/` payloads).
 //! - `state_dir`: `$XDG_RUNTIME_DIR/flat3d` or `/tmp/flat3d-<uid>` (ephemeral `runs/run-<pid>.txt`
 //!   files cleared on reboot/logout).
 //! - `log_dir`: `~/.local/state/flat3d` (persistent `run.log` read by Desktop Mode and Decky).
 //! - `bin`: `~/.local/bin` (`flat3d-inject` and `flat3d-run` user-space binaries).
-//! - `recipe_dirs` / `system_dirs`: `$FLAT3D_SRC_DIR/{recipes,systems}` (when non-empty) ahead of
-//!   `<data>/{recipes,systems}` so local checkouts or AppImage bundles can layer shipped data ahead
-//!   of `~/.local/share/flat3d`.
+//! - `recipe_dirs` / `display_dirs` / `system_dirs`:
+//!   `$FLAT3D_SRC_DIR/{recipes,displays,systems}` (when non-empty) ahead of
+//!   `<data>/{recipes,displays,systems}` so local checkouts or AppImage bundles can layer shipped
+//!   data ahead of `~/.local/share/flat3d`.
+//! - `drm_dir`: `$FLAT3D_DRM_DIR` (when non-empty) or `/sys/class/drm` for stateless DRM connector
+//!   probing ([`crate::glasses`]).
 
 use crate::api::ApiError;
 use std::collections::BTreeMap;
@@ -48,9 +52,15 @@ pub struct EnginePaths {
     /// Ordered search path for `*.recipe` files (`$FLAT3D_SRC_DIR/recipes` if set, then
     /// `<data>/recipes`).
     pub recipe_dirs: Vec<PathBuf>,
+    /// Ordered search path for `*.display` stereoscopic glasses profiles
+    /// (`$FLAT3D_SRC_DIR/displays` if set, then `<data>/displays`).
+    pub display_dirs: Vec<PathBuf>,
     /// Ordered search path for `*.system` hardware/OS profiles (`$FLAT3D_SRC_DIR/systems` if set,
     /// then `<data>/systems`).
     pub system_dirs: Vec<PathBuf>,
+    /// Path to Linux DRM sysfs (`$FLAT3D_DRM_DIR` override for hermetic tests, else
+    /// `/sys/class/drm`).
+    pub drm_dir: PathBuf,
     /// Path to `os-release` (`$FLAT3D_OS_RELEASE` override for tests, else `/etc/os-release`).
     pub os_release: PathBuf,
 }
@@ -90,13 +100,22 @@ impl EnginePaths {
         let log_dir = home.join(".local/state/flat3d");
         let bin = home.join(".local/bin");
         let mut recipe_dirs = Vec::new();
+        let mut display_dirs = Vec::new();
         let mut system_dirs = Vec::new();
         if let Some(src) = env.get("FLAT3D_SRC_DIR").filter(|value| !value.is_empty()) {
-            recipe_dirs.push(PathBuf::from(src).join("recipes"));
-            system_dirs.push(PathBuf::from(src).join("systems"));
+            let src_path = PathBuf::from(src);
+            recipe_dirs.push(src_path.join("recipes"));
+            display_dirs.push(src_path.join("displays"));
+            system_dirs.push(src_path.join("systems"));
         }
         recipe_dirs.push(data.join("recipes"));
+        display_dirs.push(data.join("displays"));
         system_dirs.push(data.join("systems"));
+        let drm_dir = env
+            .get("FLAT3D_DRM_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(crate::glasses::DRM_DIR));
         let os_release = env
             .get("FLAT3D_OS_RELEASE")
             .filter(|value| !value.is_empty())
@@ -112,7 +131,9 @@ impl EnginePaths {
             log_dir,
             bin,
             recipe_dirs,
+            display_dirs,
             system_dirs,
+            drm_dir,
             os_release,
         })
     }

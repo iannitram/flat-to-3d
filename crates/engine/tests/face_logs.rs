@@ -21,7 +21,9 @@ fn paths(test: &str) -> EnginePaths {
         log_dir: root.join("logs"),
         bin: root.join("bin"),
         recipe_dirs: vec![],
+        display_dirs: vec![],
         system_dirs: vec![],
+        drm_dir: root.join("drm"),
         os_release: PathBuf::from("/etc/os-release"),
     }
 }
