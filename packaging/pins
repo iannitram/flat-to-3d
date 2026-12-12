@@ -7,13 +7,6 @@ uevr.size: 38974809
 uevr.sha256: 4cd6932d1d01168178aef70499d40b101ea6f19868cf76099d8e0087ef8dc6d8
 uevr.license: MIT
 
-android-tools.fetch: auto
-android-tools.version: 37.0.0p1
-android-tools.url: https://github.com/nmeum/android-tools/releases/download/37.0.0p1/android-tools-37.0.0p1.tar.xz
-android-tools.size: 19376140
-android-tools.sha256: 2c6de1abe16b211c7d9f59276217e14fd9e0e18b20e331d3c84358f5dffd576e
-android-tools.license: Apache-2.0
-
 appimagetool.fetch: auto
 appimagetool.version: 1.9.1
 appimagetool.url: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
@@ -61,17 +54,7 @@ ac7-profile.sha256: TBD-at-pin
 ac7-profile.license: MIT
 ac7-profile.page: https://github.com/keton/ace-combat-uevr
 
-wivrn-apk.fetch: auto
-wivrn-apk.version: v26.9
-wivrn-apk.url: https://github.com/WiVRn/WiVRn/releases/download/v26.9/WiVRn-release.apk
-wivrn-apk.size: 24295140
-wivrn-apk.sha256: 1df6649ec77224fcc821af0ab4897222bdf3d7eb6ce6ad636461336724111331
-wivrn-apk.license: GPL-3.0
-
 ac7-prereqs.fetch: manual
 ac7-prereqs.page: TBD-at-pin
 ac7-prereqs.license: unstated
 ac7-prereqs.note: Nexus 2179/2274 files and the Flat2VR pak (OD8)
-
-crate.ashpd: 0.13.13
-crate.openxr: 0.22

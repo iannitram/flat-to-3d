@@ -1,10 +1,10 @@
 use super::{Ctx, ViewCommand};
 use crate::{
     api::{self, ApiError},
-    face::{self, headset_view, link_model, toasts},
+    face,
 };
 
-const VIEW_USAGE: &str = "usage: flat3d-inject view | rows [--filter <status>|all] | launch add|remove [--appid <appid>] --options <string> | collection [--current <appids>] | toasts <last_seq> | logs [--limit <n>]";
+const VIEW_USAGE: &str = "usage: flat3d-inject rows [--filter <status>|all] | launch add|remove [--appid <appid>] --options <string> | collection [--current <appids>] | logs [--limit <n>]";
 
 fn usage() -> String {
     VIEW_USAGE.to_string()
@@ -13,8 +13,6 @@ fn usage() -> String {
 pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
     let command = args.first().map(String::as_str)?;
     let parsed = match command {
-        "view" if args.len() == 1 => Ok(ViewCommand::View),
-        "view" => Err(usage()),
         "rows" => match args {
             [_] => Ok(ViewCommand::Rows {
                 filter: "all".into(),
@@ -43,30 +41,6 @@ pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
                 {
                     parse(verb, options, Some(appid))
                 }
-                [_, verb, flag, app]
-                    if (flag == "--epic" || flag == "--app")
-                        && (verb == "add" || verb == "remove") =>
-                {
-                    let options = if app.starts_with("epic:") {
-                        app.clone()
-                    } else {
-                        format!("epic:{app}")
-                    };
-                    Ok(ViewCommand::Launch {
-                        add: verb == "add",
-                        options,
-                        appid: None,
-                    })
-                }
-                [_, verb, app]
-                    if (verb == "add" || verb == "remove") && app.starts_with("epic:") =>
-                {
-                    Ok(ViewCommand::Launch {
-                        add: verb == "add",
-                        options: app.clone(),
-                        appid: None,
-                    })
-                }
                 _ => Err(usage()),
             }
         }
@@ -89,16 +63,9 @@ pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
             }
             _ => Err(usage()),
         },
-        "toasts" => match args {
-            [_, last_seq] => last_seq
-                .parse::<u64>()
-                .map(|last_seq| ViewCommand::Toasts { last_seq })
-                .map_err(|_| usage()),
-            _ => Err(usage()),
-        },
         "logs" => match args {
             [_] => Ok(ViewCommand::Logs {
-                limit: headset_view::DEFAULT_LOG_LINES,
+                limit: face::logs::DEFAULT_LOG_LINES,
             }),
             [_, flag, n] if flag == "--limit" => n
                 .parse::<usize>()
@@ -115,31 +82,14 @@ pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
 
 pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
     let p = ctx.paths;
-    let now = crate::sys::unix_now();
     match cmd {
-        ViewCommand::View => serde_json::to_value(link_model::link_view(
-            crate::state::read_snapshot(p).map_err(|e| ApiError::new("io", &e))?,
-            now,
-        ))
-        .map_err(|e| ApiError::new("command-failed", &e.to_string())),
-        ViewCommand::Rows { filter } => serde_json::to_value(rows(p, filter, now)?)
+        ViewCommand::Rows { filter } => serde_json::to_value(rows(p, filter)?)
             .map_err(|e| ApiError::new("command-failed", &e.to_string())),
         ViewCommand::Launch {
             add,
             options: original,
             appid,
         } => {
-            if let Some(app_name) = original.strip_prefix("epic:") {
-                let key = crate::recipes::StoreKey::Epic(app_name.to_string());
-                let text = if *add {
-                    crate::heroic_wrapper::apply_for_key_with(p, &key, original, &mut *ctx.runner)?
-                } else {
-                    let _ = crate::heroic_wrapper::undo_epic(p, app_name)?;
-                    String::new()
-                };
-                return serde_json::to_value(api::LaunchText { options: text })
-                    .map_err(|e| ApiError::new("command-failed", &e.to_string()));
-            }
             let options = if *add {
                 crate::launch_options::add_wrapper_at(original, &p.wrapper_bin().to_string_lossy())
             } else {
@@ -155,34 +105,16 @@ pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, Ap
         }
         ViewCommand::Collection { current } => serde_json::to_value(collection(p, current)?)
             .map_err(|e| ApiError::new("command-failed", &e.to_string())),
-        ViewCommand::Toasts { last_seq } => {
-            let events = crate::state::read_snapshot(p)
-                .map_err(|e| ApiError::new("io", &e))?
-                .map(|snapshot| snapshot.events)
-                .unwrap_or_default();
-            let mut value = serde_json::to_value(toasts::toasts_since(&events, *last_seq))
-                .map_err(|e| ApiError::new("command-failed", &e.to_string()))?;
-            value["title"] = serde_json::Value::String(api::TOAST_TITLE.into());
-            Ok(value)
-        }
         ViewCommand::Logs { limit } => serde_json::to_value(logs(p, *limit))
             .map_err(|e| ApiError::new("command-failed", &e.to_string())),
     }
 }
 
-fn rows(
-    p: &crate::paths::EnginePaths,
-    filter: &str,
-    now: u64,
-) -> Result<Vec<face::rows::GameRow>, ApiError> {
+fn rows(p: &crate::paths::EnginePaths, filter: &str) -> Result<Vec<face::rows::GameRow>, ApiError> {
     let games = crate::catalog::catalog(p)?.games;
     let settings =
         crate::switches::read_settings(&p.settings()).map_err(|e| ApiError::new("io", &e))?;
-    let link = crate::state::read_snapshot(p)
-        .map_err(|e| ApiError::new("io", &e))?
-        .map(|snapshot| snapshot.effective(now).state)
-        .unwrap_or(crate::api::LinkState::Stopped);
-    Ok(face::rows::game_rows(&games, filter, &settings, link))
+    Ok(face::rows::game_rows(&games, filter, &settings, false))
 }
 
 fn collection(
@@ -202,7 +134,7 @@ fn collection(
 fn logs(p: &crate::paths::EnginePaths, limit: usize) -> api::LogLines {
     let lines = face::logs::read_logs(p, limit);
     api::LogLines {
-        text: headset_view::log_copy_text(&lines),
+        text: face::logs::log_copy_text(&lines),
         lines,
     }
 }

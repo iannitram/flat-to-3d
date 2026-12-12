@@ -55,7 +55,7 @@ def validate(doc, path):
         err("evidence_only", "must be subset of issues")
     if doc.get("evidence_only") and not (doc.get("vars") or {}).get("appid"):
         err("vars.appid", "required for evidence_only")
-    if any(d not in {"z13", "quest2", "build-box", "ci"} for d in doc.get("device", [])):
+    if any(d not in {"z13", "xreal", "quest2", "build-box", "ci"} for d in doc.get("device", [])):
         err("device", "unknown device")
 
     ids = set()

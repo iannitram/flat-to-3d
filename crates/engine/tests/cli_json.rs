@@ -26,8 +26,7 @@ fn every_command_parses_with_and_without_json_in_any_position() {
     let cases = [
         ("list", Command::List),
         ("inject 2651280", Command::Inject { appid: 2651280 }),
-        ("start-3d", Command::Start3d),
-        ("stop-3d", Command::Stop3d),
+        ("undo 2651280", Command::Undo { appid: 2651280 }),
         ("status", Command::Status),
     ];
     for (line, command) in cases {
@@ -43,8 +42,7 @@ fn every_command_parses_with_and_without_json_in_any_position() {
 fn command_names_match_the_words() {
     assert_eq!(Command::List.name(), "list");
     assert_eq!(Command::Inject { appid: 1 }.name(), "inject");
-    assert_eq!(Command::Start3d.name(), "start-3d");
-    assert_eq!(Command::Stop3d.name(), "stop-3d");
+    assert_eq!(Command::Undo { appid: 1 }.name(), "undo");
     assert_eq!(Command::Status.name(), "status");
 }
 
@@ -56,7 +54,7 @@ fn bad_command_lines_are_usage_errors() {
     for line in ["inject", "inject abc", "inject -1 --json", "inject 1 2"] {
         assert_eq!(parse(&args(line)), Err(INJECT_USAGE.to_string()), "{line}");
     }
-    let usage = "usage: flat3d-inject list | inject <appid> | start-3d | stop-3d | status [--json]";
+    let usage = "usage: flat3d-inject list | inject <appid> | status | undo <appid> [--json]";
     assert_eq!(USAGE, usage);
 }
 
@@ -71,15 +69,15 @@ fn exit_codes_are_2_for_usage_and_not_built_else_1() {
 #[test]
 fn render_json_ok_is_one_line_with_ok_command_data() {
     let data = json!({"state": "ready", "message": "m"});
-    let out = render("start-3d", Ok(data.clone()), true);
+    let out = render("status", Ok(data.clone()), true);
     assert_eq!((out.code, out.stderr.as_str()), (0, ""));
-    let expected = json!({"ok": true, "command": "start-3d", "data": data});
+    let expected = json!({"ok": true, "command": "status", "data": data});
     assert_eq!(one_json_line(&out.stdout), expected);
 }
 
 #[test]
 fn render_json_error_carries_code_and_message_for_each_command() {
-    for name in ["list", "inject", "start-3d", "stop-3d", "status"] {
+    for name in ["list", "inject", "status", "undo"] {
         let out = render(
             name,
             Err(ApiError::new("not-built", "not built yet: x")),
@@ -125,7 +123,7 @@ fn a_usage_error_without_json_goes_to_stderr() {
 
 #[test]
 fn every_command_with_json_prints_one_object_naming_the_command() {
-    for line in ["list", "inject 5", "start-3d", "stop-3d", "status"] {
+    for line in ["list", "inject 5", "status", "undo 5"] {
         let out = execute(&args(&format!("{line} --json")));
         let v = one_json_line(&out.stdout);
         assert_eq!(v["command"], json!(line.split(' ').next().unwrap()));

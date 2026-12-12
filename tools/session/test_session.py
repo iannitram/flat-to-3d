@@ -15,18 +15,11 @@ import session
 
 class SessionTests(unittest.TestCase):
     def test_repo_sessions_validate_and_render_without_private_paths(self):
-        files=sorted((ROOT/"sessions").glob("*.toml"));self.assertEqual(len(files),23)
+        files=sorted((ROOT/"sessions").glob("*.toml"));self.assertEqual(len(files),20)
         for p in files:
             d=session.load(p);self.assertEqual(session.validate(d,str(p)),[])
             out=session.render(d);self.assertIn(session.HEADER,out);self.assertNotIn("/home/",out);self.assertIn("{home}",out);self.assertIn("{state}",out);self.assertNotIn("{repo}",out)
             self.assertEqual(out,session.render(d))
-
-    def test_link_smoke_has_no_soak_and_uses_the_installed_adb(self):
-        d=session.load(ROOT/"sessions/link-smoke.toml");ids=[s["id"] for s in d["step"]]
-        self.assertNotIn("soak",ids);self.assertNotIn("soak-file",ids)
-        version=next(s for s in d["step"] if s["id"]=="wivrn-version")
-        self.assertEqual(version["run"][0],"{home}/.local/share/flat3d/bin/adb")
-        self.assertFalse(any(s.get("run",[None])[0]=="adb" for s in d["step"]))
 
     def test_validation_rejects_invalid_and_allows_find_name(self):
         d={"schema":1,"name":"bad","q":"Q17","issues":[36],"evidence_only":[37],"step":[{"id":"x","kind":"nope","who":"script","run":["ls","{state}/soak-*.txt"]},{"id":"x","kind":"cmd","who":"script"}]}
@@ -79,10 +72,10 @@ class SessionTests(unittest.TestCase):
             root=pathlib.Path(td);csv=root/"m.csv";csv.write_text("os,cpu\nLinux,0\nfps,frametime\n60,12\n60,20\n")
             doc={"name":"measures","q":"Q0","issues":[],"done_when":"measure fixture","step":[
                 {"id":"threshold","kind":"ask","who":"you","text":"FPS threshold"},
-                {"id":"code","kind":"cmd","who":"script","run":[sys.executable,"-c","print('{{\"ok\":false,\"error\":{{\"code\":\"link-not-ready\"}}}}')"],"expect_code":"link-not-ready"},
+                {"id":"code","kind":"cmd","who":"script","run":[sys.executable,"-c","print('{{\"ok\":false,\"error\":{{\"code\":\"not-ready\"}}}}')"],"expect_code":"not-ready"},
                 {"id":"fps","kind":"measure","who":"you","tool":"fps","input":str(csv),"args":["--min","{ans:threshold}"]},
                 {"id":"optional","kind":"measure","who":"you","tool":"disparity","input":str(root/"missing-*.png"),"optional":True}]}
-            result=session.run(doc,{"threshold":"30"},root,2);self.assertEqual(result["verdict"],"PASS");self.assertEqual(result["steps"][1]["code"],"link-not-ready");self.assertEqual(result["steps"][2]["metrics"]["p50"],60);self.assertEqual(result["steps"][3]["status"],"skip")
+            result=session.run(doc,{"threshold":"30"},root,2);self.assertEqual(result["verdict"],"PASS");self.assertEqual(result["steps"][1]["code"],"not-ready");self.assertEqual(result["steps"][2]["metrics"]["p50"],60);self.assertEqual(result["steps"][3]["status"],"skip")
 
     def test_command_table_words_if_available(self):
         path=ROOT/"docs/code-map.md"

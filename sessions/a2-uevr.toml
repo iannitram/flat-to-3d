@@ -3,7 +3,7 @@ name = "a2-uevr"
 title = "A2 Uevr"
 q = "Q8"
 issues = [41]
-device = ["z13", "quest2"]
+device = ["z13", "xreal"]
 done_when = "both eyes captured apart and the picture on the fixed screen with depth (`needs-owner-device`)."
 after = ["q0", "a1-install"]
 

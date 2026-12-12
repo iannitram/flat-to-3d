@@ -1,7 +1,6 @@
-//! Locked tests for E1d: `api`'s data types, the JSON shape both faces read (docs/code-map.md,
-//! "API shape"). Key names and values here are the contract; change them only with it.
+//! Locked tests for E1d: `api`'s data types.
 
-use flat3d_inject::api::{Game, InjectResult, LinkReport, LinkState, Recipe};
+use flat3d_inject::api::{Game, InjectResult, Recipe, StatusReport};
 use serde_json::{from_value, json, to_value};
 
 fn sm2_recipe() -> flat3d_inject::recipes::Recipe {
@@ -24,12 +23,12 @@ fn a_game_has_these_keys() {
     let g = Game {
         appid: 2075800,
         name: "STAR WARS Zero Company".into(),
-        install_dir: "/home/deck/.local/share/Steam/steamapps/common/Zero Company".into(),
+        install_dir: "/opt/steam/steamapps/common/Zero Company".into(),
         status: "works-now".into(),
         has_recipe: true,
     };
     let v = json!({"appid": 2075800, "name": "STAR WARS Zero Company",
-        "install_dir": "/home/deck/.local/share/Steam/steamapps/common/Zero Company",
+        "install_dir": "/opt/steam/steamapps/common/Zero Company",
         "status": "works-now", "has_recipe": true});
     assert_eq!(to_value(&g).unwrap(), v);
     assert_eq!(from_value::<Game>(v).unwrap(), g);
@@ -47,30 +46,14 @@ fn a_recipe_copies_every_field_and_has_these_keys() {
 }
 
 #[test]
-fn link_states_are_kebab_case_strings() {
-    let pairs = [
-        (LinkState::NoHeadset, "no-headset"),
-        (LinkState::Unauthorised, "unauthorised"),
-        (LinkState::Starting, "starting"),
-        (LinkState::Ready, "ready"),
-        (LinkState::Stopped, "stopped"),
-    ];
-    for (state, text) in pairs {
-        assert_eq!(to_value(state).unwrap(), json!(text));
-        assert_eq!(from_value::<LinkState>(json!(text)).unwrap(), state);
-    }
-    assert!(from_value::<LinkState>(json!("Ready")).is_err());
-}
-
-#[test]
-fn a_link_report_has_state_and_message() {
-    let r = LinkReport {
-        state: LinkState::Ready,
-        message: "WiVRn ready over the cable".into(),
+fn a_status_report_has_glasses_and_message() {
+    let r = StatusReport {
+        glasses: "3d".into(),
+        message: "Glasses in 3D mode (3840x1080)".into(),
     };
-    let v = json!({"state": "ready", "message": "WiVRn ready over the cable"});
+    let v = json!({"glasses": "3d", "message": "Glasses in 3D mode (3840x1080)"});
     assert_eq!(to_value(&r).unwrap(), v);
-    assert_eq!(from_value::<LinkReport>(v).unwrap(), r);
+    assert_eq!(from_value::<StatusReport>(v).unwrap(), r);
 }
 
 #[test]

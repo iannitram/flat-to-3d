@@ -320,7 +320,6 @@ pub fn apply_with_profile(
             debug_cmd(&injector, &extras.exe_stem, extras.delay_s, &dir),
         )],
         unset: vec!["XR_RUNTIME_JSON".into()],
-        sidecar: None,
     };
     let applied = Applied {
         record,

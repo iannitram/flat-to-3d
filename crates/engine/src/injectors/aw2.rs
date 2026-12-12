@@ -9,7 +9,7 @@ const RENDERER_REL: &str = "drive_c/users/steamuser/AppData/Local/Remedy/AlanWak
 const MARKER: &str = ".flat3d-aw2";
 const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
-/// Apply W6 to a game folder and Heroic prefix. `proxy_source` is the built `version.dll`.
+/// Apply W6 to a game folder and Proton prefix. `proxy_source` is the built `version.dll`.
 /// A marker makes a repeated apply a no-op; the first apply's record remains the recovery point.
 pub fn apply(
     appid: u32,

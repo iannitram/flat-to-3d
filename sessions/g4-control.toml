@@ -3,7 +3,7 @@ name = "g4-control"
 title = "G4 Control"
 q = "Q11"
 issues = [46, 49]
-device = ["z13", "quest2"]
+device = ["z13", "xreal"]
 done_when = "a mission section plays at 30+ fps with depth (`needs-owner-device`).; `flat3d-inject list` shows it as works-now, and the locked test loads the file."
 after = ["q0"]
 evidence_only = [49]
@@ -12,8 +12,8 @@ evidence_only = [49]
 appid = "870780"
 
 [[trouble]]
-symptom = "link never becomes ready"
-cause = "Check service logs and headset connection."
+symptom = "glasses not in 3D mode"
+cause = "Hold the Mode button on the glasses for 2 seconds until 3840x1080 Full SBS activates."
 
 [[step]]
 id = "remove-helix"

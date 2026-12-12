@@ -19,7 +19,7 @@ if [[ -z ${CARGO_TARGET_DIR:-} ]]; then export CARGO_TARGET_DIR=$root/target; fi
 if ((ci)); then export FLAT3D_REQUIRE_HOST_TOOLS=1; fi
 
 steps=(
-  'rust fmt' 'rust clippy' 'rust clippy-xr' 'rust clippy-capture' 'rust clippy-msvc' 'rust test' 'rust lock' 'rust app-io'
+  'rust fmt' 'rust clippy' 'rust clippy-msvc' 'rust test' 'rust lock' 'rust app-io'
   'py py-compile' 'py unittest' 'py decky-py' 'py shellcheck' 'py docs' 'py fill-map' 'py scope'
   'decky decky'
 )
@@ -44,12 +44,6 @@ run_step() {
 
 step_fmt() { step_fix='cargo fmt --all'; cargo fmt --all --check; }
 step_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
-step_clippy_xr() { cargo clippy --locked -p flat3d-viewer --all-targets --features xr -- -D warnings; }
-step_clippy_capture() {
-  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libpipewire-0.3; then
-    cargo clippy --locked -p flat3d-viewer --all-targets --features xr,capture -- -D warnings
-  else step_why='pkg-config or libpipewire-0.3 is missing'; step_fix='distrobox enter craft-build -- tools/check.sh'; return 90; fi
-}
 step_clippy_msvc() {
   if rustup target list --installed | grep -qx x86_64-pc-windows-msvc; then
     cargo clippy --locked -p flat3d-uevr-inject --target x86_64-pc-windows-msvc -- -D warnings \
@@ -120,8 +114,6 @@ if [[ -z $only || $only == rust ]]; then
   if [[ -f Cargo.toml ]]; then
     run_step rust fmt step_fmt
     run_step rust clippy step_clippy
-    run_step rust clippy-xr step_clippy_xr
-    run_step rust clippy-capture step_clippy_capture
     run_step rust clippy-msvc step_clippy_msvc
     run_step rust test step_test
     run_step rust lock step_lock

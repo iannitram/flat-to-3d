@@ -306,17 +306,6 @@ fn uevr_an_existing_profile_folder_is_kept() {
 
 // --- Geo-11 ---
 
-fn viewer_exe(r: &Path) -> PathBuf {
-    let viewer = r.join("viewer");
-    put(&viewer, "");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&viewer, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    viewer
-}
-
 /// A fix with a ShaderFixes folder, a two-level nested folder and a `bin/` file, plus the
 /// Geo-11 overlay. The game already has a `bin/` folder of its own.
 fn geo11_game(r: &Path) -> (PathBuf, PathBuf, RouteSettings) {
@@ -347,7 +336,7 @@ fn geo11_apply_then_undo_leaves_no_folder_it_made() {
     let r = root("geo11");
     let (cache, game, m) = geo11_game(&r);
     let before = folders(&game);
-    let (applied, _) = geo11::apply(&cache, &game, 41, &m, &viewer_exe(&r)).unwrap();
+    let (applied, _) = geo11::apply(&cache, &game, 41, &m).unwrap();
     let mut made = applied.record.created_dirs.clone();
     made.sort();
     assert_eq!(
@@ -374,7 +363,7 @@ fn geo11_apply_then_undo_leaves_no_folder_it_made() {
 fn geo11_a_made_folder_the_game_wrote_into_is_kept_and_named() {
     let r = root("geo11-kept");
     let (cache, game, m) = geo11_game(&r);
-    let (applied, _) = geo11::apply(&cache, &game, 42, &m, &viewer_exe(&r)).unwrap();
+    let (applied, _) = geo11::apply(&cache, &game, 42, &m).unwrap();
     // The game wrote a shader cache file of its own next to ours.
     put(game.join("ShaderFixes/cache.bin"), "the game's");
     let data = r.join("data");
@@ -400,7 +389,7 @@ fn geo11_rollback_removes_the_folders_it_made() {
     put(cache.join("dir-fix/zzz.dll"), "late");
     fs::create_dir_all(game.join("zzz.dll")).unwrap();
     let before = folders(&game);
-    let err = geo11::apply(&cache, &game, 43, &m, &viewer_exe(&r)).unwrap_err();
+    let err = geo11::apply(&cache, &game, 43, &m).unwrap_err();
     assert!(err.starts_with("io: "), "{err}");
     assert_eq!(folders(&game), before);
 }

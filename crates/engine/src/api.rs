@@ -48,19 +48,9 @@ impl From<&crate::recipes::Recipe> for Recipe {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LinkState {
-    NoHeadset,
-    Unauthorised,
-    Starting,
-    Ready,
-    Stopped,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkReport {
-    pub state: LinkState,
+pub struct StatusReport {
+    pub glasses: String,
     pub message: String,
 }
 
@@ -80,24 +70,11 @@ pub struct UndoResult {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct LinkView {
-    pub state: LinkState,
-    pub label: String,
-    pub hint: String,
-    pub start: bool,
-    pub stop: bool,
-    pub health: crate::face::view::HealthView,
-    pub auto_3d: bool,
-    pub adb_source: AdbSource,
-    /// The read-only Quest Tether line, hidden when no status is available.
-    pub quest_tether: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaunchText {
     pub options: String,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollectionPlan {
     pub name: String,
@@ -105,11 +82,13 @@ pub struct CollectionPlan {
     pub add: Vec<u32>,
     pub remove: Vec<u32>,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogLines {
     pub lines: Vec<String>,
     pub text: String,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorCheck {
     pub name: String,
@@ -117,23 +96,18 @@ pub struct DoctorCheck {
     pub detail: String,
     pub fix: String,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub ok: bool,
     pub checks: Vec<DoctorCheck>,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetupReport {
     pub steps: Vec<String>,
     pub summary: String,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Toast {
-    pub title: String,
-    pub body: String,
-}
-
-pub const TOAST_TITLE: &str = "Flat to 3D";
 
 pub const ERROR_CODES: [&str; 8] = [
     "usage",
@@ -241,100 +215,9 @@ impl<T> Response<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AdbSource {
-    Running,
-    Bundled,
-    Missing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Zone {
-    Green,
-    Yellow,
-    Red,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EventKind {
-    Ready,
-    LatePlug,
-    GraceEnded,
-    AllowDebugging,
-    Warm,
-    Hot,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Health {
-    pub battery: Option<u8>,
-    pub status: String,
-    pub temp_c: Option<f64>,
-    pub zone: Zone,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LinkEvent {
-    pub seq: u64,
-    pub kind: EventKind,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LinkSnapshot {
-    pub state: LinkState,
-    pub message: String,
-    pub auto_3d: bool,
-    pub adb: String,
-    pub adb_source: AdbSource,
-    pub health: Option<Health>,
-    pub events: Vec<LinkEvent>,
-    pub updated: u64,
-    /// Quest Tether's `state` text as last read, read-only (`None` = not installed). Nothing in
-    /// the engine acts on it. Left out of the file when `None`, so old files and readers agree.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quest_tether: Option<String>,
-}
-
-impl LinkSnapshot {
-    /// The snapshot for a link service that is not running.
-    pub fn stopped(now: u64) -> LinkSnapshot {
-        LinkSnapshot {
-            state: LinkState::Stopped,
-            message: "Link service is not running.".into(),
-            auto_3d: false,
-            adb: String::new(),
-            adb_source: AdbSource::Missing,
-            health: None,
-            events: Vec::new(),
-            updated: now,
-            quest_tether: None,
-        }
-    }
-
-    /// A snapshot older than the stale limit counts as stopped; a fresh one is kept as it is.
-    pub fn effective(self, now: u64) -> LinkSnapshot {
-        if crate::state::is_stale(self.updated, now) {
-            LinkSnapshot::stopped(now)
-        } else {
-            self
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchState {
     pub appid: u32,
-    pub on: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingState {
-    pub key: String,
     pub on: bool,
 }
 
@@ -344,4 +227,5 @@ pub struct InstallReport {
     pub ran: Vec<String>,
     pub summary: String,
 }
+
 pub use crate::face::rows::GameRow;

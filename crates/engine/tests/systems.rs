@@ -18,11 +18,10 @@ match-gpu: Strix Halo | Radeon 8060S | 8060S
 desktop-session: plasma
 game-session: gamescope
 steam-install: preinstalled
-wivrn-install: flatpak io.github.wivrn.wivrn
 tool: gamescope
-known-problem: pipewire-capture
-problem-summary: Capture must use PipeWire because x11grab gives black frames.
-problem-workaround: Capture through PipeWire instead of x11grab.
+known-problem: xwayland-scaling
+problem-summary: Capture must use Xwayland because x11grab gives black frames.
+problem-workaround: Capture through Xwayland instead of x11grab.
 problem-status: worked-around
 known-problem: gamescope-vulkan-crash
 problem-summary: gamescope 3.16.30 can crash in the Radeon Vulkan driver; the cause is unknown.
@@ -63,7 +62,6 @@ fn a_profile_matches_the_detected_facts() {
     let found = find_system(&[dir], &detected).unwrap().unwrap();
     assert_eq!(found.id, "steamos-strix-halo");
     assert_eq!(found.game_session, "gamescope");
-    assert_eq!(found.wivrn_install, "flatpak io.github.wivrn.wivrn");
     assert_eq!(found.problems.len(), 2);
     assert!(found.problems.iter().any(|p| p.status == "open"));
 }
@@ -102,14 +100,12 @@ fn a_malformed_file_is_an_error_naming_the_file() {
         (
             "bad-problem.system",
             "name: Bad\nmatch-os: steamos\ndesktop-session: plasma\ngame-session: gamescope\n\
-             steam-install: preinstalled\nwivrn-install: flatpak io.github.wivrn.wivrn\n\
-             known-problem: half\nproblem-summary: only half\n",
+             steam-install: preinstalled\nknown-problem: half\nproblem-summary: only half\n",
         ),
         (
             "bad-status.system",
             "name: Bad\nmatch-os: steamos\ndesktop-session: plasma\ngame-session: gamescope\n\
-             steam-install: preinstalled\nwivrn-install: flatpak io.github.wivrn.wivrn\n\
-             known-problem: odd\nproblem-summary: odd\nproblem-workaround: none yet\n\
+             steam-install: preinstalled\nknown-problem: odd\nproblem-summary: odd\nproblem-workaround: none yet\n\
              problem-status: maybe\n",
         ),
     ];
@@ -156,18 +152,8 @@ fn the_repo_ships_a_steamos_strix_halo_profile_that_loads() {
         .expect("systems/steamos-strix-halo.system");
     assert_eq!(profile.os_id, "steamos");
     assert_eq!(profile.game_session, "gamescope");
-    assert_eq!(profile.wivrn_install, "flatpak io.github.wivrn.wivrn");
-    assert!(profile
-        .problems
-        .iter()
-        .any(|p| p.id == "virtual-display-headless"));
-    assert!(profile.problems.iter().any(|p| p.id == "pipewire-capture"));
     assert!(profile
         .problems
         .iter()
         .any(|p| p.id == "gamescope-vulkan-crash" && p.is_open()));
-    assert!(profile
-        .problems
-        .iter()
-        .any(|p| p.id == "lsfg-vk-getinstanceprocaddr" && p.is_open()));
 }

@@ -235,7 +235,6 @@ fn env_is_exactly_the_debug_cmd() {
         )
     );
     assert_eq!(env.unset, ["XR_RUNTIME_JSON"]);
-    assert_eq!(env.sidecar, None);
     assert_eq!(applied.env, env.env);
     let value = &env.env[0].1;
     assert!(value.find("openxr_loader.dll").unwrap() < value.find("UEVRBackend.dll").unwrap());

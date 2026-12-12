@@ -1,12 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALLOWLIST: &[(&str, &str)] = &[
-    ("bin/flat3d-run.rs", "WP-31"),
-    ("cli/link.rs", "WP-08"),
-    ("link/adb.rs", "follow-up"),
-    ("watch/service.rs", "follow-up"),
-];
+const ALLOWLIST: &[(&str, &str)] = &[("bin/flat3d-run.rs", "WP-31"), ("cli/system.rs", "WP-08")];
 
 fn rust_files(dir: &Path, root: &Path, files: &mut Vec<(String, String)>) {
     for item in fs::read_dir(dir).unwrap() {

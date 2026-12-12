@@ -5,7 +5,7 @@ q = "Q9"
 issues = [43, 52]
 device = ["z13"]
 needs = ["WP-16"]
-done_when = "an SBS capture with visible depth from Control (`Control_DX11.exe`) under Proton (`needs-owner-device`).; tests on a fake game folder assert the files, the env returned, viewer start and a clean undo; on the device it sets up Control (`Control_DX11.exe`) the way #43 found works (`needs-owner-device`)."
+done_when = "an SBS capture with visible depth from Control (`Control_DX11.exe`) under Proton (`needs-owner-device`).; tests on a fake game folder assert the files, the env returned and a clean undo; on the device it sets up Control (`Control_DX11.exe`) the way #43 found works (`needs-owner-device`)."
 after = ["q0"]
 
 [[step]]

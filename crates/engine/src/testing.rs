@@ -1,6 +1,6 @@
 //! Test helpers shared by the engine's integration tests.
 
-use crate::exec::{CommandOutput, CommandRunner, LinkRunner};
+use crate::exec::{CommandOutput, CommandRunner};
 use std::collections::VecDeque;
 
 struct Reply {
@@ -82,17 +82,5 @@ impl CommandRunner for FakeRunner {
     fn run(&mut self, argv: &[String]) -> CommandOutput {
         self.ran.push(argv.to_vec());
         self.take(argv)
-    }
-}
-
-impl LinkRunner for FakeRunner {
-    fn run(&mut self, argv: &[String]) -> Result<String, String> {
-        self.ran.push(argv.to_vec());
-        let output = self.take(argv);
-        if output.success {
-            Ok(output.stdout)
-        } else {
-            Err(output.stderr)
-        }
     }
 }

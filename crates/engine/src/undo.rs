@@ -446,21 +446,6 @@ pub fn undo_game_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoResult, Ap
                 }
                 Err(e) => return Err(io_error("cannot remove", &file, &e)),
             },
-            UndoAction::RestoreFile {
-                backup,
-                path: target,
-            } if matches!(key, StoreKey::Epic(_)) => {
-                // Heroic configs go back through the atomic write; the backup goes only after it.
-                match crate::heroic_wrapper::undo(&target, &backup) {
-                    Ok(true) => restored.push(format!(
-                        "restored {} from {}",
-                        target.display(),
-                        backup.display()
-                    )),
-                    Ok(false) => restored.push(format!("already restored {}", target.display())),
-                    Err(e) => return Err(io_error("cannot restore", &target, &e)),
-                }
-            }
             UndoAction::RestoreFile { backup, path } => match fs::copy(&backup, &path) {
                 Ok(_) => {
                     fs::remove_file(&backup).map_err(|e| io_error("cannot remove", &backup, &e))?;

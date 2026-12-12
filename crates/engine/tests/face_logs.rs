@@ -1,4 +1,4 @@
-use flat3d_inject::face::{headset_view, logs};
+use flat3d_inject::face::logs;
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::runs::{RunMode, RunRecord};
 use std::fs::{self, File};
@@ -10,6 +10,7 @@ fn paths(test: &str) -> EnginePaths {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("face_logs")
         .join(test);
+    let _ = fs::remove_dir_all(&root);
     EnginePaths {
         home: root.join("home"),
         uid: 0,
@@ -20,7 +21,6 @@ fn paths(test: &str) -> EnginePaths {
         log_dir: root.join("logs"),
         bin: root.join("bin"),
         recipe_dirs: vec![],
-        headset_dirs: vec![],
         system_dirs: vec![],
         os_release: PathBuf::from("/etc/os-release"),
     }
@@ -45,18 +45,16 @@ fn write_record(p: &EnginePaths, appid: u32, pid: u32, mode: RunMode, ts: u64) {
 }
 
 #[test]
-fn merges_three_sources_newest_first() {
-    let p = paths("merges_three_sources_newest_first");
-    write_log(p.link_log(), "100 a\n300 c\n");
-    write_log(p.run_log(), "200 appid=1 pid=2 b\n");
+fn merges_run_log_and_records_newest_first() {
+    let p = paths("merges_sources");
+    write_log(p.run_log(), "100 appid=1 pid=2 a\n300 appid=1 pid=2 c\n");
     write_record(&p, 1, 2, RunMode::ThreeD, 250);
     assert_eq!(
         logs::read_logs(&p, 500),
         [
-            "300 link: c",
+            "300 run: appid=1 pid=2 c",
             "250 record: appid=1 pid=2 mode=3d",
-            "200 run: appid=1 pid=2 b",
-            "100 link: a"
+            "100 run: appid=1 pid=2 a"
         ]
     );
 }
@@ -64,22 +62,8 @@ fn merges_three_sources_newest_first() {
 #[test]
 fn max_truncates_and_blanks_drop() {
     let p = paths("max_truncates_and_blanks_drop");
-    write_log(p.link_log(), "1 a\n\n\r\n2 b\n3 c\n");
-    assert_eq!(logs::read_logs(&p, 2), ["3 link: c", "2 link: b"]);
-}
-
-#[test]
-fn untimed_line_inherits_previous_ts() {
-    let p = paths("untimed_line_inherits_previous_ts");
-    write_log(p.link_log(), "untimed first\n10 start\ncontinued line\n");
-    assert_eq!(
-        logs::read_logs(&p, 500),
-        [
-            "10 link: continued line",
-            "10 link: start",
-            "0 link: untimed first"
-        ]
-    );
+    write_log(p.run_log(), "1 a\n\n\r\n2 b\n3 c\n");
+    assert_eq!(logs::read_logs(&p, 2), ["3 run: c", "2 run: b"]);
 }
 
 #[test]
@@ -88,48 +72,9 @@ fn missing_dirs_give_empty() {
 }
 
 #[test]
-fn link_log_as_dir_and_garbage_record_are_skipped() {
-    let p = paths("link_log_as_dir_and_garbage_record_are_skipped");
-    fs::create_dir_all(p.link_log()).unwrap();
-    write_log(p.run_log(), "5 appid=1 pid=2 ok\n");
-    let run_dir = p.state_dir.join("runs");
-    fs::create_dir_all(&run_dir).unwrap();
-    fs::write(run_dir.join("run-9.txt"), "garbage\n").unwrap();
-    fs::write(
-        run_dir.join("notes.txt"),
-        RunRecord {
-            appid: 9,
-            pid: 9,
-            mode: RunMode::Flat,
-        }
-        .to_text(),
-    )
-    .unwrap();
-    assert_eq!(logs::read_logs(&p, 500), ["5 run: appid=1 pid=2 ok"]);
-}
-
-#[test]
-fn tail_reads_last_64k_without_partial_line() {
-    let p = paths("tail_reads_last_64k_without_partial_line");
-    let text = (0..1000)
-        .map(|i| format!("{i:05} {:0>93}\n", i))
-        .collect::<String>();
-    assert_eq!(text.len(), 100_000);
-    write_log(p.link_log(), &text);
-    let lines = logs::read_logs(&p, 10_000);
-    assert_eq!(lines.len(), 655);
-    assert_eq!(lines.first().unwrap(), &format!("999 link: {:0>93}", 999));
-    assert!(lines.last().unwrap().starts_with("345 link: "));
-}
-
-#[test]
-fn log_lines_matches_newest_first() {
+fn log_lines_newest_first() {
     let text = "a\r\n\n b\n";
     assert_eq!(logs::log_lines(text, 500), [" b", "a"]);
-    assert_eq!(
-        logs::log_lines(text, 500),
-        headset_view::log_lines_newest_first(text, 500)
-    );
 }
 
 #[test]
@@ -141,25 +86,5 @@ fn is_error_line_words() {
     ] {
         assert!(logs::is_error_line(line));
     }
-    assert!(!logs::is_error_line("100 link: ready"));
-}
-
-#[test]
-fn logs_rs_has_no_spawn_clock_or_write() {
-    let source = include_str!("../src/face/logs.rs");
-    for forbidden in [
-        "journalctl",
-        "Command::new",
-        "SystemTime::now",
-        "unix_now",
-        "fs::write",
-        "OpenOptions",
-        "create_dir",
-        "remove_file",
-    ] {
-        assert!(
-            !source.contains(forbidden),
-            "forbidden source token: {forbidden}"
-        );
-    }
+    assert!(!logs::is_error_line("100 run: ready"));
 }

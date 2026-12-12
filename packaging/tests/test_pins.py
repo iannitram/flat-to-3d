@@ -53,7 +53,7 @@ class PinTests(unittest.TestCase):
             lines.append(f"t.md5: {md5}")
         if pinned is not None:
             lines.append(f"t.pinned: {pinned}")
-        lines.extend(["manual.fetch: manual", "manual.page: https://example.test/page", "manual.license: test", "crate.ashpd: 0.13.13"])
+        lines.extend(["manual.fetch: manual", "manual.page: https://example.test/page", "manual.license: test"])
         self.pins.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
     def run_pin(self, *args, env=None):
@@ -71,9 +71,9 @@ class PinTests(unittest.TestCase):
 
     def test_real_pin_schema_and_required_keys(self):
         table = parse(ROOT / "packaging" / "pins")
-        required = {"uevr": "auto", "android-tools": "auto", "appimagetool": "auto",
+        required = {"uevr": "auto", "appimagetool": "auto",
                     "appimage-runtime": "auto", "geo11": "auto", "lana-fix": "auto", "control-fix": "auto",
-                    "ac7-profile": "auto", "wivrn-apk": "auto", "ac7-prereqs": "manual"}
+                    "ac7-profile": "auto", "ac7-prereqs": "manual"}
         for key, fetch in required.items():
             self.assertEqual(table[key]["fetch"], fetch)
         for key, row in table.items():

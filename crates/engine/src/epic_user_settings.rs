@@ -12,7 +12,6 @@
 
 use crate::api::{ApiError, UndoResult};
 use crate::injectors::{Route, RouteEnv};
-use crate::link::WivrnDirs;
 use crate::paths::EnginePaths;
 use crate::recipes::StoreKey;
 use crate::undo::{Replaced, UndoRecord};
@@ -61,6 +60,21 @@ pub enum Applied {
 
 /// Refuse an exe name that is not a plain file name made of safe characters. The name goes
 /// inside a Python string literal, so quotes, backslashes and control characters are refused.
+pub fn check_app_name(app_name: &str) -> Result<(), ApiError> {
+    let ok = !app_name.is_empty()
+        && app_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            "refused",
+            &format!("bad Epic app name: {app_name:?}"),
+        ))
+    }
+}
+
 pub fn check_exe(exe: &str) -> Result<(), ApiError> {
     let plain = !exe.is_empty()
         && !exe.starts_with('.')
@@ -80,23 +94,12 @@ pub fn check_exe(exe: &str) -> Result<(), ApiError> {
 /// The 3D launch environment the Steam wrapper sets for `route`, built by the same function
 /// (`wrapper::exec_spec_with`) from the same inputs: the injector env `ensure_applied` returned,
 /// the `detect_server` folders and the inherited `PRESSURE_VESSEL_FILESYSTEMS_RW`.
-pub fn three_d_env(
-    route: Route,
-    injector: &RouteEnv,
-    wivrn: &WivrnDirs,
-    existing_fs_rw: Option<&str>,
-) -> RouteEnv {
-    let spec = crate::wrapper::exec_spec_with(
-        &crate::wrapper::Plan::ThreeD { route },
-        &[],
-        injector,
-        wivrn,
-        existing_fs_rw,
-    );
+pub fn three_d_env(route: Route, injector: &RouteEnv) -> RouteEnv {
+    let spec =
+        crate::wrapper::exec_spec_with(&crate::wrapper::Plan::ThreeD { route }, &[], injector);
     RouteEnv {
         env: spec.env,
         unset: spec.unset,
-        sidecar: spec.sidecar,
     }
 }
 
@@ -246,7 +249,7 @@ fn read_file(file: &Path) -> Result<Option<(Vec<u8>, String)>, ApiError> {
     }
 }
 
-/// Whether `record` is a `user_settings.py` record (and not, say, a Heroic config one).
+/// Whether `record` is a `user_settings.py` record (and not, say, a external launcher config one).
 fn is_ours(record: &UndoRecord, file: &Path) -> bool {
     record.replaced.iter().any(|r| r.path == file) || record.created.iter().any(|p| p == file)
 }
@@ -301,12 +304,12 @@ pub fn apply(
     exe: &str,
     env: &RouteEnv,
 ) -> Result<Applied, ApiError> {
-    crate::heroic_wrapper::check_app_name(app_name)?;
+    check_app_name(app_name)?;
     check_exe(exe)?;
-    if !env.unset.is_empty() || env.sidecar.is_some() {
+    if !env.unset.is_empty() {
         return Err(ApiError::new(
             "not-built",
-            "this route unsets variables or starts a sidecar, which user_settings.py cannot do",
+            "this route unsets variables, which user_settings.py cannot do (WP-31)",
         ));
     }
     let file = user_settings_path(&paths.home);
@@ -443,9 +446,9 @@ pub fn apply(
 /// Undo an Epic game's change from its undo record. For a `user_settings.py` record only this
 /// game's block is removed; when it was the last of our blocks, the file goes back to its
 /// original bytes, or is deleted with the folders we made. A record for another change (a
-/// Heroic config) is undone the usual way.
+/// external launcher config) is undone the usual way.
 pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError> {
-    crate::heroic_wrapper::check_app_name(app_name)?;
+    check_app_name(app_name)?;
     let key = StoreKey::Epic(app_name.to_string());
     let record = crate::undo::read_record_keyed(&paths.data, &key)?;
     let file = user_settings_path(&paths.home);

@@ -1,9 +1,11 @@
-//! The log lines both faces show. docs/code-map.md, API shape, LogLines.
+//! The log lines both faces show.
+
 use crate::paths::EnginePaths;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::time::UNIX_EPOCH;
 
+pub const DEFAULT_LOG_LINES: usize = 500;
 const TAIL_BYTES: u64 = 64 * 1024;
 const ERROR_WORDS: [&str; 6] = [
     "error",
@@ -15,18 +17,27 @@ const ERROR_WORDS: [&str; 6] = [
 ];
 
 /// Pure: newest first, carriage returns stripped, blank lines dropped, truncated to `max`.
-/// Kept lines are not trimmed.
 pub fn log_lines(text: &str, max: usize) -> Vec<String> {
-    crate::face::headset_view::log_lines_newest_first(text, max)
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(max)
+        .map(str::to_string)
+        .collect()
 }
 
-/// Read the two XDG state log files and run records under the runtime `state_dir/runs` directory.
-/// Returns the merged lines newest first, without changing either directory.
+/// Join visible log lines with newlines for clipboard copy.
+pub fn log_copy_text(lines: &[String]) -> String {
+    lines.join("\n")
+}
+
+/// Read `run.log` and active run records under `state_dir/runs`, returning merged lines newest first.
 pub fn read_logs(p: &EnginePaths, max: usize) -> Vec<String> {
     let mut entries: Vec<(u64, usize, String)> = Vec::new();
     let mut seq = 0usize;
 
-    for (path, tag) in [(p.link_log(), "link"), (p.run_log(), "run")] {
+    for (path, tag) in [(p.run_log(), "run")] {
         let Ok(mut file) = File::open(path) else {
             continue;
         };

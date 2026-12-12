@@ -1,7 +1,6 @@
-//! Locked tests for E1e: `api`'s error and response envelope, the one JSON object every
-//! `--json` command prints (docs/code-map.md, "API shape"). Keys here are the contract.
+//! Locked tests for E1e: `api`'s error and response envelope.
 
-use flat3d_inject::api::{ApiError, Game, LinkReport, LinkState, Response, ERROR_CODES};
+use flat3d_inject::api::{ApiError, Game, Response, StatusReport, ERROR_CODES};
 use flat3d_inject::NotBuilt;
 use serde_json::{from_value, json, to_value};
 
@@ -24,25 +23,25 @@ fn api_error_new_and_its_keys() {
 
 #[test]
 fn not_built_becomes_the_not_built_code() {
-    let e = ApiError::from(NotBuilt("link::start_3d"));
+    let e = ApiError::from(NotBuilt("injectors::port"));
     assert_eq!(
         e,
-        ApiError::new("not-built", "not built yet: link::start_3d")
+        ApiError::new("not-built", "not built yet: injectors::port")
     );
 }
 
 #[test]
 fn a_success_response_has_ok_command_and_data_and_no_error_key() {
     let resp = Response::success(
-        "start-3d",
-        LinkReport {
-            state: LinkState::Ready,
+        "status",
+        StatusReport {
+            glasses: "3d".into(),
             message: "m".into(),
         },
     );
-    let v = json!({"ok": true, "command": "start-3d", "data": {"state": "ready", "message": "m"}});
+    let v = json!({"ok": true, "command": "status", "data": {"glasses": "3d", "message": "m"}});
     assert_eq!(to_value(&resp).unwrap(), v);
-    assert_eq!(from_value::<Response<LinkReport>>(v).unwrap(), resp);
+    assert_eq!(from_value::<Response<StatusReport>>(v).unwrap(), resp);
 }
 
 #[test]
