@@ -1,9 +1,33 @@
-//! System profiles: shipped data for an OS and machine setup (#412).
+//! Shipped OS and hardware platform profiles (`systems/*.system`) and host environment matcher
+//! (`flat3d-inject doctor`).
 //!
-//! One file per platform under `systems/`, in the same `key: value` syntax as the recipes.
-//! Each profile gives its match rules, sessions, installs, required tools and known problems.
-//! The health check names the matched profile and lists its known problems; an open problem is
-//! information, never a failure.
+//! # Architectural Role
+//! Different Linux handhelds and SteamOS releases exhibit known compositor, Mesa/RADV, or display
+//! connector quirks (for example AMD Strix Halo APU characteristics on SteamOS `gamescope` vs KDE
+//! `plasma`). Rather than hardcoding hardware quirks in Rust, the repository ships declarative
+//! `systems/<id>.system` files (installed to `~/.local/share/flat3d/systems/` and optionally
+//! shadowed by `$FLAT3D_SRC_DIR/systems/`).
+//!
+//! During `flat3d-inject doctor` (and Desktop Mode's **Setup** health screen):
+//! 1. [`detect`] reads `/etc/os-release` (or `$FLAT3D_OS_RELEASE` in tests) for `ID` and
+//!    `VERSION_ID` and probes the GPU renderer name via [`crate::exec::CommandRunner`] (`lspci`,
+//!    `glxinfo`, or `vulkaninfo`).
+//! 2. [`find_system`] loads and validates `*.system` files across [`crate::paths::EnginePaths::system_dirs`]
+//!    and returns the first profile for which [`matches()`] succeeds.
+//! 3. `doctor` appends advisory [`crate::api::DoctorCheck`] lines (`ok: true`) naming the matched
+//!    platform and each [`KnownProblem`]—so open driver/OS caveats inform the user with workarounds
+//!    without turning a properly configured machine's health report red (`ok: false`).
+//!
+//! # On-Disk `.system` Grammar
+//! Uses the same `key: value` line syntax as `.recipe` files (`#` comments, optional surrounding
+//! `"..."` quotes):
+//! - Required single-valued keys: `name`, `match-os`, `desktop-session`, `game-session`,
+//!   `steam-install`.
+//! - Optional match keys: `match-version` (`>=3.0`, `3.0..3.7`, etc.) and `match-gpu` (`|`-separated
+//!   GPU family substrings such as `Strix Halo | Radeon 8060S`).
+//! - Repeatable `tool:` lines naming expected host utilities.
+//! - Repeatable `known-problem: <id>` blocks followed by `problem-summary:`,
+//!   `problem-workaround:`, and `problem-status:` (`open` or `worked-around`).
 
 use crate::exec::CommandRunner;
 use crate::fsx;
@@ -11,13 +35,18 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The file extension of one system profile.
+/// File extension (`"system"`) identifying platform profile files inside `systems/`.
 pub const EXTENSION: &str = "system";
-/// The os-release file read when nothing overrides it.
+
+/// Default host OS identification file (`"/etc/os-release"`) read when `$FLAT3D_OS_RELEASE` is not
+/// set in the environment.
 pub const OS_RELEASE: &str = "/etc/os-release";
-/// Allowed `problem-status` values.
+
+/// Exhaustive allowlist of `problem-status` values inside a `known-problem` block.
 pub const PROBLEM_STATUSES: [&str; 2] = ["open", "worked-around"];
-/// The single-valued keys a profile may give, other than the problem fields.
+
+/// Recognized top-level keys (excluding `known-problem` and [`PROBLEM_KEYS`]) permitted in a
+/// `.system` file; all except `"tool"` may appear at most once.
 pub const KEYS: [&str; 8] = [
     "name",
     "match-os",
@@ -28,85 +57,96 @@ pub const KEYS: [&str; 8] = [
     "steam-install",
     "tool",
 ];
-/// The keys one known-problem block gives, after its `known-problem` id line.
+
+/// Mandatory sub-keys required inside every `known-problem: <id>` block.
 pub const PROBLEM_KEYS: [&str; 3] = ["problem-summary", "problem-workaround", "problem-status"];
 
-/// One known problem, in plain words.
+/// Advisory OS/driver/compositor issue documented inside a [`SystemProfile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownProblem {
-    /// A short id, used in the health check's line name.
+    /// Kebab-case identifier (`[a-z0-9-]+`) used to form `doctor` check names
+    /// (`"known-problem:<id>"`).
     pub id: String,
-    /// A plain summary of what goes wrong.
+    /// Concise plain-language description of the symptom (`problem-summary:`).
     pub summary: String,
-    /// What to do about it; `none yet` when there is no workaround.
+    /// Actionable mitigation or `"none yet"` when awaiting an upstream fix (`problem-workaround:`).
     pub workaround: String,
-    /// `open` or `worked-around`.
+    /// Lifecycle state from [`PROBLEM_STATUSES`] (`"open"` or `"worked-around"`).
     pub status: String,
 }
 
 impl KnownProblem {
+    /// Returns `true` when `self.status == "open"` (not yet mitigated by an automatic workaround).
     pub fn is_open(&self) -> bool {
         self.status == "open"
     }
 }
 
-/// One shipped platform profile.
+/// Validated platform profile loaded from a `systems/<id>.system` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemProfile {
-    /// The file stem; set by [`load_systems`].
+    /// Kebab-case profile identifier derived from the `<id>.system` file stem by [`load_systems`]
+    /// (empty prior to directory loading in standalone [`parse_system`] calls).
     pub id: String,
+    /// Human-readable platform display name (`name:`, e.g. `"SteamOS on Strix Halo"`).
     pub name: String,
-    /// `match-os`: the os-release `ID`, compared without case.
+    /// Expected `/etc/os-release` `ID` matched case-insensitively (`match-os:`, e.g. `"steamos"`).
     pub os_id: String,
-    /// `match-version`: an optional range, e.g. `>=3.0` or `3.0..3.7`.
+    /// Optional OS version constraint (`match-version:`, e.g. `">=3.5"` or `"3.0..3.7"`).
     pub version_range: Option<String>,
-    /// `match-gpu`: family names, any one of which matches the detected GPU.
+    /// Optional `|`-separated GPU family substrings (`match-gpu:`); when non-empty, at least one
+    /// normalized substring must appear in the host's detected GPU name.
     pub gpu_families: Vec<String>,
-    /// `desktop-session`, e.g. `plasma`.
+    /// Expected Desktop Mode compositor/session (`desktop-session:`, e.g. `"plasma"`).
     pub desktop_session: String,
-    /// `game-session`, e.g. `gamescope`.
+    /// Expected Game Mode compositor/session (`game-session:`, e.g. `"gamescope"`).
     pub game_session: String,
-    /// `steam-install`: `preinstalled`, `flatpak <id>` or the like.
+    /// Expected Steam packaging layout (`steam-install:`, e.g. `"preinstalled"`).
     pub steam_install: String,
-    /// Every `tool` line, in file order.
+    /// Ordered list of host tools declared via `tool:` lines.
     pub tools: Vec<String>,
-    /// Every `known-problem` block, in file order.
+    /// Ordered list of advisory `known-problem` blocks declared in the profile.
     pub problems: Vec<KnownProblem>,
 }
 
-/// The facts detection reads, and the only input to [`matches`].
+/// Host OS and GPU identity facts gathered by [`detect`] (or constructed directly as test fixtures)
+/// and evaluated purely by [`matches()`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemFacts {
-    /// os-release `ID`, lower case; empty when it could not be read.
+    /// Lowercased `ID` from `/etc/os-release` (empty string when `os-release` is missing or lacks
+    /// `ID=`).
     pub os_id: String,
-    /// os-release `VERSION_ID`, when present.
+    /// Optional `VERSION_ID` from `/etc/os-release`.
     pub os_version: Option<String>,
-    /// The GPU's name as the driver or PCI bus reports it.
+    /// Optional GPU model string reported by `lspci -nn`, `glxinfo -B`, or `vulkaninfo --summary`.
     pub gpu: Option<String>,
 }
 
-/// Why a system file did not parse or load.
+/// Structured syntax, schema, filename, or I/O error raised when parsing or loading `.system`
+/// files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemError {
-    /// A line with no `:`.
+    /// Non-empty, non-comment line missing a `:` separator (`line` is 1-based).
     BadLine { line: usize, text: String },
-    /// A key given twice; `line` is the second one.
+    /// Single-valued key repeated within the profile or within the same `known-problem` block.
     DuplicateKey { key: String, line: usize },
-    /// A key the format does not know.
+    /// Key not in [`KEYS`], `"known-problem"`, or [`PROBLEM_KEYS`].
     UnknownKey { key: String, line: usize },
-    /// A required key that never appeared.
+    /// Required top-level key omitted from the profile.
     MissingKey(String),
-    /// A known-problem block missing one of its fields.
+    /// A `known-problem` block ended without specifying a non-empty `problem-summary`,
+    /// `problem-workaround`, or `problem-status`.
     MissingProblemField { id: String, key: String },
-    /// Two known-problem blocks with one id.
+    /// Two `known-problem` blocks in the same profile shared the same `id`.
     DuplicateProblem(String),
-    /// A value the key does not allow.
+    /// Key carried an empty or syntactically invalid value (such as a malformed `match-version` or
+    /// orphaned `problem-*` line outside any `known-problem` block).
     BadValue { key: String, value: String },
-    /// A file whose name is not `<id>.system`.
+    /// Filename did not match `<kebab-id>.system`.
     BadFileName(String),
-    /// A file could not be read.
+    /// Directory or file read error naming the offending path.
     Io { path: String, message: String },
-    /// A file's own error; `file` is the file name only.
+    /// Per-file [`SystemError`] annotated with the `.system` basename (`file`).
     InFile {
         file: String,
         error: Box<SystemError>,
@@ -114,6 +154,7 @@ pub enum SystemError {
 }
 
 impl std::fmt::Display for SystemError {
+    /// Formats human-readable diagnostics for `doctor` checks and repository lint tests.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SystemError::BadLine { line, text } => {
@@ -138,6 +179,8 @@ impl std::fmt::Display for SystemError {
 
 impl std::error::Error for SystemError {}
 
+/// Trims surrounding whitespace and strips at most one outer pair of ASCII double quotes `"..."`
+/// (shared across `.system` values and `/etc/os-release` `KEY="VALUE"` assignments).
 fn unquote(value: &str) -> &str {
     let value = value.trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
@@ -147,6 +190,8 @@ fn unquote(value: &str) -> &str {
     }
 }
 
+/// Checks whether `text` is a valid kebab-case identifier (non-empty `[a-z0-9-]+`), used for
+/// `<id>.system` file stems and `known-problem: <id>` slugs.
 fn is_id(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -154,12 +199,16 @@ fn is_id(text: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Removes and returns a mandatory key from `values`, mapping absence to
+/// [`SystemError::MissingKey`].
 fn take(values: &mut BTreeMap<String, String>, key: &str) -> Result<String, SystemError> {
     values
         .remove(key)
         .ok_or_else(|| SystemError::MissingKey(key.to_string()))
 }
 
+/// Validates an `/etc/os-release` `ID` token (`[a-z0-9_.-]+`, per the freedesktop `os-release(5)`
+/// specification).
 fn is_os_id(text: &str) -> bool {
     !text.is_empty()
         && text.bytes().all(|b| {
@@ -167,7 +216,13 @@ fn is_os_id(text: &str) -> bool {
         })
 }
 
-/// Parse one system file's `key: value` text. Values are checked by [`check_system`].
+/// Parses a `.system` file's `key: value` lines and stateful `known-problem` blocks into a
+/// [`SystemProfile`].
+///
+/// Structural rules (unknown keys, duplicate single-valued keys, orphaned `problem-*` lines outside
+/// a `known-problem` block, duplicate problem IDs, and missing problem fields) are enforced during
+/// parsing; call [`check_system`] next to validate value domains (`match-os`, `match-version`,
+/// `problem-status`, non-empty strings).
 pub fn parse_system(text: &str) -> Result<SystemProfile, SystemError> {
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut tools: Vec<String> = Vec::new();
@@ -288,7 +343,9 @@ pub fn parse_system(text: &str) -> Result<SystemProfile, SystemError> {
     Ok(profile)
 }
 
-/// Check a parsed profile's values; reports the first bad key.
+/// Validates domain constraints on a parsed [`SystemProfile`] (non-empty strings, `os-release` ID
+/// syntax, `match-version` range grammar, unique `known-problem` IDs, and allowed
+/// [`PROBLEM_STATUSES`]).
 pub fn check_system(profile: &SystemProfile) -> Result<(), SystemError> {
     let bad = |key: &str, value: &str| SystemError::BadValue {
         key: key.to_string(),
@@ -335,8 +392,11 @@ pub fn check_system(profile: &SystemProfile) -> Result<(), SystemError> {
     Ok(())
 }
 
-/// Every `<id>.system` file under `folder`, parsed and checked, keyed by id.
-/// Other files are ignored. A file's own error comes back as [`SystemError::InFile`] naming it.
+/// Loads, parses, and validates every `<id>.system` file in `folder`, returning profiles keyed in
+/// sorted `BTreeMap` order by `<id>`.
+///
+/// Non-`.system` files (such as `systems/README.md`) are ignored; per-file syntax or validation
+/// errors are wrapped in [`SystemError::InFile`] naming the offending filename.
 pub fn load_systems(folder: &Path) -> Result<BTreeMap<String, SystemProfile>, SystemError> {
     let entries = std::fs::read_dir(folder).map_err(|e| SystemError::Io {
         path: folder.display().to_string(),
@@ -379,8 +439,12 @@ pub fn load_systems(folder: &Path) -> Result<BTreeMap<String, SystemProfile>, Sy
     Ok(profiles)
 }
 
-/// Load each folder in order and return the first profile that matches. A missing folder is
-/// skipped; a malformed file is an error naming the file. `None` means unknown system.
+/// Searches `dirs` in priority order (`$FLAT3D_SRC_DIR/systems`, then `~/.local/share/flat3d/systems`)
+/// and returns the first [`SystemProfile`] matching `facts`, or `Ok(None)` on unrecognised hardware.
+///
+/// Non-existent directories are skipped cleanly (`!dir.exists()`), whereas malformed `.system`
+/// files inside an existing directory return `Err` immediately so broken shipped profiles are
+/// caught by `doctor` and CI.
 pub fn find_system(
     dirs: &[PathBuf],
     facts: &SystemFacts,
@@ -400,7 +464,14 @@ pub fn find_system(
     Ok(None)
 }
 
-/// Whether a profile's match rules accept the detected facts. Pure, so tests supply fixtures.
+/// Pure predicate testing whether `facts` satisfy `profile`'s `match-os`, optional `match-version`,
+/// and optional `match-gpu` rules.
+///
+/// - Requires a non-empty `facts.os_id` matching `profile.os_id` case-insensitively.
+/// - If `profile.version_range` is `Some`, requires `facts.os_version` to be present and satisfy
+///   [`version_in_range`].
+/// - If `profile.gpu_families` is non-empty, requires `facts.gpu` to be present and contain at
+///   least one family name after punctuation/case normalization (`normalise_gpu`).
 pub fn matches(profile: &SystemProfile, facts: &SystemFacts) -> bool {
     if facts.os_id.trim().is_empty() {
         return false;
@@ -432,6 +503,9 @@ pub fn matches(profile: &SystemProfile, facts: &SystemFacts) -> bool {
     true
 }
 
+/// Lowercases `text`, replaces `_`, `-`, and `/` separators with spaces, and collapses runs of
+/// whitespace so `"Radeon-8060S"` and `"Radeon 8050S/8060S"` normalize consistently for substring
+/// matching.
 fn normalise_gpu(text: &str) -> String {
     text.to_ascii_lowercase()
         .replace(['_', '-', '/'], " ")
@@ -440,8 +514,13 @@ fn normalise_gpu(text: &str) -> String {
         .join(" ")
 }
 
-/// Whether `version` falls inside `range`. A bare value or `=x` means equal; `a..b` is
-/// inclusive at both ends, and either end may be left out.
+/// Evaluates whether dotted numeric `version` satisfies `range`.
+///
+/// # Supported Range Forms & Prefix-Truncation Semantics
+/// - Inclusive double-dot intervals: `a..b`, `a..`, or `..b`.
+/// - Comparison operators: `>=x`, `<=x`, `>x`, `<x`, `=x`, or bare `x` (treated as `=x`).
+/// - Upper bounds (`..b`, `<=x`, and `=x`) compare via `cmp_truncated` to the granularity of the
+///   bound so patch releases like `"3.7.13"` still count as inside `"3.0..3.7"` or `"=3.7"`.
 pub fn version_in_range(version: &str, range: &str) -> bool {
     let Some(current) = parse_version(version) else {
         return false;
@@ -485,7 +564,8 @@ pub fn version_in_range(version: &str, range: &str) -> bool {
     }
 }
 
-/// Whether `range` is a shape [`version_in_range`] can use.
+/// Checks whether `range` is a syntactically valid `match-version` expression accepted by
+/// [`version_in_range`] (rejecting bare `".."` with both bounds empty or non-numeric targets).
 pub fn valid_version_range(range: &str) -> bool {
     let range = range.trim();
     if let Some((lower, upper)) = range.split_once("..") {
@@ -501,6 +581,9 @@ pub fn valid_version_range(range: &str) -> bool {
     parse_version(range).is_some()
 }
 
+/// Parses a dotted version string (such as `"3.6.19"` or `"3.7-rc1"`) into numeric `u32`
+/// components, stripping non-digit suffixes on each segment while requiring every dot-separated
+/// segment to start with at least one ASCII digit.
 fn parse_version(text: &str) -> Option<Vec<u32>> {
     let text = text.trim();
     if text.is_empty() {
@@ -517,13 +600,15 @@ fn parse_version(text: &str) -> Option<Vec<u32>> {
     Some(parts)
 }
 
-/// Compare `version` with `bound` using only the components `bound` names, so `3.7.13` is
-/// equal to `3.7` for `<=`, `=` and the upper end of a range.
+/// Compares `version` against `bound` using at most `bound.len()` leading components so `"3.7.13"`
+/// compares `Ordering::Equal` against `"3.7"` for `=`, `<=`, and inclusive `a..b` upper bounds.
 fn cmp_truncated(version: &[u32], bound: &[u32]) -> Ordering {
     let version = &version[..version.len().min(bound.len())];
     cmp_versions(version, bound)
 }
 
+/// Lexicographically compares two parsed version vectors, padding shorter vectors with trailing
+/// `0` components (`3.7` == `3.7.0`).
 fn cmp_versions(left: &[u32], right: &[u32]) -> Ordering {
     let len = left.len().max(right.len());
     for index in 0..len {
@@ -537,8 +622,11 @@ fn cmp_versions(left: &[u32], right: &[u32]) -> Ordering {
     Ordering::Equal
 }
 
-/// Read the facts doctor matches on: os-release through the file helper, the GPU name through the
-/// command seam. Tests point the first at a fixture and answer the second with a fake runner.
+/// Gathers [`SystemFacts`] from the host by reading `os_release` via [`fsx::read_opt`] and probing
+/// GPU identity through `runner`.
+///
+/// Missing `os_release` files or missing GPU utilities degrade gracefully to empty/`None` fields
+/// rather than failing `doctor`.
 pub fn detect(os_release: &Path, runner: &mut dyn CommandRunner) -> SystemFacts {
     let text = fsx::read_opt(os_release).ok().flatten();
     let (os_id, os_version) = text.as_deref().map(parse_os_release).unwrap_or_default();
@@ -549,7 +637,8 @@ pub fn detect(os_release: &Path, runner: &mut dyn CommandRunner) -> SystemFacts 
     }
 }
 
-/// `ID` and `VERSION_ID` from an os-release text. The id is lower case.
+/// Extracts `(lowercased_id, optional_version_id)` from `os-release(5)` text (`ID=...` and
+/// `VERSION_ID=...`, stripping optional double quotes and ignoring `#` comments).
 pub fn parse_os_release(text: &str) -> (String, Option<String>) {
     let mut id = String::new();
     let mut version = None;
@@ -571,6 +660,11 @@ pub fn parse_os_release(text: &str) -> (String, Option<String>) {
     (id, version.filter(|value| !value.is_empty()))
 }
 
+/// Probes `lspci -nn`, `glxinfo -B`, and `vulkaninfo --summary` in order via `runner`, returning
+/// the first non-empty GPU device name parsed by [`parse_gpu_name`].
+///
+/// Trying `lspci -nn` first avoids requiring an active X11/Wayland display server when `doctor`
+/// runs over SSH, while `glxinfo` and `vulkaninfo` provide fallbacks in containers without `pciutils`.
 fn detect_gpu(runner: &mut dyn CommandRunner) -> Option<String> {
     let commands: [&[&str]; 3] = [
         &["lspci", "-nn"],
@@ -589,7 +683,9 @@ fn detect_gpu(runner: &mut dyn CommandRunner) -> Option<String> {
     None
 }
 
-/// The GPU name from one of the tools doctor probes, or `None`.
+/// Extracts a GPU marketing/controller name from the stdout of `glxinfo -B` (`Device: ...`),
+/// `vulkaninfo --summary` (`deviceName = ...`), or `lspci -nn` (`VGA compatible controller` /
+/// `3D controller` lines).
 pub fn parse_gpu_name(text: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
@@ -623,6 +719,8 @@ pub fn parse_gpu_name(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Builds a baseline SteamOS Strix Halo [`SystemProfile`] fixture with an optional
+    /// `version_range` for unit tests.
     fn profile(match_version: Option<&str>) -> SystemProfile {
         SystemProfile {
             id: "test".into(),
