@@ -1,7 +1,14 @@
+//! Stateless `iced` view builder for the Desktop Mode **Setup** tab.
+//!
+//! Renders either initial Xreal One Pro onboarding copy (before `doctor` has run) or a `✓`/`○`
+//! checklist of [`setup_page::Step`] items, followed by any transport error and the `Run doctor`
+//! button (disabled without an `on_press` handler while `s.busy` is `true`).
+
 use crate::setup_page::{self, Msg, SetupKind, SetupState};
 use iced::widget::{button, column, text};
 use iced::Element;
 
+/// Builds the widget tree for [`SetupState`].
 pub fn view(s: &SetupState) -> Element<'_, Msg> {
     let mut content = column![].spacing(10);
     let items = setup_page::steps(s.report.as_ref());

@@ -1,3 +1,21 @@
+//! Single I/O boundary for `flat3d-app`: resolves paths, invokes `flat3d-inject --json` on worker
+//! threads, parses single-line JSON envelopes, and reads recent log lines.
+//!
+//! # Why All Side Effects Live Here
+//!
+//! `tools/check.sh` (`step_app_io`) and `crates/app/tests/app_wiring.rs` forbid `std::fs`,
+//! `std::process`, `std::net`, `std::thread`, and `Command::new` in every other `crates/app/src/`
+//! module. Isolating side effects in `engine.rs` guarantees that page reducers and views stay
+//! deterministic functions of state.
+//!
+//! # Key Subtlety: `doctor` Non-Zero Exit Codes (Ruling D4)
+//!
+//! `flat3d-inject doctor --json` exits with status `1` when `report.ok == false`, yet still prints
+//! a valid `{"ok": true, "command": "doctor", "data": { ... }}` JSON envelope to stdout so faces
+//! can render each failing check and its runnable `fix`. [`run_cli_at`] intentionally parses stdout
+//! through [`parse_envelope`] regardless of exit code instead of treating exit `1` as a transport
+//! error.
+
 use crate::{Effect, Message};
 use flat3d_inject::api::{ApiError, DoctorReport};
 use flat3d_inject::face::logs::{read_logs, DEFAULT_LOG_LINES};
@@ -8,10 +26,19 @@ use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
+/// Resolves XDG and `$FLAT3D_SRC_DIR` paths from the live process environment and effective UID.
 pub fn paths() -> Result<EnginePaths, ApiError> {
     EnginePaths::from_env(&std::env::vars().collect(), sys::current_uid())
 }
 
+/// Locates the `flat3d-inject` binary across packaged AppImage, development checkout, and CWD
+/// layouts using an injected `exists` predicate for unit testing.
+///
+/// Search precedence:
+/// 1. Sibling next to the running `flat3d-app` executable (AppImage `usr/bin/flat3d-inject` or
+///    `target/debug/flat3d-inject`).
+/// 2. `$FLAT3D_SRC_DIR/bin/flat3d-inject` when overridden by packaging/AppRun.
+/// 3. Fallback `bin` path (`bin/flat3d-inject`).
 pub fn cli_path(
     exe: &Path,
     src_dir: Option<&str>,
@@ -29,6 +56,11 @@ pub fn cli_path(
         .or_else(|| exists(bin).then(|| bin.to_path_buf()))
 }
 
+/// Maps a CLI-backed [`Effect`] to its exact `flat3d-inject` argv tokens (excluding `--json`,
+/// which [`run_cli_at`] appends).
+///
+/// Returns `None` for [`Effect::LoadLogs`] (handled directly via [`read_logs`]) and
+/// [`Effect::Copy`] (handled on the UI thread via `iced::clipboard`).
 pub fn effect_args(effect: &Effect) -> Option<Vec<String>> {
     match effect {
         Effect::LoadRows { filter } => Some(vec!["rows".into(), "--filter".into(), filter.clone()]),
@@ -44,6 +76,7 @@ pub fn effect_args(effect: &Effect) -> Option<Vec<String>> {
     }
 }
 
+/// Formats a boolean switch value into the CLI's `"on"` / `"off"` grammar.
 fn bool_word(on: bool) -> &'static str {
     if on {
         "on"
@@ -52,6 +85,12 @@ fn bool_word(on: bool) -> &'static str {
     }
 }
 
+/// Unwraps one single-line JSON `Response<Value>` envelope printed by `flat3d-inject --json`.
+///
+/// - `{"ok": true, "data": ...}` yields `Ok(data)` (`Value::Null` if `data` was omitted).
+/// - `{"ok": false, "error": {"code": ..., "message": ...}}` yields `Err(ApiError)`.
+/// - Malformed JSON or missing envelope fields yield `Err(ApiError::new("command-failed", ...))`
+///   with up to 200 characters of stdout context.
 pub fn parse_envelope(stdout: &str) -> Result<Value, ApiError> {
     let parsed: Value = serde_json::from_str(stdout).map_err(|_| {
         ApiError::new(
@@ -86,6 +125,8 @@ pub fn parse_envelope(stdout: &str) -> Result<Value, ApiError> {
     ))
 }
 
+/// Formats an [`ApiError`] for display in UI error banners, highlighting `"usage"` errors as an
+/// internal `app/CLI mismatch` between [`effect_args`] and `flat3d-inject`.
 pub fn error_text(error: &ApiError) -> String {
     if error.code == "usage" {
         format!("app/CLI mismatch: {}", error.message)
@@ -94,10 +135,15 @@ pub fn error_text(error: &ApiError) -> String {
     }
 }
 
+/// Deserializes a single JSON value into a [`GameRow`], returning `None` on schema mismatch.
 pub fn row_from_json(value: &Value) -> Option<GameRow> {
     serde_json::from_value(value.clone()).ok()
 }
 
+/// Spawns `cli` with `args` plus `--json` and parses its stdout envelope.
+///
+/// Inspects stdout via [`parse_envelope`] even when `output.status` is non-zero so structured
+/// failure envelopes and red `doctor` reports (exit `1`, `ok: true`) preserve their full payload.
 pub fn run_cli_at(cli: &Path, args: &[String]) -> Result<Value, ApiError> {
     let output = std::process::Command::new(cli)
         .args(args)
@@ -107,6 +153,7 @@ pub fn run_cli_at(cli: &Path, args: &[String]) -> Result<Value, ApiError> {
     parse_envelope(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Resolves the installed or sibling `flat3d-inject` binary via [`cli_path`] and runs `args`.
 pub fn run_cli(args: &[String]) -> Result<Value, ApiError> {
     let exe = std::env::current_exe().map_err(|e| ApiError::new("io", &e.to_string()))?;
     let src_dir = std::env::var("FLAT3D_SRC_DIR").ok();
@@ -125,6 +172,8 @@ pub fn run_cli(args: &[String]) -> Result<Value, ApiError> {
     run_cli_at(&cli, args)
 }
 
+/// Runs a blocking closure `f` on a fresh OS thread and bridges its result back into `iced`'s
+/// async executor via a oneshot channel (`None` if the thread panicked before sending).
 pub fn off_thread<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = Option<T>> {
@@ -135,6 +184,8 @@ pub fn off_thread<T: Send + 'static>(
     async move { receiver.await.ok() }
 }
 
+/// Executes a single non-clipboard [`Effect`] synchronously on a background thread and converts
+/// its outcome into the corresponding UI [`Message`].
 pub fn perform(effect: Effect) -> Message {
     use crate::{games_page, logs_page, setup_page};
     let fail = |text: String| error_message(&effect, text);
@@ -184,6 +235,8 @@ pub fn perform(effect: Effect) -> Message {
     }
 }
 
+/// Routes a failure message string back to the specific page message variant expecting `effect`'s
+/// result so errors never get lost or misattributed across tabs.
 fn error_message(effect: &Effect, text: String) -> Message {
     use crate::{games_page, logs_page, setup_page};
     match effect {
@@ -196,10 +249,14 @@ fn error_message(effect: &Effect, text: String) -> Message {
     }
 }
 
+/// Builds the fallback failure [`Message`] emitted if an [`off_thread`] worker terminates
+/// unexpectedly without delivering a value.
 pub fn worker_stopped(effect: &Effect) -> Message {
     error_message(effect, "worker stopped".to_string())
 }
 
+/// Runs `effect` through [`effect_args`] + [`run_cli`], formatting any [`ApiError`] via
+/// [`error_text`].
 fn cli_result(effect: &Effect) -> Result<Value, String> {
     let args = effect_args(effect).expect("CLI effect has argv");
     run_cli(&args).map_err(|e| error_text(&e))

@@ -1,18 +1,52 @@
-//! Installed Steam games joined to their configured recipes.
+//! Joins installed Steam games discovered on disk with their stereo `.recipe` metadata.
+//!
+//! # Data Flow & Search Precedence
+//! [`catalog`] bridges [`crate::steam::installed_games`] and [`crate::recipes`]:
+//! 1. Scans `~/.local/share/Steam/steamapps/libraryfolders.vdf` (and every mounted Steam library
+//!    folder, including microSD and external drives) for fully installed Steam titles.
+//! 2. For each installed game, searches [`EnginePaths::recipe_dirs`] in priority order:
+//!    `$FLAT3D_SRC_DIR/recipes` first when set (development/checkout override), followed by
+//!    `~/.local/share/flat3d/recipes` (installed user-space data).
+//! 3. Within each directory, [`find_recipe`] prefers an exact `<appid>.recipe` filename over
+//!    slugged `<appid>-<slug>.recipe` files (such as `2651280-spider-man-2.recipe`), breaking
+//!    multiple slugged matches lexicographically so recipe resolution is deterministic across
+//!    filesystems whose `readdir` order varies (ext4/btrfs/tmpfs).
+//! 4. Parses and validates matched recipes, then produces [`Catalog`] containing the raw
+//!    [`steam::Game`] list, the keyed [`recipes::Recipe`] map, and the joined [`api::Game`] slice
+//!    consumed by Desktop Mode (`crates/app`), Game Mode (`decky/`), `list`, `rows`, and
+//!    `collection`.
 
 use crate::{api, paths::EnginePaths, recipes, steam};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-/// The games installed in Steam and their recipe records.
+/// Complete snapshot of installed Steam games, their validated stereo recipes, and the joined
+/// API game records.
 pub struct Catalog {
+    /// Raw installed Steam games sorted by `(appid)` as returned by [`steam::installed_games`].
     pub installed: Vec<steam::Game>,
+    /// Validated recipes keyed by [`recipes::StoreKey`] (`steam:<appid>`) for installed games
+    /// that have a matching `.recipe` file.
     pub recipes: BTreeMap<recipes::StoreKey, recipes::Recipe>,
+    /// Installed games joined with recipe readiness status (`"untested"` when no recipe exists).
     pub games: Vec<api::Game>,
 }
 
-/// Read installed games and the matching recipes without requiring every recipe directory to exist.
+/// Discovers installed Steam games and loads their matching `.recipe` files across
+/// [`EnginePaths::recipe_dirs`].
+///
+/// # Why Missing Recipe Directories Are Ignored
+/// Before `flat3d-inject install` has been run on a fresh SteamOS system, `~/.local/share/flat3d/recipes`
+/// may not exist yet. [`find_recipe`] skips `ErrorKind::NotFound` directories cleanly so `list`
+/// and `rows` still report installed Steam titles (marked `"untested"`) instead of failing.
+///
+/// # Errors
+/// - Returns [`api::ApiError`] with code `"io"` if Steam's `libraryfolders.vdf` or an existing
+///   recipe directory/file cannot be read (for example missing `libraryfolders.vdf` or permission
+///   denial).
+/// - Returns [`api::ApiError`] with code `"bad-recipe"` (naming the offending `.recipe` path) if
+///   a matched recipe fails [`recipes::parse_recipe`] or [`recipes::check_recipe`].
 pub fn catalog(paths: &EnginePaths) -> Result<Catalog, api::ApiError> {
     let steam_root = paths.home.join(steam::DEFAULT_STEAM_ROOT);
     let installed = steam::installed_games(&steam_root).map_err(|error| {
@@ -45,7 +79,12 @@ pub fn catalog(paths: &EnginePaths) -> Result<Catalog, api::ApiError> {
     })
 }
 
-/// Join installed games to recipe status while preserving Steam's sorted order.
+/// Joins installed [`steam::Game`] records with validated [`recipes::Recipe`] entries while
+/// preserving the input slice's order.
+///
+/// Games without a matching [`recipes::StoreKey::Steam`] entry receive `status: "untested"` and
+/// `has_recipe: false`, ensuring every installed title appears in `list` and UI library views
+/// without special-casing `Option` downstream.
 pub fn join(
     games: &[steam::Game],
     recipes: &BTreeMap<recipes::StoreKey, recipes::Recipe>,
@@ -65,7 +104,18 @@ pub fn join(
         .collect()
 }
 
-/// Find the exact appid recipe first, then the first sorted dashed recipe.
+/// Searches `dirs` in order for a `.recipe` file belonging to `appid`, returning its path and
+/// UTF-8 contents if found.
+///
+/// # Resolution Order & Edge Cases
+/// Within each directory in `dirs`:
+/// 1. If `<dir>` does not exist (`ErrorKind::NotFound`), advances to the next directory. Any other
+///    directory I/O error (such as `PermissionDenied`) aborts immediately with `Err`.
+/// 2. Checks for an exact `<appid>.recipe` regular file first.
+/// 3. Otherwise collects all regular files matching `<appid>-*.recipe`, sorts their filenames
+///    lexicographically (avoiding nondeterministic `read_dir` ordering), and picks the first one.
+/// 4. Returns right away from the first directory in `dirs` that yields a match, allowing
+///    `$FLAT3D_SRC_DIR/recipes` to shadow `~/.local/share/flat3d/recipes`.
 pub fn find_recipe(dirs: &[PathBuf], appid: u32) -> Result<Option<(PathBuf, String)>, String> {
     let exact_name = format!("{appid}.recipe");
     let prefix = format!("{appid}-");

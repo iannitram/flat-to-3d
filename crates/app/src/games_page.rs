@@ -1,11 +1,33 @@
-//! The Games page: state, messages, update. docs/code-map.md, Parts, crates/app/src.
+//! Pure Elm state, messages, and transitions for the desktop app's **Games** tab.
+//!
+//! # Architectural Role
+//!
+//! Displays the user's installed games joined with Flat to 3D's stereo recipes (computed by the
+//! engine's `rows` view), allowing the player in SteamOS Desktop Mode to:
+//! - Filter the catalog by recipe status (`"all"`, `"works-now"`, `"likely"`, `"build"`,
+//!   `"not-safe"`, `"wont-work"`, `"untested"`).
+//! - Toggle each game's per-game **3D switch** on or off (persisted in `~/.config/flat3d/settings`;
+//!   note there is intentionally *no* manual `Inject` button in the UI because `flat3d-run` applies
+//!   routes automatically when Play is pressed with the glasses in 3D mode).
+//! - Press **Undo** on a game to restore any modified game/prefix files back to flat.
+//!
+//! # Purity Invariant
+//!
+//! Zero I/O happens here: [`update`] mutates [`GamesState`] and returns an optional [`Action`]
+//! translated by [`crate::update`] into an [`crate::Effect`].
+
 use flat3d_inject::rows::GameRow;
 
+/// View-model state owned by the **Games** tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GamesState {
+    /// Current sorted, filtered game rows received from the engine.
     pub rows: Vec<GameRow>,
+    /// Active status filter key (`"all"` by default, or one of `flat3d_inject::status::STATUSES`).
     pub filter: String,
+    /// Latest load, switch-save, or undo error banner, cleared on the next successful load or undo press.
     pub error: Option<String>,
+    /// Human-readable summary from the most recent completed `Undo` operation (e.g. `"Put 2 files back."`).
     pub note: Option<String>,
 }
 
@@ -20,22 +42,45 @@ impl Default for GamesState {
     }
 }
 
+/// Messages handled by the **Games** page state machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
+    /// Result of an asynchronous `rows --filter <filter>` query.
     Rows(Result<Vec<GameRow>, String>),
+    /// User selected a different status filter in the dropdown pick-list.
     Filter(String),
+    /// User toggled the 3D switch for `appid` to `on`.
     Switch { appid: u32, on: bool },
+    /// User clicked the `Undo` button for `appid`.
     UndoPressed(u32),
+    /// Result of an asynchronous `undo <appid>` execution carrying its `UndoResult::summary`.
     UndoDone(Result<String, String>),
 }
 
+/// Engine work requested by [`update`] in response to a [`Msg`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Reload the game table using `filter`.
     LoadRows { filter: String },
+    /// Persist `appid`'s 3D switch setting (`on`).
     SetSwitch { appid: u32, on: bool },
+    /// Revert all recorded Flat to 3D changes for `appid`.
     Undo(u32),
 }
 
+/// Applies one [`Msg`] to [`GamesState`] without performing I/O.
+///
+/// # State-Transition Invariants & Edge Cases
+///
+/// - **Stale-on-error preservation**: `Msg::Rows(Err(e))` records `state.error = Some(e)` while
+///   keeping the previously loaded `state.rows` visible so a transient failure never blanks the UI.
+/// - **Optimistic switch feedback**: `Msg::Switch` flips `row.switch_on` immediately in memory so
+///   the toggler widget responds without lag, and still emits `Action::SetSwitch` even if `appid`
+///   is not currently in `state.rows`. Once persisted, `App` receives `Message::SwitchSaved(Ok(()))`
+///   and reloads rows so `plays_3d` and `flat_reason` stay consistent with the engine.
+/// - **Post-undo refresh**: `Msg::UndoPressed` clears stale `note` and `error` banners immediately;
+///   `Msg::UndoDone(Ok(summary))` stores `summary` in `state.note` and triggers `Action::LoadRows`
+///   under the active `state.filter`.
 pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
     match msg {
         Msg::Rows(Ok(rows)) => {
