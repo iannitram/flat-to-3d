@@ -1,7 +1,6 @@
 //! Engine filesystem locations, derived from an explicit environment snapshot.
 
 use crate::api::ApiError;
-use crate::wrapper::RunPaths;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -16,7 +15,6 @@ pub struct EnginePaths {
     pub log_dir: PathBuf,
     pub bin: PathBuf,
     pub recipe_dirs: Vec<PathBuf>,
-    pub headset_dirs: Vec<PathBuf>,
     pub system_dirs: Vec<PathBuf>,
     pub os_release: PathBuf,
 }
@@ -46,15 +44,12 @@ impl EnginePaths {
         let log_dir = home.join(".local/state/flat3d");
         let bin = home.join(".local/bin");
         let mut recipe_dirs = Vec::new();
-        let mut headset_dirs = Vec::new();
         let mut system_dirs = Vec::new();
         if let Some(src) = env.get("FLAT3D_SRC_DIR").filter(|value| !value.is_empty()) {
             recipe_dirs.push(PathBuf::from(src).join("recipes"));
-            headset_dirs.push(PathBuf::from(src).join("headsets"));
             system_dirs.push(PathBuf::from(src).join("systems"));
         }
         recipe_dirs.push(data.join("recipes"));
-        headset_dirs.push(data.join("headsets"));
         system_dirs.push(data.join("systems"));
         let os_release = env
             .get("FLAT3D_OS_RELEASE")
@@ -71,7 +66,6 @@ impl EnginePaths {
             log_dir,
             bin,
             recipe_dirs,
-            headset_dirs,
             system_dirs,
             os_release,
         })
@@ -79,9 +73,6 @@ impl EnginePaths {
 
     pub fn settings(&self) -> PathBuf {
         self.config.join("settings")
-    }
-    pub fn link_log(&self) -> PathBuf {
-        self.log_dir.join("link.log")
     }
     pub fn run_log(&self) -> PathBuf {
         self.log_dir.join("run.log")
@@ -98,24 +89,7 @@ impl EnginePaths {
     pub fn wrapper_bin(&self) -> PathBuf {
         self.bin.join("flat3d-run")
     }
-    pub fn viewer_bin(&self) -> PathBuf {
-        self.bin.join("flat3d-viewer")
-    }
     pub fn pins(&self) -> PathBuf {
         self.data.join("pins")
-    }
-    pub fn run_paths(&self) -> RunPaths {
-        RunPaths {
-            state: self.state_dir.to_string_lossy().into_owned(),
-            settings: self.settings(),
-            recipes: self.data.join("recipes"),
-            log: self.run_log(),
-        }
-    }
-    pub fn watch_paths(&self) -> crate::watch::Paths {
-        crate::watch::Paths {
-            home: self.home.to_string_lossy().into_owned(),
-            state_dir: self.state_dir.to_string_lossy().into_owned(),
-        }
     }
 }

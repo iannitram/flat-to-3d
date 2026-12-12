@@ -4,9 +4,14 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use flat3d_viewer::spec::{Layout, ViewerSpec};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Sbs,
+    Tab,
+    SbsRev,
+    TabRev,
+}
 
-use crate::api::ApiError;
 use crate::injectors::fetch;
 use crate::injectors::uevr::MARKER_FILE;
 use crate::injectors::RouteEnv;
@@ -650,25 +655,6 @@ pub fn plan_files_in(
     Ok(steps)
 }
 
-pub fn viewer_check(viewer_exe: &Path) -> Result<(), ApiError> {
-    let executable = viewer_exe.is_file() && {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(viewer_exe).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
-    if executable {
-        Ok(())
-    } else {
-        Err(ApiError::new("not-found", &format!("flat3d-viewer not found at {}; reinstall flat-to-3d (install, AppImage or Decky zip)", viewer_exe.display())))
-    }
-}
-
 fn rollback(record: &UndoRecord) {
     for p in record.created.iter().rev() {
         let _ = fs::remove_file(p);
@@ -688,14 +674,12 @@ pub fn apply(
     game_dir: &Path,
     appid: u32,
     m: &RouteSettings,
-    viewer_exe: &Path,
 ) -> Result<(Applied, RouteEnv), String> {
     apply_in(
         cache_dir,
         game_dir,
         appid,
         m,
-        viewer_exe,
         &fetch::parse_pins(fetch::PINS),
     )
 }
@@ -705,10 +689,8 @@ pub fn apply_in(
     game_dir: &Path,
     appid: u32,
     m: &RouteSettings,
-    viewer_exe: &Path,
     pins: &std::collections::BTreeMap<String, fetch::Pin>,
 ) -> Result<(Applied, RouteEnv), String> {
-    viewer_check(viewer_exe).map_err(|e| format!("{}: {}", e.code, e.message))?;
     let steps = plan_files_in(cache_dir, game_dir, m, pins)?;
     let exe = m.get("geo11-exe").expect("plan_files checked exe");
     let e = game_dir
@@ -824,15 +806,7 @@ pub fn apply_in(
         rollback(&record);
         return Err(err);
     }
-    let layout = Geo11Settings::from_route(m)?.layout;
-    let mut sidecar = vec![viewer_exe.to_string_lossy().into_owned()];
-    sidecar.extend(
-        ViewerSpec {
-            layout,
-            ..ViewerSpec::default()
-        }
-        .to_args(),
-    );
+    let _ = Geo11Settings::from_route(m)?;
     let env_value = if steps.iter().any(|s| match s {
         FileStep::Copy { to, .. } | FileStep::Write { to, .. } => {
             to.parent() == Some(e.as_path())
@@ -851,7 +825,6 @@ pub fn apply_in(
         RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), env_value.into())],
             unset: Vec::new(),
-            sidecar: Some(sidecar),
         },
     ))
 }

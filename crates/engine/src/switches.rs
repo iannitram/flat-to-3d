@@ -1,4 +1,4 @@
-//! Settings: Auto 3D and the per-game 3D switches. docs/code-map.md, API shape, State, IPC and files.
+//! Per-game 3D switches stored in `~/.config/flat3d/settings`.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -6,20 +6,10 @@ use std::path::Path;
 
 const HEADER: &str = "flat3d-settings 1";
 
-/// The switches. Everything is on by default; only the games switched off are stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Per-game switches. Every game is on by default; only games switched off are stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
-    pub auto_3d: bool,
     pub off: BTreeSet<u32>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            auto_3d: true,
-            off: BTreeSet::new(),
-        }
-    }
 }
 
 impl Settings {
@@ -38,28 +28,18 @@ impl Settings {
     }
 }
 
-fn on_off(v: bool) -> &'static str {
-    if v {
-        "on"
-    } else {
-        "off"
-    }
-}
-
 /// The text written to `~/.config/flat3d/settings`.
 pub fn settings_text(s: &Settings) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push('\n');
-    out.push_str(&format!("auto-3d\t{}\n", on_off(s.auto_3d)));
     for appid in &s.off {
         out.push_str(&format!("game-off\t{appid}\n"));
     }
     out
 }
 
-/// Read the settings text. A missing or wrong header gives the defaults; inside a good file,
-/// bad values and unknown lines (an old `tunnel` line among them) are skipped, so the default stays.
+/// Read the settings text. Missing/wrong headers give defaults; unknown legacy lines are skipped.
 pub fn parse_settings(text: &str) -> Settings {
     let mut lines = text.lines();
     if lines.next() != Some(HEADER) {
@@ -68,15 +48,10 @@ pub fn parse_settings(text: &str) -> Settings {
     let mut s = Settings::default();
     for line in lines {
         let mut parts = line.split('\t');
-        match (parts.next(), parts.next()) {
-            (Some("auto-3d"), Some("on")) => s.auto_3d = true,
-            (Some("auto-3d"), Some("off")) => s.auto_3d = false,
-            (Some("game-off"), Some(v)) => {
-                if let Ok(appid) = v.parse::<u32>() {
-                    s.off.insert(appid);
-                }
+        if let (Some("game-off"), Some(v)) = (parts.next(), parts.next()) {
+            if let Ok(appid) = v.parse::<u32>() {
+                s.off.insert(appid);
             }
-            _ => {}
         }
     }
     s

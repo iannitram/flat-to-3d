@@ -18,7 +18,7 @@ pub const OS_RELEASE: &str = "/etc/os-release";
 /// Allowed `problem-status` values.
 pub const PROBLEM_STATUSES: [&str; 2] = ["open", "worked-around"];
 /// The single-valued keys a profile may give, other than the problem fields.
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 8] = [
     "name",
     "match-os",
     "match-version",
@@ -26,7 +26,6 @@ pub const KEYS: [&str; 9] = [
     "desktop-session",
     "game-session",
     "steam-install",
-    "wivrn-install",
     "tool",
 ];
 /// The keys one known-problem block gives, after its `known-problem` id line.
@@ -69,8 +68,6 @@ pub struct SystemProfile {
     pub game_session: String,
     /// `steam-install`: `preinstalled`, `flatpak <id>` or the like.
     pub steam_install: String,
-    /// `wivrn-install`: `flatpak <id>` or the like.
-    pub wivrn_install: String,
     /// Every `tool` line, in file order.
     pub tools: Vec<String>,
     /// Every `known-problem` block, in file order.
@@ -271,7 +268,6 @@ pub fn parse_system(text: &str) -> Result<SystemProfile, SystemError> {
         desktop_session: take(&mut values, "desktop-session")?,
         game_session: take(&mut values, "game-session")?,
         steam_install: take(&mut values, "steam-install")?,
-        wivrn_install: take(&mut values, "wivrn-install")?,
         tools,
         problems,
     };
@@ -303,7 +299,6 @@ pub fn check_system(profile: &SystemProfile) -> Result<(), SystemError> {
         ("desktop-session", &profile.desktop_session),
         ("game-session", &profile.game_session),
         ("steam-install", &profile.steam_install),
-        ("wivrn-install", &profile.wivrn_install),
     ] {
         if value.trim().is_empty() {
             return Err(bad(key, value));
@@ -638,7 +633,6 @@ mod tests {
             desktop_session: "plasma".into(),
             game_session: "gamescope".into(),
             steam_install: "preinstalled".into(),
-            wivrn_install: "flatpak io.github.wivrn.wivrn".into(),
             tools: vec!["gamescope".into()],
             problems: Vec::new(),
         }
