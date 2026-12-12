@@ -1,0 +1,48 @@
+# Marvel's Spider-Man 2 (Steam appid 2651280, store key steam:2651280)
+#
+# Target binary & runtime:
+#   - Executable: Spider-Man2.exe (pinned build v2.810.0.0, Steam build id 24651585,
+#     SHA-256 c9b912eff96facb746a705ac8b0b83c29faa7bbe53d984a0c5eb45efd0b738c9)
+#   - Engine / API: Insomniac Engine (Nixxes PC layer), Direct3D 12 only (vkd3d-proton)
+#   - UI / HUD middleware: Coherent Gameface (cohtml.WindowsDesktop.dll) + Bink 2 video
+#   - Safety (ruling 7, SPEC M2): single-player, no anti-cheat, no packer, no Steam .bind
+#     wrapper; PlayStation PC SDK sign-in is optional (S1 offline check, issue #7)
+#
+# Initial 3D / Full SBS settings for Xreal One Pro glasses (rulings 56, 57, 66, 67):
+#   - Display mode: Xreal One Pro switched to 3D mode (Full SBS, 3840x1080 @ 60.00 Hz,
+#     1920x1080 per eye); screen size, distance, and spatial anchor stay on the glasses
+#   - Window mode: borderless windowed at 3840x1080 (exclusive fullscreen disables stereo)
+#   - Launch switches: -nolauncher -noStreamline
+#   - Graphics baseline (HKCU\Software\Insomniac Games\Marvel's Spider-Man 2\Graphics):
+#     ray-traced reflections/shadows off for eye passes, VSync off, FSR upscaling on,
+#     frame generation off while measuring the >= 30 real fps bar (2x frame generation
+#     is allowed on top once >= 30 real fps holds, ruling 66)
+#
+# Stereo hook architecture (rulings 64, 69, 70; issues #441, #442, #23):
+#   - Upstream fork: howesjamie5-code/SM2VR (GPL-3.0 port of IlyaMez/SpidyVR to SM2),
+#     cross-compiled on Linux with clang-cl + lld-link + xwin (cmake/clang-cl-xwin.cmake)
+#   - OpenXR swapchains, SteamVR dependencies, and head-tracked camera rotation stripped
+#   - Early process attach (< 3 s from launch) enlarges the 512 MB render memory ring
+#   - Creates two off-screen engine eye views per frame with symmetric lateral IPD offset,
+#     convergence at 2.5 m, and independent per-eye TAA history
+#   - Composites left eye into x=[0..1920) and right eye into x=[1920..3840) of the game's
+#     own 3840x1080 DX12 backbuffer prior to Present, keeping Coherent Gameface HUD and
+#     menus pinned at screen depth (~0 px disparity)
+#
+# Route transition to works-now (S2 #441 -> S3 #442 -> S4 #23 -> S5 #29, SPEC M7, M8, M12):
+#   - Stays stereo-status: build while S2-S4 are built and verified on the glasses, so
+#     flat3d-run runs the game flat and Decky keeps it out of the 3D Ready collection
+#   - After A2 (#433, #434, ruling 74), add explicit `route: sm2vr-sbs` (and align #29's
+#     locked test keys if re-cut from the pre-ruling-69 SpidyVR values)
+#   - Promote stereo-status to works-now in S5 (#29) once a full session (swinging,
+#     combat, cutscene, pause) passes on Xreal One Pro glasses without dropped eyes
+
+name: Marvel's Spider-Man 2
+stereo-status: build
+stereo-route: build: fork of sm2vr, full sbs 3840x1080
+stereo-engine: custom
+stereo-api: dx12
+stereo-mod: https://github.com/howesjamie5-code/SM2VR
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-11
