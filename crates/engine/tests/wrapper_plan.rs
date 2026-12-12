@@ -1,3 +1,4 @@
+use flat3d_inject::api::GlassesState;
 use flat3d_inject::injectors::Route;
 use flat3d_inject::recipes::Recipe;
 use flat3d_inject::wrapper::{plan, FlatReason, Plan};
@@ -21,12 +22,12 @@ fn recipe(route: &str, status: &str, safe: &str) -> Recipe {
 fn a_good_launch_is_3d_with_the_recipes_route() {
     let r = recipe("uevr", "works-now", "yes");
     assert_eq!(
-        plan(true, true, Some(&r)),
+        plan(GlassesState::ThreeD, true, Some(&r)),
         Plan::ThreeD { route: Route::Uevr }
     );
     let g = recipe("geo-11", "works-now", "yes");
     assert_eq!(
-        plan(true, true, Some(&g)),
+        plan(GlassesState::ThreeD, true, Some(&g)),
         Plan::ThreeD {
             route: Route::Geo11
         }
@@ -37,21 +38,61 @@ fn a_good_launch_is_3d_with_the_recipes_route() {
 fn flat_reasons_are_checked_in_order() {
     let r = recipe("uevr", "works-now", "yes");
     assert_eq!(
-        plan(true, true, None),
+        plan(GlassesState::NotConnected, false, None),
         Plan::Flat {
             reason: FlatReason::NoRecipe
         }
     );
     assert_eq!(
-        plan(true, false, Some(&r)),
+        plan(
+            GlassesState::NotConnected,
+            false,
+            Some(&recipe("none", "build", "no"))
+        ),
+        Plan::Flat {
+            reason: FlatReason::NotSafe { safe: "no".into() }
+        }
+    );
+    assert_eq!(
+        plan(
+            GlassesState::NotConnected,
+            false,
+            Some(&recipe("none", "build", "yes"))
+        ),
+        Plan::Flat {
+            reason: FlatReason::NotWorksNow {
+                status: "build".into()
+            }
+        }
+    );
+    assert_eq!(
+        plan(
+            GlassesState::NotConnected,
+            false,
+            Some(&recipe("none", "works-now", "yes"))
+        ),
+        Plan::Flat {
+            reason: FlatReason::NoRoute {
+                route: "none".into()
+            }
+        }
+    );
+    assert_eq!(
+        plan(GlassesState::NotConnected, false, Some(&r)),
         Plan::Flat {
             reason: FlatReason::SwitchOff
         }
     );
     assert_eq!(
-        plan(false, true, Some(&r)),
+        plan(GlassesState::NotConnected, true, Some(&r)),
         Plan::Flat {
-            reason: FlatReason::GlassesNot3d
+            reason: FlatReason::GlassesNotConnected
+        }
+    );
+    assert_eq!(
+        plan(GlassesState::Normal, true, Some(&r)),
+        Plan::Flat {
+            reason: FlatReason::GlassesNormalMode
         }
     );
 }
