@@ -1,4 +1,3 @@
-//! The iced desktop window. All filesystem and process work stays in `engine`.
 use flat3d_app::{engine, update, App, Effect, Message, Tab};
 use iced::widget::{button, column, row, text};
 use iced::{Element, Task};
@@ -39,9 +38,7 @@ fn view(app: &App) -> Element<'_, Message> {
     }))
     .spacing(8);
     let page = match app.active {
-        Tab::Setup => flat3d_app::view_setup::view(&app.setup, app.headset.snapshot.as_ref())
-            .map(Message::Setup),
-        Tab::Headset => flat3d_app::view_headset::view(&app.headset, app.now).map(Message::Headset),
+        Tab::Setup => flat3d_app::view_setup::view(&app.setup).map(Message::Setup),
         Tab::Games => flat3d_app::view_games::view(&app.games).map(Message::Games),
         Tab::Logs => flat3d_app::view_logs::view(&app.logs).map(Message::Logs),
     };

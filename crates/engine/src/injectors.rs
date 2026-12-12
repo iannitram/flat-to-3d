@@ -19,13 +19,10 @@ pub mod uevr_profile;
 pub struct RouteEnv {
     pub env: Vec<(String, String)>,
     pub unset: Vec<String>,
-    pub sidecar: Option<Vec<String>>,
 }
 
 /// Make sure the game is set up for its stereo route and return the environment the wrapper
-/// starts it with. A matching earlier setup is reused with no fetch, writes or commands; a
-/// stale one is undone first. On Err nothing new is left on disk. Every Err starts with a code
-/// from [`api::ERROR_CODES`] and `": "`.
+/// starts it with.
 pub fn ensure_applied(
     game: &Game,
     recipe: &Recipe,
@@ -52,10 +49,8 @@ pub fn ensure_applied_in(
     r: &mut dyn CommandRunner,
     pins: &std::collections::BTreeMap<String, fetch::Pin>,
 ) -> Result<RouteEnv, String> {
-    // A game with no Steam appid carries its store key as its name; an `epic:` key goes to the
-    // Epic Games Launcher hook, never to the Steam route below.
     if game.appid == 0 && game.name.starts_with("epic:") {
-        return ensure_applied_epic(game, recipe, settings, p, r);
+        return ensure_applied_epic(game, recipe, settings, p);
     }
     if let Some(env) = reuse(game.appid, recipe, settings, p) {
         return Ok(env);
@@ -63,7 +58,6 @@ pub fn ensure_applied_in(
     let env_path = p.env_file(game.appid);
     if undo::record_path(&p.data, game.appid).exists() {
         undo::undo_game(&p.data, game.appid).map_err(api_error_string)?;
-        // The env file described the setup just undone; never leave it behind on its own.
         match fs::remove_file(&env_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -72,30 +66,29 @@ pub fn ensure_applied_in(
     }
 
     let route = route_of(&recipe.route);
-    let keys =
-        match route {
-            Route::Uevr => {
-                let mut keys = vec!["uevr".to_string()];
-                keys.extend(settings.get("uevr-profile").cloned());
-                keys
-            }
-            Route::Geo11 => {
-                let mut keys = vec!["geo11".to_string()];
-                keys.extend(settings.get("geo11-fix").cloned());
-                keys
-            }
-            Route::Port => return Err(PORT_NOT_BUILT.into()),
-            Route::Aw2 => return Err(
-                "not-built: AW2 route needs the Heroic prefix through ensure_applied: #379 (WP-31)"
-                    .into(),
-            ),
-            Route::NoRoute => {
-                let why = check_injectable(recipe)
-                    .err()
-                    .unwrap_or_else(|| format!("{} has no stereo route", recipe.name));
-                return Err(format!("refused: {why}"));
-            }
-        };
+    let keys = match route {
+        Route::Uevr => {
+            let mut keys = vec!["uevr".to_string()];
+            keys.extend(settings.get("uevr-profile").cloned());
+            keys
+        }
+        Route::Geo11 => {
+            let mut keys = vec!["geo11".to_string()];
+            keys.extend(settings.get("geo11-fix").cloned());
+            keys
+        }
+        Route::Port => return Err(PORT_NOT_BUILT.into()),
+        Route::Aw2 => return Err(
+            "not-built: AW2 route needs the Epic store seam through ensure_applied: #450 (WP-31)"
+                .into(),
+        ),
+        Route::NoRoute => {
+            let why = check_injectable(recipe)
+                .err()
+                .unwrap_or_else(|| format!("{} has no stereo route", recipe.name));
+            return Err(format!("refused: {why}"));
+        }
+    };
     for key in keys {
         let pin = fetch::pin_in(pins, &key).map_err(fetch_error_string)?;
         fetch::fetch(&pin, p, r).map_err(fetch_error_string)?;
@@ -106,14 +99,8 @@ pub fn ensure_applied_in(
             (applied.record, env)
         }
         Route::Geo11 => {
-            let (applied, env) = geo11::apply_in(
-                &p.cache(),
-                &game.install_dir,
-                game.appid,
-                settings,
-                &p.viewer_bin(),
-                pins,
-            )?;
+            let (applied, env) =
+                geo11::apply_in(&p.cache(), &game.install_dir, game.appid, settings, pins)?;
             (applied.record, env)
         }
         Route::Port | Route::Aw2 | Route::NoRoute => unreachable!("returned above"),
@@ -140,21 +127,13 @@ pub fn ensure_applied_in(
     Ok(env)
 }
 
-/// The Steam path's refusal of a `Port` route; the Epic path gives the same one.
 const PORT_NOT_BUILT: &str = "not-built: port route: #27b (WP-27)";
 
-/// Turn 3D on for an `epic:<app name>` game: write its block into the launcher's
-/// `user_settings.py`. The block's env comes from the inputs the Steam wrapper uses: the
-/// recipe's route, the injector env, the WiVRn folders from `detect_server`, and
-/// `PRESSURE_VESSEL_FILESYSTEMS_RW` merged with the value already set (at launch time, in the
-/// block). Returns the injector env, as the Steam branch does. The exe comes from the recipe's
-/// `exe:` line, never from the app name.
 fn ensure_applied_epic(
     game: &Game,
     recipe: &Recipe,
     settings: &RouteSettings,
     p: &EnginePaths,
-    r: &mut dyn CommandRunner,
 ) -> Result<RouteEnv, String> {
     let key: recipes::StoreKey = game
         .name
@@ -163,23 +142,17 @@ fn ensure_applied_epic(
     let recipes::StoreKey::Epic(app_name) = key else {
         return Err(format!("refused: not an Epic key: {}", game.name));
     };
-    crate::heroic_wrapper::check_app_name(&app_name).map_err(api_error_string)?;
+    crate::epic_user_settings::check_app_name(&app_name).map_err(api_error_string)?;
     let exe = settings
         .get(recipes::EPIC_EXE_KEY)
         .ok_or_else(|| format!("bad-recipe: the recipe for epic:{app_name} has no `exe:` line"))?;
     crate::epic_user_settings::check_exe(exe).map_err(api_error_string)?;
     let (route, injector) = epic_injector_env(recipe, settings)?;
-    let wivrn = crate::link::detect_server(r).map_err(|e| format!("not-found: wivrn: {e}"))?;
-    // The inherited value is not known until launch; the block merges it there.
-    let env = crate::epic_user_settings::three_d_env(route, &injector, &wivrn, None);
+    let env = crate::epic_user_settings::three_d_env(route, &injector);
     crate::epic_user_settings::apply(p, &app_name, exe, &env).map_err(api_error_string)?;
     Ok(injector)
 }
 
-/// The route step for an Epic game, refusing what the Steam path refuses: a recipe its
-/// wrapper would run flat (`check_injectable`), bad route settings, a `Port` route, no route.
-/// UEVR and Geo-11 work on a Steam game folder and are not built for an Epic game. The AW2
-/// route sets no launch variables of its own (`aw2.rs` changes files), so its env is empty.
 pub fn epic_injector_env(
     recipe: &Recipe,
     settings: &RouteSettings,
@@ -198,8 +171,6 @@ pub fn epic_injector_env(
     }
 }
 
-/// The reuse check (`ensure_applied` step 1): the record and the env file both exist, every
-/// file the record created is still there, and the env file names this route and settings.
 fn reuse(
     appid: u32,
     recipe: &Recipe,
@@ -252,14 +223,6 @@ pub fn env_file_text(route: Route, settings: &RouteSettings, env: &RouteEnv) -> 
     for key in &env.unset {
         text.push_str(&format!("unset\t{}\n", undo::escape(key)));
     }
-    if let Some(args) = &env.sidecar {
-        text.push_str("sidecar");
-        for arg in args {
-            text.push('\t');
-            text.push_str(&undo::escape(arg));
-        }
-        text.push('\n');
-    }
     text
 }
 
@@ -286,9 +249,6 @@ pub fn parse_env_file(text: &str) -> Result<(Route, RouteSettings, RouteEnv), St
             }
             ["set", k, v] => env.env.push((undo::unescape(k), undo::unescape(v))),
             ["unset", k] => env.unset.push(undo::unescape(k)),
-            ["sidecar", args @ ..] => {
-                env.sidecar = Some(args.iter().map(|s| undo::unescape(s)).collect())
-            }
             _ => {
                 return Err(format!(
                     "unknown env file tag: {}",
@@ -300,7 +260,6 @@ pub fn parse_env_file(text: &str) -> Result<(Route, RouteSettings, RouteEnv), St
     Ok((route, settings, env))
 }
 
-/// Which injector module a recipe's `stereo-route` text names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Uevr,
@@ -310,8 +269,6 @@ pub enum Route {
     NoRoute,
 }
 
-/// Say which injector module a recipe's `stereo-route` text names.
-/// `build` wins over a tool name in the same text; anything unknown has no route.
 pub fn route_of(stereo_route: &str) -> Route {
     let text = stereo_route.trim().to_lowercase();
     if text.starts_with("build") {
@@ -327,8 +284,6 @@ pub fn route_of(stereo_route: &str) -> Route {
     }
 }
 
-/// The refusal rule for injecting a game: the first problem found, in order.
-/// The `refused` API error code is attached by the caller; this returns plain text.
 pub fn check_injectable(recipe: &Recipe) -> Result<(), String> {
     if recipe.safe != "yes" {
         return Err(format!(
@@ -351,9 +306,6 @@ pub fn check_injectable(recipe: &Recipe) -> Result<(), String> {
     Ok(())
 }
 
-/// Set the game up to launch with its stereo route (`inject <appid>`). Nothing is written
-/// before the recipe, the refusal rule, the route settings and the installed game all check
-/// out. Never writes Steam launch options and never starts the game.
 pub fn inject(
     p: &EnginePaths,
     appid: u32,
@@ -389,8 +341,6 @@ pub fn inject(
     })
 }
 
-/// Split an `ensure_applied` error into its code and message; text without a known code
-/// prefix is `command-failed` with the whole text.
 pub(crate) fn string_api_error(text: &str) -> ApiError {
     match text.split_once(": ") {
         Some((code, message)) if api::ERROR_CODES.contains(&code) => ApiError::new(code, message),
