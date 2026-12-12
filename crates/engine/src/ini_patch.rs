@@ -1,50 +1,111 @@
-//! Reversible INI edits, pure: text in, text out. docs/code-map.md, Parts.
+//! Pure, byte-exact reversible INI configuration patcher (`flat3d-ini-patch 1`).
+//!
+//! # Architectural Purpose
+//! Stereoscopic routes frequently need to adjust specific `[Section] Key=Value` settings inside a
+//! game's own user configuration files (such as `Engine.ini`, `GameUserSettings.ini`, or renderer
+//! configs inside a Proton prefix) to force borderless `3840x1080` Full-SBS resolution, disable
+//! incompatible upscalers/motion blur, or unlock FOV.
+//!
+//! Replacing an entire game INI file from a static backup on `undo` would wipe out unrelated
+//! changes the player made while playing in 3D (audio levels, keybindings, subtitle toggles, save
+//! slots). Instead, this module operates as a pure `text in -> text out` key-level transformation
+//! engine that:
+//! 1. **Preserves Every Untouched Byte**: Keeps comments (`;`, `#`), blank lines, original section
+//!    and key casing, leading whitespace, spacing around `=`, per-line `\r\n` (CRLF) vs `\n` (LF)
+//!    endings, trailing spaces inside pre-existing values, and even the **absence of a final
+//!    trailing newline** when an untouched file is restored.
+//! 2. **Survives In-Game Rewrites ([`restore`])**: If the game modifies other keys during play,
+//!    [`restore`] leaves those new values intact. If the game rewrites one of our *patched* keys
+//!    (even changing its section or key casing), [`restore`] still puts back the recorded
+//!    pre-3D value (or deletes keys/sections/files that did not exist before 3D was enabled).
+//! 3. **Supports Stacked Re-Application ([`apply_over`])**: Applying updated stereo edits over an
+//!    existing [`PatchRecord`] updates the INI text while preserving each `(file, section, key)`'s
+//!    *first* [`PatchEntry`] so `restore` always returns to the original pre-3D baseline.
+//!
+//! # Byte-Exact Final-Newline Restoration (`eol_added`)
+//! When an original INI file ends without a trailing newline (e.g., `"[S]\nA=1"`), appending a new
+//! key or section requires adding `\n` (or `\r\n`) to `A=1` first. [`PatchEntry::eol_added`] records
+//! that synthetic newline, and during [`restore`]—after inserted keys and empty created sections
+//! are removed in reverse order—if the line that originally preceded the insertion is once again
+//! the last line of the file (i.e., the game did not append its own lines after ours), its
+//! synthetic line ending is cleared so the restored string is byte-for-byte identical to the input.
+//!
+//! # On-Disk `flat3d-ini-patch 1` Format
+//! Each [`PatchEntry`] serializes as one tab-delimited `edit` row using `1`/`0` boolean flags and
+//! [`crate::undo::escape`] string escaping:
+//! ```text
+//! flat3d-ini-patch 1
+//! edit\t<file>\t<section>\t<key>\t<file_existed>\t<section_existed>\t<inserted>\t<eol_added>\t<has_before>\t<before>
+//! ```
 
 use crate::undo::{escape, unescape};
 use std::collections::BTreeMap;
 
+/// Versioned header line identifying a serialized [`PatchRecord`] file.
 const HEADER: &str = "flat3d-ini-patch 1";
+
+/// Windows CRLF line ending (`\r\n`), preserved when detected and used as the default for newly
+/// created INI files under Proton/Windows prefixes.
 const CRLF: &str = "\r\n";
+
+/// Unix LF line ending (`\n`), preserved whenever the first terminated line of an existing INI file
+/// uses LF.
 const LF: &str = "\n";
 
-/// A file name and its text, or `None` when the file is missing.
+/// In-memory virtual filesystem map from logical INI filename to its text contents (`Some(text)`
+/// when present on disk, or `None` when the file does not exist).
 pub type IniFiles = BTreeMap<String, Option<String>>;
 
-/// One setting a route wants in one file.
+/// Declarative request to set `key = value` inside `[section]` of `file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IniEdit {
+    /// Target INI filename key inside [`IniFiles`].
     pub file: String,
+    /// Target INI section name (matched case-insensitively without surrounding `[` / `]`).
     pub section: String,
+    /// Target INI key name (matched case-insensitively).
     pub key: String,
+    /// Desired string value to assign after `=`.
     pub value: String,
 }
 
-/// What one edit found, kept so it can be put back.
+/// Recovery metadata captured the *first* time a `(file, section, key)` tuple is touched by
+/// [`apply`] or [`apply_over`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchEntry {
+    /// Logical filename in [`IniFiles`].
     pub file: String,
+    /// Section name as requested by the initial [`IniEdit`].
     pub section: String,
+    /// Key name as requested by the initial [`IniEdit`].
     pub key: String,
-    /// The value before our first edit; `None` when the key was absent.
+    /// Original value text (preserving any trailing whitespace) before our first edit, or `None`
+    /// when `key` was absent from `section`.
     pub before: Option<String>,
-    /// Whether the file existed before our first edit.
+    /// `true` if `file` existed (`Some(_)`) in [`IniFiles`] prior to our first edit; `false` allows
+    /// [`restore`] to delete `file` (`None`) once all lines have been removed.
     pub file_existed: bool,
-    /// Whether the section existed before our first edit.
+    /// `true` if `[section]` already existed in `file` before our first edit; `false` allows
+    /// [`restore`] to remove `[section]` if it becomes empty after removing inserted keys.
     pub section_existed: bool,
-    /// Whether our first edit inserted the key line rather than changing one.
+    /// `true` when our first edit inserted a brand-new `key=value` line rather than updating an
+    /// existing key in place.
     pub inserted: bool,
-    /// Whether our first edit had to add a line ending to the old last line.
+    /// `true` when inserting this key or section forced adding a line ending to a previously
+    /// unterminated final line of `file`.
     pub eol_added: bool,
 }
 
-/// The recovery point for a set of INI edits.
+/// Ordered journal of [`PatchEntry`] records sufficient to reverse a batch of INI edits via
+/// [`restore`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PatchRecord {
+    /// Chronological list of first-touch recovery entries (deduplicated by `(file, section, key)`).
     pub edits: Vec<PatchEntry>,
 }
 
 impl PatchRecord {
-    /// The exact text of the patch record file.
+    /// Serialize this [`PatchRecord`] into the `flat3d-ini-patch 1` tab-escaped wire format.
     pub fn to_text(&self) -> String {
         let mut text = String::new();
         text.push_str(HEADER);
@@ -66,7 +127,12 @@ impl PatchRecord {
         text
     }
 
-    /// Read a patch record, or say why the text is not one.
+    /// Parse a `flat3d-ini-patch 1` text payload back into a [`PatchRecord`].
+    ///
+    /// # Errors
+    /// Returns a descriptive `Err(String)` if the version header is missing, an unrecognized tag
+    /// line appears, required tab columns are truncated, or any boolean flag is neither `"1"` nor
+    /// `"0"`.
     pub fn from_text(text: &str) -> Result<PatchRecord, String> {
         let mut lines = text.split('\n');
         if lines.next() != Some(HEADER) {
@@ -111,6 +177,7 @@ impl PatchRecord {
     }
 }
 
+/// Encode a boolean as `"1"` or `"0"` for compact `flat3d-ini-patch 1` column serialization.
 fn flag(value: bool) -> &'static str {
     if value {
         "1"
@@ -119,6 +186,7 @@ fn flag(value: bool) -> &'static str {
     }
 }
 
+/// Decode a `"1"` / `"0"` flag column from a `flat3d-ini-patch 1` row.
 fn parse_flag(value: Option<&str>) -> Result<bool, String> {
     match value {
         Some("1") => Ok(true),
@@ -127,12 +195,18 @@ fn parse_flag(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// Apply a fresh set of edits and record how to undo them.
+/// Apply `edits` against a clean baseline `files` map, returning the updated [`IniFiles`] and a
+/// fresh [`PatchRecord`] capturing how to restore every modified or created file.
 pub fn apply(edits: &[IniEdit], files: &IniFiles) -> (IniFiles, PatchRecord) {
     apply_over(&PatchRecord::default(), edits, files)
 }
 
-/// Apply edits on top of an existing record, keeping each key's first earlier value.
+/// Apply `edits` on top of `files` while extending an existing [`PatchRecord`].
+///
+/// Groups edits by filename, detects each existing file's native line ending (`\r\n` vs `\n`,
+/// defaulting new files to `\r\n`), applies each edit in order, and appends a [`PatchEntry`] to the
+/// merged record **only** when `(file, section, key)` is not already recorded in `record` (matched
+/// via [`same_setting`]).
 pub fn apply_over(
     record: &PatchRecord,
     edits: &[IniEdit],
@@ -178,7 +252,19 @@ pub fn apply_over(
     (out, PatchRecord { edits: merged })
 }
 
-/// Put every patched key back, even where the game changed it since.
+/// Revert every key, section, and file recorded in `record` inside `files`, preserving any
+/// unrelated keys or sections added or modified by the game since `apply` ran.
+///
+/// Restoration executes three reverse-order passes per file:
+/// 1. **Value Restoration**: Keys that had `before: Some(val)` are restored to `val` (re-creating
+///    the key/section/file if the game deleted it).
+/// 2. **Inserted-Key Removal**: Keys with `before: None` are deleted, tracking the preceding line
+///    whenever `entry.eol_added` was set.
+/// 3. **Empty Created-Section Pruning**: Sections with `section_existed == false` that now contain
+///    only whitespace lines are drained, again tracking `eol_added`.
+///
+/// Finally, strips any synthetic trailing newline if the original unterminated final line is back
+/// at EOF, and maps `file` back to `None` if `!first.file_existed && lines.is_empty()`.
 pub fn restore(record: &PatchRecord, files: &IniFiles) -> IniFiles {
     let mut out = files.clone();
 
@@ -246,18 +332,31 @@ pub fn restore(record: &PatchRecord, files: &IniFiles) -> IniFiles {
     out
 }
 
+/// Check whether `entry` and `edit` target the same file (exact match) and the same INI section and
+/// key (ASCII case-insensitive).
 fn same_setting(entry: &PatchEntry, edit: &IniEdit) -> bool {
     entry.file == edit.file
         && entry.section.eq_ignore_ascii_case(&edit.section)
         && entry.key.eq_ignore_ascii_case(&edit.key)
 }
 
+/// Internal outcome flags returned by [`apply_edit`] for recording a first-touch [`PatchEntry`].
 struct Applied {
+    /// Whether `[edit.section]` was already present in `lines`.
     section_existed: bool,
+    /// Whether `key=value` was inserted as a new line rather than updating an existing key.
     inserted: bool,
+    /// Whether appending at EOF required adding a line terminator to the previous last line.
     eol_added: bool,
 }
 
+/// Mutate `lines` to satisfy `edit`, returning [`Applied`] provenance flags.
+///
+/// - If `[edit.section]` is absent, appends `[section]` and `key=value` at EOF.
+/// - If `edit.key` already exists inside `[edit.section]`, updates its value in place via
+///   [`replace_value`] (preserving key spelling and `=` spacing).
+/// - Otherwise inserts `key=value` at the end of `[edit.section]` (right before the next section
+///   header or EOF).
 fn apply_edit(lines: &mut Vec<IniLine>, edit: &IniEdit, eol: &str) -> Applied {
     let Some(section) = find_section(lines, &edit.section) else {
         let eol_added = append_line(lines, format!("[{}]", edit.section), eol);
@@ -287,6 +386,8 @@ fn apply_edit(lines: &mut Vec<IniLine>, edit: &IniEdit, eol: &str) -> Applied {
     }
 }
 
+/// Restore `entry.key` inside `[entry.section]` back to its pre-3D `value`, re-inserting the key
+/// or appending `[entry.section]` if the game removed it during gameplay.
 fn restore_key(lines: &mut Vec<IniLine>, entry: &PatchEntry, value: &str, eol: &str) {
     let Some(section) = find_section(lines, &entry.section) else {
         append_line(lines, format!("[{}]", entry.section), eol);
@@ -302,6 +403,8 @@ fn restore_key(lines: &mut Vec<IniLine>, entry: &PatchEntry, value: &str, eol: &
     }
 }
 
+/// Delete an inserted key (`entry.before == None`) from `[entry.section]`, returning the text of
+/// the immediately preceding line so [`restore`] can undo `eol_added` when appropriate.
 fn remove_key(lines: &mut Vec<IniLine>, entry: &PatchEntry) -> Option<String> {
     let section = find_section(lines, &entry.section)?;
     let end = section_end(lines, section);
@@ -311,6 +414,8 @@ fn remove_key(lines: &mut Vec<IniLine>, entry: &PatchEntry) -> Option<String> {
     previous
 }
 
+/// Return `true` when `[name]` exists and contains only empty or whitespace-only lines up to the
+/// next section header (meaning no game-added keys or comments remain inside it).
 fn section_is_empty(lines: &[IniLine], name: &str) -> bool {
     let Some(section) = find_section(lines, name) else {
         return false;
@@ -321,6 +426,8 @@ fn section_is_empty(lines: &[IniLine], name: &str) -> bool {
         .all(|line| trimmed(&line.text).is_empty())
 }
 
+/// Remove `[entry.section]` and its body (`section..end`), returning the text of the line right
+/// before `[entry.section]` for `eol_added` trailing-newline recovery.
 fn remove_section(lines: &mut Vec<IniLine>, entry: &PatchEntry) -> Option<String> {
     let section = find_section(lines, &entry.section)?;
     let end = section_end(lines, section);
@@ -329,12 +436,18 @@ fn remove_section(lines: &mut Vec<IniLine>, entry: &PatchEntry) -> Option<String
     previous
 }
 
+/// Lossless representation of a single line in an INI file separating body text from its exact
+/// original line terminator (`"\r\n"`, `"\n"`, or `""` at an unterminated EOF).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IniLine {
+    /// Line characters excluding the trailing `\r\n` or `\n` line break.
     text: String,
+    /// Exact line break (`"\r\n"`, `"\n"`, or `""`) originally following `text`.
     ending: String,
 }
 
+/// Split `text` into [`IniLine`] items while preserving every line's exact `\r\n`, `\n`, or empty
+/// EOF terminator.
 fn parse_lines(text: &str) -> Vec<IniLine> {
     text.split_inclusive('\n')
         .map(|part| {
@@ -358,6 +471,7 @@ fn parse_lines(text: &str) -> Vec<IniLine> {
         .collect()
 }
 
+/// Concatenate `lines` back into a single string without normalizing or altering any line endings.
 fn render_lines(lines: &[IniLine]) -> String {
     let mut text = String::new();
     for line in lines {
@@ -367,6 +481,8 @@ fn render_lines(lines: &[IniLine]) -> String {
     text
 }
 
+/// Detect the dominant line ending (`\r\n` or `\n`) of `lines` from its first terminated line,
+/// defaulting to [`CRLF`] when no line has an ending yet.
 fn file_eol(lines: &[IniLine]) -> &'static str {
     for line in lines {
         if line.ending == CRLF {
@@ -379,10 +495,13 @@ fn file_eol(lines: &[IniLine]) -> &'static str {
     CRLF
 }
 
+/// Strip leading spaces and horizontal tabs (`' '` and `'\t'`) without touching trailing `\r`.
 fn trimmed(text: &str) -> &str {
     text.trim_start_matches([' ', '\t'])
 }
 
+/// Parse an INI `[Section]` header line, returning the trimmed section name inside `[...]` or
+/// `None` if `text` is not a section header.
 fn section_name(text: &str) -> Option<&str> {
     let text = trimmed(text);
     let rest = text.strip_prefix('[')?;
@@ -390,6 +509,8 @@ fn section_name(text: &str) -> Option<&str> {
     Some(rest[..end].trim())
 }
 
+/// Parse an active INI `Key = Value` line (ignoring blank lines, `;` / `#` comments, and `[Section]`
+/// headers), returning `(trimmed_key, byte_index_right_after_equals)`.
 fn key_value(text: &str) -> Option<(&str, usize)> {
     let trimmed = trimmed(text);
     if trimmed.is_empty()
@@ -407,24 +528,31 @@ fn key_value(text: &str) -> Option<(&str, usize)> {
     Some((key, equals + 1))
 }
 
+/// Return the line index of the first `[name]` section header (matched ASCII case-insensitively).
 fn find_section(lines: &[IniLine], name: &str) -> Option<usize> {
     lines.iter().position(|line| {
         section_name(&line.text).is_some_and(|found| found.eq_ignore_ascii_case(name))
     })
 }
 
+/// Return the exclusive end line index of the section starting at `section` (either the index of
+/// the next `[...]` header or `lines.len()`).
 fn section_end(lines: &[IniLine], section: usize) -> usize {
     (section + 1..lines.len())
         .find(|&i| section_name(&lines[i].text).is_some())
         .unwrap_or(lines.len())
 }
 
+/// Search `lines[start..end]` for the first active `key = ...` assignment matching `key`
+/// case-insensitively.
 fn find_key(lines: &[IniLine], start: usize, end: usize, key: &str) -> Option<usize> {
     (start..end).find(|&i| {
         key_value(&lines[i].text).is_some_and(|(found, _)| found.eq_ignore_ascii_case(key))
     })
 }
 
+/// Extract the pre-edit value of `key` inside `[section]` (stripping leading spaces/tabs after `=`
+/// while keeping any trailing whitespace intact so [`restore`] reproduces it byte-for-byte).
 fn earlier_value(lines: &[IniLine], section: &str, key: &str) -> Option<String> {
     let section = find_section(lines, section)?;
     let end = section_end(lines, section);
@@ -437,6 +565,8 @@ fn earlier_value(lines: &[IniLine], section: &str, key: &str) -> Option<String> 
     )
 }
 
+/// Replace the value portion of `line` with `value` while preserving the original key casing,
+/// leading indentation, `=` character, and any spaces/tabs immediately following `=`.
 fn replace_value(line: &mut IniLine, value: &str) {
     let Some((_, value_start)) = key_value(&line.text) else {
         return;
@@ -447,6 +577,8 @@ fn replace_value(line: &mut IniLine, value: &str) {
     line.text.push_str(value);
 }
 
+/// Append a new `IniLine` terminated by `eol` to `lines`, adding `eol` to the previous final line
+/// first if it had an empty `ending` (and returning `true` when that synthetic EOL was added).
 fn append_line(lines: &mut Vec<IniLine>, text: String, eol: &str) -> bool {
     let mut eol_added = false;
     if let Some(last) = lines.last_mut() {
@@ -462,6 +594,8 @@ fn append_line(lines: &mut Vec<IniLine>, text: String, eol: &str) -> bool {
     eol_added
 }
 
+/// Insert a new `IniLine` at index `at` (delegating to [`append_line`] when `at == lines.len()` so
+/// unterminated EOF lines still record `eol_added = true`).
 fn insert_line(lines: &mut Vec<IniLine>, at: usize, text: String, eol: &str) -> bool {
     if at == lines.len() {
         return append_line(lines, text, eol);
@@ -476,6 +610,7 @@ fn insert_line(lines: &mut Vec<IniLine>, at: usize, text: String, eol: &str) -> 
     false
 }
 
+/// Remove the [`IniLine`] at index `at`.
 fn remove_line(lines: &mut Vec<IniLine>, at: usize) {
     lines.remove(at);
 }
