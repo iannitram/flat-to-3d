@@ -1,3 +1,6 @@
+//! Contract tests locking the Game Mode Decky TypeScript frontend (`decky/src/engine.ts` and
+//! `decky/src/types.ts`) against `flat3d_inject::cli::COMMANDS` and `flat3d_inject::api` (`#439`).
+
 use flat3d_inject::{
     api,
     cli::{self, AnyCommand},
@@ -20,19 +23,38 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
         ("status", vec!["status"], vec!["status"]),
         ("rows", vec!["rows"], vec!["rows"]),
         (
+            "rows",
+            vec!["rows", "--filter", "works-now"],
+            vec!["rows", "--filter"],
+        ),
+        (
             "setSwitch",
             vec!["switch", "set", "5", "on"],
             vec!["switch", "set", "on"],
         ),
         (
             "launch",
-            vec!["launch", "add", "--json", "--options", "%command% -dx11"],
-            vec!["launch", "--json", "--options"],
+            vec![
+                "launch",
+                "add",
+                "--appid",
+                "5",
+                "--options",
+                "%command% -dx11",
+            ],
+            vec!["launch", "--appid", "--options"],
         ),
         (
             "launch",
-            vec!["launch", "remove", "--json", "--options", "%command% -dx11"],
-            vec!["launch", "--json", "--options"],
+            vec![
+                "launch",
+                "remove",
+                "--appid",
+                "5",
+                "--options",
+                "%command% -dx11",
+            ],
+            vec!["launch", "--appid", "--options"],
         ),
         ("doctor", vec!["doctor"], vec!["doctor"]),
         ("collection", vec!["collection"], vec!["collection"]),
@@ -58,6 +80,11 @@ fn every_decky_wrapper_is_listed_and_dispatches_with_main_json() {
             let line = line.trim();
             let rest = line.strip_prefix("export const ")?;
             let (name, rhs) = rest.split_once('=')?;
+            assert!(
+                !rhs.contains("\"--json\"") && !rhs.contains("'--json'"),
+                "{}: must not pass --json because decky/main.py appends it once",
+                name.trim()
+            );
             rhs.contains("engine<").then(|| name.trim().to_string())
         })
         .collect();
@@ -108,23 +135,36 @@ fn keys(value: &Value) -> BTreeSet<String> {
     value.as_object().unwrap().keys().cloned().collect()
 }
 
-#[test]
-fn decky_error_codes_and_type_mirrors_match_rust() {
-    let engine = engine_source();
-    let type_source = type_source();
-    let error_line = engine
+fn union_literals(type_source: &str, prefix: &str) -> BTreeSet<String> {
+    let line = type_source
         .lines()
-        .find(|line| line.starts_with("export type ErrorCode"))
-        .unwrap();
-    let codes: BTreeSet<String> = error_line
-        .split('"')
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("missing `{prefix}` in decky/src/types.ts"));
+    line.split('"')
         .skip(1)
         .step_by(2)
         .map(str::to_string)
-        .collect();
+        .collect()
+}
+
+#[test]
+fn decky_error_codes_and_type_mirrors_match_rust() {
+    let type_source = type_source();
+
     assert_eq!(
-        codes,
+        union_literals(&type_source, "export type ErrorCode"),
         api::ERROR_CODES.iter().map(|s| (*s).to_string()).collect()
+    );
+    assert_eq!(
+        union_literals(&type_source, "export type GlassesState"),
+        [
+            api::GlassesState::NotConnected,
+            api::GlassesState::Normal,
+            api::GlassesState::ThreeD,
+        ]
+        .into_iter()
+        .map(|state| state.as_str().to_string())
+        .collect()
     );
 
     let values = [
@@ -136,8 +176,34 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
             }),
         ),
         (
+            "Game",
+            json!(api::Game {
+                appid: 1,
+                store_key: "steam:1".into(),
+                name: "Game".into(),
+                install_dir: "/games/Game".into(),
+                status: "works-now".into(),
+                has_recipe: true,
+            }),
+        ),
+        (
+            "Recipe",
+            json!(api::Recipe {
+                appid: 1,
+                name: "Game".into(),
+                status: "works-now".into(),
+                route: "uevr".into(),
+                engine: "Unreal Engine 5".into(),
+                api: "dx12".into(),
+                mod_url: "none".into(),
+                free: "yes".into(),
+                safe: "yes".into(),
+                checked: "2026-12-12".into(),
+            }),
+        ),
+        (
             "GameRow",
-            json!(flat3d_inject::face::rows::GameRow {
+            json!(api::GameRow {
                 appid: 1,
                 name: "Game".into(),
                 status: "works-now".into(),
@@ -147,6 +213,27 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
                 plays_3d: true,
                 flat_reason: None,
             }),
+        ),
+        (
+            "InjectResult",
+            json!(api::InjectResult {
+                appid: 1,
+                route: "uevr".into(),
+                launched: false,
+                summary: "prepared".into(),
+            }),
+        ),
+        (
+            "UndoResult",
+            json!(api::UndoResult {
+                appid: 1,
+                restored: vec![],
+                summary: "clean".into(),
+            }),
+        ),
+        (
+            "SwitchState",
+            json!(api::SwitchState { appid: 1, on: true }),
         ),
         (
             "LaunchText",
@@ -171,8 +258,19 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
             }),
         ),
         (
-            "SwitchState",
-            json!(api::SwitchState { appid: 1, on: true }),
+            "InstallReport",
+            json!(api::InstallReport {
+                written: vec![],
+                ran: vec![],
+                summary: "installed".into(),
+            }),
+        ),
+        (
+            "SetupReport",
+            json!(api::SetupReport {
+                steps: vec![],
+                summary: "fetched".into(),
+            }),
         ),
         (
             "DoctorCheck",
@@ -190,7 +288,26 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
                 checks: vec![]
             }),
         ),
+        (
+            "ApiError",
+            json!(api::ApiError {
+                code: "io".into(),
+                message: "failed".into(),
+            }),
+        ),
     ];
+
+    let declared_interfaces: BTreeSet<String> = type_source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("export interface ")?;
+            Some(rest.split_whitespace().next()?.to_string())
+        })
+        .collect();
+    let expected_interfaces: BTreeSet<String> =
+        values.iter().map(|(name, _)| (*name).to_string()).collect();
+    assert_eq!(declared_interfaces, expected_interfaces);
+
     for (name, sample) in values {
         let prefix = format!("export interface {name} {{");
         let declaration = type_source

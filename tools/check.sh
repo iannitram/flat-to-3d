@@ -104,6 +104,7 @@ step_scope() {
 }
 step_decky() {
   [[ -f decky/package.json ]] || return 91
+  python3 tools/decky/gen_types.py --check || { step_fix='python3 tools/decky/gen_types.py'; return 1; }
   command -v pnpm >/dev/null 2>&1 || { step_why='pnpm is missing'; step_fix='install pnpm (CI uses 10.34.9)'; return 90; }
   if ((ci)); then pnpm -C decky install --frozen-lockfile && pnpm -C decky run typecheck && pnpm -C decky run build
   else pnpm -C decky install --frozen-lockfile --offline || { step_fix='run WP-21 Step 0 (pnpm fetch) once to warm the store'; return 1; }

@@ -4,7 +4,7 @@
   "author": "iannitram",
   "flags": [],
   "publish": {
-    "tags": ["vr", "3d"],
-    "description": "Will show link status, a 3D switch for each game, and headset battery and temperature in Game Mode."
+    "tags": ["3d", "sbs", "stereo"],
+    "description": "Shows glasses 3D display state and per-game 3D switches in Game Mode."
   }
 }
