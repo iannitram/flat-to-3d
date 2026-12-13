@@ -35,6 +35,10 @@
 //! 6. **Atomic Commit**: Writes `.flat3d-fetch` inside `.<version>.tmp/out`, atomically renames
 //!    `.<version>.tmp/out` to `<cache_dir>/<key>/<version>`, and removes `.<version>.tmp`.
 //!
+//! [`setup_fetch`] wraps [`pin`], [`is_fetched`], and [`fetch`] into the high-level
+//! [`crate::api::SetupReport`] summary consumed directly by Desktop Mode's **Setup** screen and by
+//! `flat3d-inject setup fetch <key> [--json]`.
+//!
 //! # `packaging/pins` Line Format
 //! ```text
 //! uevr.version: nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d
@@ -45,7 +49,7 @@
 //! uevr.fetch: auto
 //! ```
 
-use crate::api::ApiError;
+use crate::api::{ApiError, SetupReport};
 use crate::exec::CommandRunner;
 use crate::paths::EnginePaths;
 use std::collections::BTreeMap;
@@ -331,6 +335,35 @@ pub fn is_fetched(pin: &Pin, p: &EnginePaths) -> bool {
 pub struct FetchOpts {
     /// When `true`, allows `file://` URLs alongside `https://` for hermetic offline test fixtures.
     pub allow_file: bool,
+}
+
+/// Resolves `key` in `packaging/pins`, downloads and SHA-256-verifies the artifact into
+/// `p.cache()` if not already cached, and returns a [`SetupReport`] distinguishing `"cached"`
+/// hits from freshly `"fetched"` downloads.
+///
+/// # Errors
+/// - `"not-found"` if `key` is absent from `packaging/pins`.
+/// - `"refused"` if `key` is `fetch: manual` or its SHA-256 digest in `packaging/pins` is still
+///   [`TBD`].
+/// - `"command-failed"` or `"io"` if `curl`, checksum verification, archive extraction, or cache
+///   directory writes fail.
+pub fn setup_fetch(
+    key: &str,
+    p: &EnginePaths,
+    r: &mut dyn CommandRunner,
+) -> Result<SetupReport, ApiError> {
+    let pin = pin(key).map_err(ApiError::from)?;
+    let cached = is_fetched(&pin, p);
+    let dir = fetch(&pin, p, r).map_err(ApiError::from)?;
+    let dir = dir.display().to_string();
+    Ok(SetupReport {
+        steps: vec![format!(
+            "{} {}",
+            if cached { "cached" } else { "fetched" },
+            dir
+        )],
+        summary: format!("{} {} is ready in {}", key, pin.version, dir),
+    })
 }
 
 /// Ensure `pin` is downloaded, byte-size and SHA-256 verified, unpacked, and atomically committed

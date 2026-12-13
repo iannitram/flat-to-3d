@@ -11,10 +11,11 @@
 
 use std::collections::BTreeMap;
 
+use super::{status_colour, status_label};
 use crate::api::{Game, GlassesState};
 use crate::launch_decision::{decide, LaunchDecision};
 use crate::recipes::{Recipe, StoreKey};
-use crate::status::{filter_by_status, sort_games, status_colour, status_label};
+use crate::status::{filter_by_status, sort_games};
 use crate::switches::Settings;
 
 /// Complete presentation row for one installed game in the **Games** tab of Desktop Mode or the

@@ -3,7 +3,8 @@
 #[path = "support/scenes.rs"]
 mod scenes;
 
-use flat3d_inject::cli::{self, engine, Command, Ctx, SideEffect};
+use flat3d_inject::api::{ApiError, Response};
+use flat3d_inject::cli::{self, Command, Ctx, SideEffect};
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::steam;
 use flat3d_inject::testing::FakeRunner;
@@ -38,17 +39,25 @@ fn decode_hex_file(path: &Path) -> Vec<u8> {
         .collect()
 }
 
-fn run(
-    paths: &EnginePaths,
-    command: Command,
-) -> Result<serde_json::Value, flat3d_inject::api::ApiError> {
+fn run_ctx(ctx: &mut Ctx<'_>, command: Command) -> Result<serde_json::Value, ApiError> {
+    let args = vec![command.name().to_string(), "--json".to_string()];
+    let out = cli::execute_with(&args, ctx);
+    let resp: Response<serde_json::Value> = serde_json::from_str(out.stdout.trim()).unwrap();
+    if resp.ok {
+        Ok(resp.data.unwrap())
+    } else {
+        Err(resp.error.unwrap())
+    }
+}
+
+fn run(paths: &EnginePaths, command: Command) -> Result<serde_json::Value, ApiError> {
     let mut runner = FakeRunner::new();
     let mut ctx = Ctx {
         paths,
         runner: &mut runner,
         json: true,
     };
-    engine::run(&command, &mut ctx)
+    run_ctx(&mut ctx, command)
 }
 
 #[test]
@@ -263,8 +272,8 @@ fn list_and_status_are_read_only_and_the_registry_says_read_only() {
         runner: &mut runner,
         json: true,
     };
-    engine::run(&Command::List, &mut ctx).unwrap();
-    engine::run(&Command::Status, &mut ctx).unwrap();
+    run_ctx(&mut ctx, Command::List).unwrap();
+    run_ctx(&mut ctx, Command::Status).unwrap();
     assert!(runner.ran.is_empty());
     assert_eq!(tree_bytes(&paths.home), before_home);
     assert_eq!(tree_bytes(runtime), before_runtime);

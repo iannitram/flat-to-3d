@@ -1,5 +1,5 @@
-//! `View`-group CLI parser and handlers (`rows`, `launch`, `collection`, `logs`) serving pre-computed
-//! presentation models primarily to the Game Mode Decky QAM plugin.
+//! `View`-group CLI parsers and handlers (`rows`, `launch`, `collection`, `logs`) serving
+//! pre-computed presentation models primarily to the Game Mode Decky QAM plugin.
 //!
 //! # Architectural Role & Dual-Face Parity
 //! While Desktop Mode (`crates/app`) calls [`crate::face::rows`], [`crate::launch_options`],
@@ -23,7 +23,7 @@
 //!   lines from `~/.local/state/flat3d/run.log` and `$XDG_RUNTIME_DIR/flat3d/runs/`
 //!   ([`crate::api::LogLines`]).
 
-use super::{Ctx, ViewCommand};
+use super::{AnyCommand, Ctx, ViewCommand};
 use crate::{
     api::{self, ApiError},
     face,
@@ -33,89 +33,154 @@ use crate::{
 /// by `tools/docs/check.py`).
 const VIEW_USAGE: &str = "usage: flat3d-inject rows [--filter <status>|all] | launch add|remove [--appid <appid>] --options <string> | collection [--current <appids>] | logs [--limit <n>]";
 
-/// Returns `VIEW_USAGE` as an owned `String` for `Err` branches in [`parse`].
+/// Returns `VIEW_USAGE` as an owned `String` for `Err` branches in view parsers.
 fn usage() -> String {
     VIEW_USAGE.to_string()
+}
+
+/// Row parser for `flat3d-inject rows [--filter <status>|all]` in [`super::COMMANDS`].
+pub fn parse_rows(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    if args.first().map(String::as_str) != Some("rows") {
+        return None;
+    }
+    let parsed = match args {
+        [_] => Ok(ViewCommand::Rows {
+            filter: "all".into(),
+        }),
+        [_, flag, filter] if flag == "--filter" => Ok(ViewCommand::Rows {
+            filter: filter.clone(),
+        }),
+        _ => Err(usage()),
+    };
+    Some(parsed.map(AnyCommand::View))
+}
+
+/// Row parser for `flat3d-inject launch add|remove [--appid <appid>] --options <options>` in
+/// [`super::COMMANDS`].
+pub fn parse_launch(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    if args.first().map(String::as_str) != Some("launch") {
+        return None;
+    }
+    let build = |verb: &str, options: &String, appid: Option<&String>| {
+        let appid = appid.map(|value| value.parse::<u32>()).transpose();
+        match appid {
+            Ok(appid) if verb == "add" || verb == "remove" => Ok(ViewCommand::Launch {
+                add: verb == "add",
+                options: options.clone(),
+                appid,
+            }),
+            _ => Err(usage()),
+        }
+    };
+    let parsed = match args {
+        [_, verb, flag, options] if flag == "--options" => build(verb, options, None),
+        [_, verb, app_flag, appid, flag, options]
+            if app_flag == "--appid" && flag == "--options" =>
+        {
+            build(verb, options, Some(appid))
+        }
+        _ => Err(usage()),
+    };
+    Some(parsed.map(AnyCommand::View))
+}
+
+/// Row parser for `flat3d-inject collection [--current <appids>]` in [`super::COMMANDS`].
+///
+/// Treats `--current ""` (an empty CSV string passed by Decky when Steam's `"3D Ready"` collection
+/// currently holds zero apps) as `Some(Vec::new())`.
+pub fn parse_collection(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    if args.first().map(String::as_str) != Some("collection") {
+        return None;
+    }
+    let parsed = match args {
+        [_] => Ok(ViewCommand::Collection { current: None }),
+        [_, flag, csv] if flag == "--current" => {
+            if csv.is_empty() {
+                Ok(ViewCommand::Collection {
+                    current: Some(Vec::new()),
+                })
+            } else {
+                csv.split(',')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|current| ViewCommand::Collection {
+                        current: Some(current),
+                    })
+                    .map_err(|_| usage())
+            }
+        }
+        _ => Err(usage()),
+    };
+    Some(parsed.map(AnyCommand::View))
+}
+
+/// Row parser for `flat3d-inject logs [--limit <n>]` in [`super::COMMANDS`].
+///
+/// Rejects `--limit 0` with `VIEW_USAGE` so callers never request an ambiguous zero-line slice.
+pub fn parse_logs(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    if args.first().map(String::as_str) != Some("logs") {
+        return None;
+    }
+    let parsed = match args {
+        [_] => Ok(ViewCommand::Logs {
+            limit: face::logs::DEFAULT_LOG_LINES,
+        }),
+        [_, flag, n] if flag == "--limit" => n
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .map(|limit| ViewCommand::Logs { limit })
+            .ok_or_else(usage),
+        _ => Err(usage()),
+    };
+    Some(parsed.map(AnyCommand::View))
 }
 
 /// Attempts to parse `args` (with `--json` already stripped before `--`) into a [`ViewCommand`].
 ///
 /// Returns `None` when `args[0]` is not one of `"rows"`, `"launch"`, `"collection"`, or `"logs"`.
-///
-/// # Edge-Case Parsing Rules
-/// - `collection --current ""` (an empty string passed by Decky when the `"3D Ready"` collection
-///   currently has zero apps) parses cleanly to `Some(Vec::new())` rather than failing integer
-///   parsing on an empty CSV token.
-/// - `logs --limit 0` is rejected (`.filter(|limit| *limit > 0)`) with `VIEW_USAGE` so callers
-///   never request an ambiguous zero-line log slice.
 pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
-    let command = args.first().map(String::as_str)?;
-    let parsed = match command {
-        "rows" => match args {
-            [_] => Ok(ViewCommand::Rows {
-                filter: "all".into(),
-            }),
-            [_, flag, filter] if flag == "--filter" => Ok(ViewCommand::Rows {
-                filter: filter.clone(),
-            }),
-            _ => Err(usage()),
-        },
-        "launch" => {
-            let parse = |verb: &str, options: &String, appid: Option<&String>| {
-                let appid = appid.map(|value| value.parse::<u32>()).transpose();
-                match appid {
-                    Ok(appid) if verb == "add" || verb == "remove" => Ok(ViewCommand::Launch {
-                        add: verb == "add",
-                        options: options.clone(),
-                        appid,
-                    }),
-                    _ => Err(usage()),
-                }
-            };
-            match args {
-                [_, verb, flag, options] if flag == "--options" => parse(verb, options, None),
-                [_, verb, app_flag, appid, flag, options]
-                    if app_flag == "--appid" && flag == "--options" =>
-                {
-                    parse(verb, options, Some(appid))
-                }
-                _ => Err(usage()),
-            }
+    for parser in [parse_rows, parse_launch, parse_collection, parse_logs] {
+        if let Some(result) = parser(args) {
+            return Some(result.map(|cmd| match cmd {
+                AnyCommand::View(view) => view,
+                other => unreachable!("view parser returned {other:?}"),
+            }));
         }
-        "collection" => match args {
-            [_] => Ok(ViewCommand::Collection { current: None }),
-            [_, flag, csv] if flag == "--current" => {
-                if csv.is_empty() {
-                    Ok(ViewCommand::Collection {
-                        current: Some(Vec::new()),
-                    })
-                } else {
-                    csv.split(',')
-                        .map(str::parse::<u32>)
-                        .collect::<Result<Vec<_>, _>>()
-                        .map(|current| ViewCommand::Collection {
-                            current: Some(current),
-                        })
-                        .map_err(|_| usage())
-                }
-            }
-            _ => Err(usage()),
-        },
-        "logs" => match args {
-            [_] => Ok(ViewCommand::Logs {
-                limit: face::logs::DEFAULT_LOG_LINES,
-            }),
-            [_, flag, n] if flag == "--limit" => n
-                .parse::<usize>()
-                .ok()
-                .filter(|limit| *limit > 0)
-                .map(|limit| ViewCommand::Logs { limit })
-                .ok_or_else(usage),
-            _ => Err(usage()),
-        },
-        _ => return None,
+    }
+    None
+}
+
+/// Row execution handler for `flat3d-inject rows` in [`super::COMMANDS`].
+pub fn run_rows(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
+    let AnyCommand::View(view @ ViewCommand::Rows { .. }) = cmd else {
+        return Err(ApiError::new("usage", VIEW_USAGE));
     };
-    Some(parsed)
+    run(view, ctx)
+}
+
+/// Row execution handler for `flat3d-inject launch` in [`super::COMMANDS`].
+pub fn run_launch(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
+    let AnyCommand::View(view @ ViewCommand::Launch { .. }) = cmd else {
+        return Err(ApiError::new("usage", VIEW_USAGE));
+    };
+    run(view, ctx)
+}
+
+/// Row execution handler for `flat3d-inject collection` in [`super::COMMANDS`].
+pub fn run_collection(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
+    let AnyCommand::View(view @ ViewCommand::Collection { .. }) = cmd else {
+        return Err(ApiError::new("usage", VIEW_USAGE));
+    };
+    run(view, ctx)
+}
+
+/// Row execution handler for `flat3d-inject logs` in [`super::COMMANDS`].
+pub fn run_logs(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
+    let AnyCommand::View(view @ ViewCommand::Logs { .. }) = cmd else {
+        return Err(ApiError::new("usage", VIEW_USAGE));
+    };
+    run(view, ctx)
 }
 
 /// Executes a parsed [`ViewCommand`] against `ctx.paths` and serializes its [`crate::api`] DTO into
@@ -123,7 +188,7 @@ pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
 ///
 /// Note on `ViewCommand::Launch`: launch options are recorded into the game's journal **only** when
 /// `*add` is `true`, `appid` is `Some`, and `options != original`—preventing redundant idempotent
-/// `launch add` calls from overwriting `before` with an already-wrapped launch line!
+/// `launch add` calls from overwriting `before` with an already-wrapped launch line.
 pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
     let p = ctx.paths;
     match cmd {

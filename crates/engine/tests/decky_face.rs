@@ -73,6 +73,7 @@ fn every_decky_wrapper_is_listed_and_dispatches_with_main_json() {
         assert!(matches!(
             parsed.command,
             AnyCommand::View(_)
+                | AnyCommand::Switch(_)
                 | AnyCommand::System(_)
                 | AnyCommand::Engine(_)
                 | AnyCommand::Doctor(_)
