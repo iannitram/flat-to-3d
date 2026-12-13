@@ -1,6 +1,7 @@
 # Seed (OD6): untested until sessions/a3-sortie.toml passes; real recipe lands in recipes/ at works-now.
 name: ACE COMBAT 7: SKIES UNKNOWN
 stereo-status: untested
+route: uevr
 stereo-route: uevr 2d screen mode + keton profile
 stereo-engine: unreal 4
 stereo-api: dx11

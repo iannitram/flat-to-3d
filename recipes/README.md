@@ -1,6 +1,6 @@
 # Recipes
 
-One file per game, with `name` plus the eight stereo keys (`docs/notes/DECISIONS.md`, "Recipe keys"). This folder holds the six 1.0 games' recipes (SPEC), versioned with the code and read by the Rust engine (`crates/engine/src/recipes.rs`). The file format is set by the recipes issue. For 1.0 the engine needs Spider-Man 2's recipe (SPEC M12); the owner's per-game notes elsewhere stay notes.
+One file per game, with `name` plus the eight stereo keys and an optional exact `route` key (`docs/notes/DECISIONS.md`, "Recipe keys", ruling 74). This folder holds the six 1.0 games' recipes (SPEC), versioned with the code and read by the Rust engine (`crates/engine/src/recipes.rs`). The file format is set by the recipes issue. For 1.0 the engine needs Spider-Man 2's recipe (SPEC M12); the owner's per-game notes elsewhere stay notes.
 
 ## Format
 
@@ -8,7 +8,7 @@ One file per game, named `<appid>-<slug>.recipe`: the Steam appid, a dash, then 
 
 Each line is one `key: value` pair, split at the first `:`. A line starting with `#` is a comment, and blank lines are skipped. One pair of double quotes around a value is dropped, so `"yes"` and `yes` are the same.
 
-Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, and the loader ignores it.
+Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. When an engine route exists for the game (`uevr`, `geo11`, `aw2`), the file also carries `route: <id>` naming that exact registered route id (ruling 74); `stereo-route` is human-facing description only and is never read to choose a route. A recipe with no `route` key loads cleanly and always runs flat; a recipe with an unknown `route` id fails at load. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, validated against the chosen route's `RouteHandler`.
 
 A complete example:
 
@@ -16,18 +16,18 @@ A complete example:
 # Marvel's Spider-Man 2
 name: Marvel's Spider-Man 2
 stereo-status: build
-stereo-route: build: port spidy stereo screen
+stereo-route: build: fork of sm2vr, full sbs 3840x1080
 stereo-engine: custom
 stereo-api: dx12
-stereo-mod: none
+stereo-mod: https://github.com/howesjamie5-code/SM2VR
 stereo-free: "yes"
 stereo-safe: "yes"
-stereo-checked: 2026-10-31
+stereo-checked: 2026-12-11
 ```
 
 ## Route settings
 
-A recipe's other keys are its route's settings, checked by `check_route_settings` in `crates/engine/src/recipes.rs`. A UEVR recipe must give `uevr-exe`; a Geo-11 recipe must give `geo11-fix` and `geo11-exe`. A key that is not in its route's list is refused.
+A recipe's other keys are its route's settings, checked by `check_route_settings` in `crates/engine/src/recipes.rs` through each route module's `RouteHandler` (`#434`). A `route: uevr` recipe must give `uevr-exe`; a `route: geo11` recipe must give `geo11-fix` and `geo11-exe`. Any key not in the route's allowed list (or any route setting when `route` is omitted) is refused.
 
 <!-- BEGIN GENERATED -->
 | Route | Key | Allowed values |
@@ -46,5 +46,5 @@ A recipe's other keys are its route's settings, checked by `check_route_settings
 | geo11 | `geo11-d3dx` | `key=value` pairs separated by `;` |
 | geo11 | `geo11-remove-first` | relative paths separated by `;` (no `..`, no leading `/`) |
 
-The port route takes no keys (`PORT_KEYS` is empty).
+The `aw2` route takes no route-specific keys.
 <!-- END GENERATED -->

@@ -1,3 +1,5 @@
+//! Shared UI `game_rows` presentation tests (`#432`, `#433`, `#434`).
+
 use flat3d_inject::api::{Game, GlassesState};
 use flat3d_inject::recipes::{Recipe, StoreKey};
 use flat3d_inject::rows::game_rows;
@@ -14,14 +16,21 @@ fn g(appid: u32, name: &str, status: &str, has_recipe: bool) -> Game {
     }
 }
 
-fn r(appid: u32, name: &str, status: &str, route: &str, safe: &str) -> (StoreKey, Recipe) {
+fn r(
+    appid: u32,
+    name: &str,
+    status: &str,
+    route_id: Option<&str>,
+    safe: &str,
+) -> (StoreKey, Recipe) {
     (
         StoreKey::Steam(appid),
         Recipe {
             appid,
             name: name.into(),
             status: status.into(),
-            route: route.into(),
+            route_id: route_id.map(str::to_string),
+            route: "descriptive route".into(),
             engine: "custom".into(),
             api: "dx12".into(),
             mod_url: "none".into(),
@@ -36,14 +45,14 @@ fn games() -> Vec<Game> {
     vec![
         g(3, "Untested One", "untested", false),
         g(2, "Control", "likely", true),
-        g(1, "Spider-Man 2", "works-now", true),
+        g(1, "ACE COMBAT 7", "works-now", true),
     ]
 }
 
 fn recipes() -> BTreeMap<StoreKey, Recipe> {
     BTreeMap::from([
-        r(1, "Spider-Man 2", "works-now", "build: port spidy", "yes"),
-        r(2, "Control", "likely", "geo-11", "yes"),
+        r(1, "ACE COMBAT 7", "works-now", Some("uevr"), "yes"),
+        r(2, "Control", "likely", Some("geo11"), "yes"),
     ])
 }
 

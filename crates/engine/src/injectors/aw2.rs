@@ -1,7 +1,8 @@
-//! Alan Wake 2 (Remedy Northlight engine) reversible renderer patching and `version.dll` staging.
+//! Alan Wake 2 (Remedy Northlight engine) reversible renderer patching and `version.dll` staging
+//! (`route: aw2`).
 //!
 //! # Architectural Purpose
-//! Remedy's Northlight engine in *Alan Wake 2* (`Route::Aw2`, M32 / W6) uses a custom Direct3D 12
+//! Remedy's Northlight engine in *Alan Wake 2* (`route: aw2`, M32 / W6) uses a custom Direct3D 12
 //! pipeline rather than Unreal Engine or Direct3D 11, so it cannot use UEVR or Geo-11. Instead,
 //! stereoscopic Full-SBS rendering on Linux/Proton + Xreal One Pro requires two coordinated on-disk
 //! changes before launch:
@@ -30,13 +31,63 @@
 //! - **Atomic Replacement & Reverse Rollback**: Backs up `renderer.ini`, atomically writes the
 //!   pretty-printed JSON update via [`crate::fsx::write_atomic`], backs up any pre-existing
 //!   `version.dll` (or records `version.dll` in `created`), copies `proxy_source` to `version.dll`,
-//!   and writes `.flat3d-aw2`. Any mid-flight error invokes [`rollback`] to delete newly created
-//!   files and restore backups in reverse order.
+//!   and writes `.flat3d-aw2`. Any mid-flight error invokes [`crate::undo::rollback`] to delete
+//!   newly created files and restore backups in reverse order.
 
+use crate::injectors::{ApplyContext, RouteEnv, RouteHandler};
+use crate::recipes::RouteSettings;
 use crate::undo::{Replaced, UndoRecord};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// [`RouteHandler`] implementation for Alan Wake 2's Northlight engine (`route: aw2`, `#434`).
+pub struct Aw2Route;
+
+/// Single static [`RouteHandler`] value exported by the Alan Wake 2 route module (`#434`).
+pub static ROUTE: Aw2Route = Aw2Route;
+
+impl RouteHandler for Aw2Route {
+    /// Returns `"aw2"`, matched against `route: aw2` in `.recipe` files.
+    fn id(&self) -> &'static str {
+        "aw2"
+    }
+
+    /// Alan Wake 2 takes zero route-specific tuning keys in `.recipe` files.
+    fn allowed_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Rejects any non-empty route settings for `aw2`.
+    fn check_settings(&self, settings: &RouteSettings) -> Result<(), String> {
+        if settings.is_empty() {
+            Ok(())
+        } else {
+            Err("route does not accept route settings".into())
+        }
+    }
+
+    /// Alan Wake 2 ships its cross-compiled `version.dll` proxy locally without `packaging/pins`
+    /// downloads.
+    fn pins_to_fetch(&self, _settings: &RouteSettings) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Reports the roadmap-tagged diagnostic when invoked through the Steam-folder `ensure_applied`
+    /// path before Epic store game-folder discovery (`#450`) is wired.
+    fn apply(&self, _ctx: &ApplyContext<'_>) -> Result<(UndoRecord, RouteEnv), String> {
+        Err(
+            "not-built: AW2 route needs the Epic store seam through ensure_applied: #450 (WP-31)"
+                .into(),
+        )
+    }
+
+    /// Returns an empty [`RouteEnv`] for Epic `user_settings.py` blocks (wrapped with baseline 3D
+    /// Proton flags by [`crate::epic_user_settings::three_d_env`]).
+    fn supports_epic_env(&self) -> Result<RouteEnv, String> {
+        Ok(RouteEnv::default())
+    }
+}
 
 /// Relative path inside a Proton prefix (`pfx/` root) to Alan Wake 2's JSON-formatted Northlight
 /// renderer configuration file.
@@ -61,7 +112,8 @@ const BACKUP_SUFFIX: &str = ".flat3d-backup";
 /// - `"not-found: ..."` when `proxy_source` does not exist as a regular file,
 /// - `"refused: ..."` when `.flat3d-backup` files exist without the `.flat3d-aw2` marker,
 /// - `"bad-recipe: ..."` when `renderer.ini` is not valid JSON or its root value is not a JSON object,
-/// - `"io: ..."` when reading, backing up, or writing files fails (after running [`rollback`]).
+/// - `"io: ..."` when reading, backing up, or writing files fails (after running
+///   [`crate::undo::rollback`]).
 pub fn apply(
     appid: u32,
     game_dir: &Path,
@@ -130,7 +182,7 @@ pub fn apply(
         Ok::<(), String>(())
     })();
     if let Err(error) = result {
-        rollback(&record);
+        crate::undo::rollback(&record);
         return Err(error);
     }
     Ok(record)
@@ -153,8 +205,8 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// Save `original` bytes to `<path>.flat3d-backup`, append a [`Replaced`] entry to `record` before
-/// mutating `path` (so [`rollback`] restores `path` even if the atomic write fails), and atomically
-/// replace `path` with `updated`.
+/// mutating `path` (so [`crate::undo::rollback`] restores `path` even if the atomic write fails),
+/// and atomically replace `path` with `updated`.
 fn backup_and_replace(
     path: &Path,
     original: &[u8],
@@ -168,18 +220,6 @@ fn backup_and_replace(
         backup,
     });
     crate::fsx::write_atomic(path, updated).map_err(|e| io_error("write", path, e))
-}
-
-/// Best-effort rollback of a failed [`apply`] attempt: deletes created files in reverse order, then
-/// copies each backup back over its original path and removes the temporary `.flat3d-backup` file.
-fn rollback(record: &UndoRecord) {
-    for path in record.created.iter().rev() {
-        let _ = fs::remove_file(path);
-    }
-    for item in record.replaced.iter().rev() {
-        let _ = fs::copy(&item.backup, &item.path);
-        let _ = fs::remove_file(&item.backup);
-    }
 }
 
 /// Format an I/O error with the `"io: cannot <action> <path>: <error>"` coded prefix expected by

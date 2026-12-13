@@ -1,3 +1,5 @@
+//! Launch wrapper `prepare_with_route` and `run_with_glasses` tests (`#432`, `#433`, `#434`).
+
 use flat3d_inject::api::GlassesState;
 use flat3d_inject::injectors::RouteEnv;
 use flat3d_inject::paths::EnginePaths;
@@ -12,7 +14,7 @@ use flat3d_inject::wrapper::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const RECIPE: &str = "name: Test game\nstereo-status: works-now\nstereo-route: UEVR\nstereo-engine: UE4\nstereo-api: dx11\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-11-01\n";
+const RECIPE: &str = "name: Test game\nstereo-status: works-now\nroute: uevr\nstereo-route: UEVR\nstereo-engine: UE4\nstereo-api: dx11\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-11-01\n";
 
 fn s(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| word.to_string()).collect()
@@ -48,6 +50,7 @@ fn prepare_with_route_merges_winedlloverrides_and_sets_proton_service() {
         99,
     );
     assert_eq!(launch.record.mode, RunMode::ThreeD);
+    assert_eq!(launch.message, "3d: uevr");
     assert!(launch
         .command
         .env

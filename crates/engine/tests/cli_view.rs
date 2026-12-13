@@ -1,3 +1,5 @@
+//! CLI `rows`, `launch`, `collection`, and `logs` view command tests (`#432`, `#433`).
+
 #[path = "support/scenes.rs"]
 mod scenes;
 
@@ -122,7 +124,7 @@ fn collection_and_rows_honor_per_game_switch_via_launch_decision() {
     scenes::write_recipe(
         &paths,
         "100-beta.recipe",
-        "name: Beta Game\nstereo-status: works-now\nstereo-route: uevr\nstereo-engine: UE4\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-12-11\n",
+        "name: Beta Game\nstereo-status: works-now\nroute: uevr\nstereo-route: uevr\nstereo-engine: UE4\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-12-11\n",
     );
     let mut runner = FakeRunner::new();
     let mut ctx = Ctx {

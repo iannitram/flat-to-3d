@@ -1,4 +1,8 @@
-use flat3d_inject::injectors::{aw2, route_of, Route};
+//! Alan Wake 2 (`aw2`) `renderer.ini` JSON patching, `version.dll` proxy staging, and
+//! `RouteHandler` registration tests (`#434`).
+
+use flat3d_inject::injectors::{aw2, find_route, RouteHandler};
+use flat3d_inject::recipes::RouteSettings;
 use flat3d_inject::undo::{self, UndoRecord};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -151,9 +155,11 @@ fn aw2_missing_proxy_source_fails_before_changing_anything() {
 }
 
 #[test]
-fn aw2_route_is_parsed_and_accepts_no_extra_route_settings() {
-    // Catches: recipes naming the W1 AW2 route being treated as an unknown route.
-    assert_eq!(route_of("aw2 alternate-eye route"), Route::Aw2);
-    assert_eq!(route_of("Alan Wake 2 alternate-eye route"), Route::Aw2);
-    assert!(flat3d_inject::recipes::check_route_settings("aw2", &Default::default()).is_ok());
+fn aw2_route_is_registered_and_accepts_no_extra_route_settings() {
+    assert_eq!(aw2::ROUTE.id(), "aw2");
+    assert!(aw2::ROUTE.allowed_keys().is_empty());
+    assert_eq!(find_route("aw2").map(|r| r.id()), Some("aw2"));
+    assert!(flat3d_inject::recipes::check_route_settings(Some("aw2"), &Default::default()).is_ok());
+    let extra: RouteSettings = [("aw2-fov".into(), "90".into())].into_iter().collect();
+    assert!(flat3d_inject::recipes::check_route_settings(Some("aw2"), &extra).is_err());
 }

@@ -1,6 +1,7 @@
 # Seed (OD6): untested until sessions/z5-recipe.toml passes; real recipe lands in recipes/ at works-now.
 name: STAR WARS Zero Company
 stereo-status: untested
+route: uevr
 stereo-route: uevr 2d screen mode
 stereo-engine: unreal 5.6
 stereo-api: dx12

@@ -4,7 +4,7 @@ use flat3d_inject::epic_user_settings::{
     apply, begin_marker, end_marker, shared_backup_path, three_d_env, undo, user_settings_path,
     Applied,
 };
-use flat3d_inject::injectors::{ensure_applied_in, Route, RouteEnv};
+use flat3d_inject::injectors::{ensure_applied_in, RouteEnv};
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::recipes::{self, StoreKey};
 use flat3d_inject::steam::Game;
@@ -33,7 +33,9 @@ fn fresh(name: &str) -> EnginePaths {
 
 fn recipe_text(app: &str) -> String {
     format!(
-        "name: Alan Wake 2\nstereo-status: works-now\nstereo-route: aw2 view hook\nstereo-engine: northlight\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\nstereo-safe: yes\nstereo-checked: 2026-11-17\nstore-key: epic:{app}\nexe: AlanWake2.exe\n"
+        "name: Alan Wake 2\nstereo-status: works-now\nroute: aw2\nstereo-route: aw2 view hook\n\
+         stereo-engine: northlight\nstereo-api: dx12\nstereo-mod: none\nstereo-free: yes\n\
+         stereo-safe: yes\nstereo-checked: 2026-11-17\nstore-key: epic:{app}\nexe: AlanWake2.exe\n"
     )
 }
 
@@ -74,7 +76,7 @@ fn apply_and_undo_restore_existing_user_settings_byte_for_byte() {
 #[test]
 fn two_epic_blocks_share_one_origin_until_both_are_undone() {
     let paths = fresh("two-blocks");
-    let env = three_d_env(Route::Aw2, &RouteEnv::default());
+    let env = three_d_env("aw2", &RouteEnv::default());
     assert_eq!(
         apply(&paths, APP, "AlanWake2.exe", &env).unwrap(),
         Applied::Added

@@ -1,7 +1,9 @@
-//! Locked tests for E1c: `recipes::load_recipes`, every `<appid>-<slug>.recipe` in a folder.
+//! Tests for E1c + `#433`: `recipes::load_recipes`, every `<appid>-<slug>.recipe` in a folder.
 //! Builds its folders in a temp dir. Uses E1a's parser and E1b's checks.
 
-use flat3d_inject::recipes::{load_recipes, RecipeError};
+use flat3d_inject::api::GlassesState;
+use flat3d_inject::launch_decision::{decide, FlatReason, LaunchDecision};
+use flat3d_inject::recipes::{load_recipes, load_recipes_keyed, RecipeError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +94,48 @@ fn an_unknown_api_names_the_file() {
     let (file, error) = in_file("6-bad.recipe", recipe("Six", "build", "metal"));
     assert_eq!(file, "6-bad.recipe");
     assert_eq!(error, bad_value("stereo-api", "metal"));
+}
+
+#[test]
+fn an_unknown_route_id_fails_to_load_naming_the_file_and_the_id() {
+    let text = format!("{}route: bogus\n", recipe("Eleven", "works-now", "dx12"));
+    let dir = folder("bad-route", &[("11-bogus.recipe", text)]);
+    let err = load_recipes(&dir).unwrap_err();
+    assert_eq!(
+        err,
+        RecipeError::InFile {
+            file: "11-bogus.recipe".into(),
+            error: Box::new(bad_value("route", "bogus")),
+        }
+    );
+    let shown = err.to_string();
+    assert!(shown.contains("11-bogus.recipe"), "{shown}");
+    assert!(shown.contains("bogus"), "{shown}");
+
+    let keyed_err = load_recipes_keyed(&dir).unwrap_err().to_string();
+    assert!(
+        keyed_err.contains("11-bogus.recipe") && keyed_err.contains("bogus"),
+        "{keyed_err}"
+    );
+}
+
+#[test]
+fn a_recipe_with_no_route_key_loads_and_is_never_3d_even_when_stereo_route_names_uevr() {
+    let text =
+        recipe("Twelve", "works-now", "dx12").replace("stereo-route: none", "stereo-route: uevr");
+    let dir = folder("routeless", &[("12-routeless.recipe", text)]);
+    let map = load_recipes(&dir).unwrap();
+    let loaded = &map[&12];
+    assert_eq!(loaded.route_id, None);
+    assert_eq!(loaded.route, "uevr");
+    assert_eq!(
+        decide(GlassesState::ThreeD, true, Some(loaded)),
+        LaunchDecision::Flat {
+            reason: FlatReason::NoRoute {
+                route: "none".into(),
+            },
+        }
+    );
 }
 
 #[test]

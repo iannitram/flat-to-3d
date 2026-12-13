@@ -1,5 +1,5 @@
 //! Single pure decision gate choosing *"3D with this route, or flat for this reason"* (`#432`,
-//! ruling 77, `SPEC.md` M9, M30, M40).
+//! `#433`, `#434`, rulings 74 & 77, `SPEC.md` M9, M30, M40).
 //!
 //! # Architectural Role
 //! Prior to `A1` / `X3`, four call sites independently evaluated subsets of recipe safety,
@@ -10,9 +10,11 @@
 //! - [`crate::face::collection`] (`"3D Ready"` Steam library collection membership).
 //!
 //! [`decide`] consolidates all four checks into **one pure function** taking `(GlassesState,
-//! switch_on, Option<&Recipe>)` with zero filesystem or IPC reads, and [`FlatReason`] owns **all**
-//! machine-readable reason codes, human-facing UI/log wording, and `inject` refusal messages in
-//! one module so explanations never drift across Desktop Mode, Decky, `run.log`, and CLI commands.
+//! switch_on, Option<&Recipe>)` with zero filesystem or IPC reads, resolving routes strictly by
+//! the recipe's exact `route:` identifier (`recipe.route_id`, never `stereo-route`), and
+//! [`FlatReason`] owns **all** machine-readable reason codes, human-facing UI/log wording, and
+//! `inject` refusal messages in one module so explanations never drift across Desktop Mode, Decky,
+//! `run.log`, and CLI commands.
 //!
 //! # Blocker Precedence Order
 //! [`decide`] evaluates preconditions from static game/recipe support to user preference to live
@@ -20,19 +22,20 @@
 //! 1. [`FlatReason::NoRecipe`] (`recipe` is `None`)
 //! 2. [`FlatReason::NotSafe`] (`recipe.safe != "yes"`)
 //! 3. [`FlatReason::NotWorksNow`] (`recipe.status != "works-now"`)
-//! 4. [`FlatReason::NoRoute`] ([`crate::injectors::route_of`]`(&recipe.route) == Route::NoRoute`)
+//! 4. [`FlatReason::NoRoute`] (`recipe.route_id` is `None` or unknown in
+//!    [`crate::injectors::ROUTES`])
 //! 5. [`FlatReason::SwitchOff`] (`!switch_on`)
 //! 6. [`FlatReason::GlassesNotConnected`] (`glasses == GlassesState::NotConnected`)
 //! 7. [`FlatReason::GlassesNormalMode`] (`glasses == GlassesState::Normal`)
-//! 8. [`LaunchDecision::ThreeD`] (`glasses == GlassesState::ThreeD`, carrying the resolved
-//!    [`Route`])
+//! 8. [`LaunchDecision::ThreeD`] (`glasses == GlassesState::ThreeD`, carrying the resolved route
+//!    identifier)
 //!
 //! Ordering static recipe gates ahead of transient glasses state ensures an unverified or
 //! recipe-less title always displays `"No recipe yet"` or `"Status is Needs a build"` in the UI
 //! even when the glasses are unplugged or in `1920x1080` normal mode.
 
 use crate::api::GlassesState;
-use crate::injectors::{route_of, Route};
+use crate::injectors::{find_route_in, RouteHandler, ROUTES};
 use crate::recipes::Recipe;
 use crate::status::status_label;
 
@@ -47,14 +50,15 @@ pub const DECISION_FLAT_CODES: [&str; 7] = [
     "glasses-normal-mode",
 ];
 
-/// Outcome of [`decide`]: either engage Full-SBS 3D with a concrete [`Route`] or run flat for a
-/// typed [`FlatReason`].
+/// Outcome of [`decide`]: either engage Full-SBS 3D with a concrete registered route identifier or
+/// run flat for a typed [`FlatReason`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchDecision {
     /// Engage stereoscopic Full-SBS (`3840x1080`) 3D injection using `route`.
     ThreeD {
-        /// Stereo backend resolved from the recipe's `stereo-route` declaration.
-        route: Route,
+        /// Exact route identifier resolved from the recipe's `route:` declaration (e.g. `"uevr"`,
+        /// `"geo11"`, or `"aw2"`).
+        route: String,
     },
     /// Launch or classify the game as standard 2D flat play for `reason`.
     Flat {
@@ -81,9 +85,9 @@ pub enum FlatReason {
         /// Raw `stereo-status` token from the recipe (for example `"build"` or `"likely"`).
         status: String,
     },
-    /// Recipe's `stereo-route` does not map to a concrete stereo backend ([`Route::NoRoute`]).
+    /// Recipe omits `route:` or names a `route:` id not registered in the active route table.
     NoRoute {
-        /// Raw `stereo-route` string from the recipe (for example `"none"`).
+        /// Raw `route:` identifier from the recipe, or `"none"` when `route:` is absent.
         route: String,
     },
     /// The user turned off this game's per-game 3D switch in `~/.config/flat3d/settings`.
@@ -133,7 +137,7 @@ impl FlatReason {
                 format!("{game_name} is not works-now (stereo-status is \"{status}\")")
             }
             Self::NoRoute { route } => {
-                format!("{game_name} has no stereo route (stereo-route is \"{route}\")")
+                format!("{game_name} has no stereo route (route is \"{route}\")")
             }
             Self::NoRecipe => format!("{game_name} has no recipe"),
             Self::SwitchOff => format!("{game_name} has its 3D switch turned off"),
@@ -161,12 +165,24 @@ impl FlatReason {
     }
 }
 
-/// Pure launch policy deciding whether a game runs in Full-SBS 3D or flat 2D mode.
+/// Pure launch policy deciding whether a game runs in Full-SBS 3D or flat 2D mode against the
+/// built-in [`ROUTES`] registry.
 ///
 /// Shared by `flat3d-run` ([`crate::wrapper::plan`]), `flat3d-inject inject`
 /// ([`crate::injectors::check_injectable`]), UI library rows ([`crate::face::rows::game_rows`]),
 /// and Steam's `"3D Ready"` collection ([`crate::face::collection::three_d_ready_appids`]).
 pub fn decide(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -> LaunchDecision {
+    decide_with_routes(ROUTES, glasses, switch_on, recipe)
+}
+
+/// Like [`decide`], but resolves `recipe.route_id` against a caller-supplied `routes` slice so
+/// tests can evaluate custom [`RouteHandler`] implementations without editing `injectors.rs`.
+pub fn decide_with_routes(
+    routes: &[&dyn RouteHandler],
+    glasses: GlassesState,
+    switch_on: bool,
+    recipe: Option<&Recipe>,
+) -> LaunchDecision {
     let Some(recipe) = recipe else {
         return LaunchDecision::Flat {
             reason: FlatReason::NoRecipe,
@@ -186,14 +202,17 @@ pub fn decide(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -
             },
         };
     }
-    let route = route_of(&recipe.route);
-    if route == Route::NoRoute {
+    let Some(handler) = recipe
+        .route_id
+        .as_deref()
+        .and_then(|id| find_route_in(routes, id))
+    else {
         return LaunchDecision::Flat {
             reason: FlatReason::NoRoute {
-                route: recipe.route.clone(),
+                route: recipe.route_id.clone().unwrap_or_else(|| "none".into()),
             },
         };
-    }
+    };
     if !switch_on {
         return LaunchDecision::Flat {
             reason: FlatReason::SwitchOff,
@@ -206,6 +225,8 @@ pub fn decide(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -
         GlassesState::Normal => LaunchDecision::Flat {
             reason: FlatReason::GlassesNormalMode,
         },
-        GlassesState::ThreeD => LaunchDecision::ThreeD { route },
+        GlassesState::ThreeD => LaunchDecision::ThreeD {
+            route: handler.id().to_string(),
+        },
     }
 }

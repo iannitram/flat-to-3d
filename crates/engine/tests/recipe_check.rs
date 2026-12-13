@@ -1,5 +1,5 @@
-//! Locked tests for E1b: `recipes::check_recipe`, the allowed values from
-//! docs/notes/DECISIONS.md ("Recipe keys"). Pure: no files.
+//! Tests for E1b + `#433`: `recipes::check_recipe`, the allowed values from
+//! `docs/notes/DECISIONS.md` ("Recipe keys", ruling 74). Pure: no files.
 
 use flat3d_inject::recipes::{check_recipe, Recipe, RecipeError, APIS, FREES, SAFES, STATUSES};
 
@@ -8,6 +8,7 @@ fn good() -> Recipe {
         appid: 2075800,
         name: "STAR WARS Zero Company".into(),
         status: "works-now".into(),
+        route_id: Some("uevr".into()),
         route: "uevr: native stereo + 2d screen".into(),
         engine: "unreal-5.6".into(),
         api: "dx12".into(),
@@ -52,7 +53,7 @@ fn a_good_recipe_passes() {
 }
 
 #[test]
-fn every_allowed_status_api_free_and_safe_passes() {
+fn every_allowed_status_api_free_safe_and_route_id_passes() {
     for s in STATUSES {
         assert_eq!(check_recipe(&with(|r| r.status = s.into())), Ok(()), "{s}");
     }
@@ -64,6 +65,22 @@ fn every_allowed_status_api_free_and_safe_passes() {
     }
     for s in SAFES {
         assert_eq!(check_recipe(&with(|r| r.safe = s.into())), Ok(()), "{s}");
+    }
+    assert_eq!(check_recipe(&with(|r| r.route_id = None)), Ok(()));
+    for id in ["uevr", "geo11", "aw2"] {
+        assert_eq!(
+            check_recipe(&with(|r| r.route_id = Some(id.into()))),
+            Ok(()),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_or_empty_route_id_is_a_bad_route() {
+    for bad_id in ["bogus", "UEVR", "geo-11", "port", "none", ""] {
+        let r = with(|r| r.route_id = Some(bad_id.into()));
+        assert_eq!(check_recipe(&r), bad("route", bad_id), "{bad_id:?}");
     }
 }
 
@@ -113,8 +130,9 @@ fn a_checked_date_not_shaped_yyyy_mm_dd_is_a_bad_stereo_checked() {
 }
 
 #[test]
-fn route_engine_and_mod_are_free_text() {
+fn stereo_route_engine_and_mod_are_free_text() {
     let r = with(|r| {
+        r.route_id = None;
         r.route = "none".into();
         r.engine = String::new();
         r.mod_url = "none".into();
@@ -123,13 +141,14 @@ fn route_engine_and_mod_are_free_text() {
 }
 
 #[test]
-fn the_first_bad_key_in_order_status_api_free_safe_checked_is_reported() {
+fn the_first_bad_key_in_order_status_api_free_safe_checked_route_is_reported() {
     let mut r = with(|r| {
         r.status = "s".into();
         r.api = "a".into();
         r.free = "f".into();
         r.safe = "x".into();
         r.checked = "c".into();
+        r.route_id = Some("bogus".into());
     });
     assert_eq!(check_recipe(&r), bad("stereo-status", "s"));
     r.status = "likely".into();
@@ -140,4 +159,6 @@ fn the_first_bad_key_in_order_status_api_free_safe_checked_is_reported() {
     assert_eq!(check_recipe(&r), bad("stereo-safe", "x"));
     r.safe = "no".into();
     assert_eq!(check_recipe(&r), bad("stereo-checked", "c"));
+    r.checked = "2026-10-31".into();
+    assert_eq!(check_recipe(&r), bad("route", "bogus"));
 }

@@ -1,3 +1,5 @@
+//! Offline Geo-11 apply, idempotent reuse, and undo round-trip test through `ensure_applied_in`.
+
 use flat3d_inject::injectors::{self, fetch};
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::recipes::{Recipe, RouteSettings};
@@ -35,6 +37,7 @@ fn recipe() -> Recipe {
         appid: 2075800,
         name: "Game".into(),
         status: "works-now".into(),
+        route_id: Some("geo11".into()),
         route: "geo-11: sbs".into(),
         engine: "custom".into(),
         api: "dx11".into(),

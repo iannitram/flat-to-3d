@@ -1,5 +1,5 @@
-//! Locked tests for E1a: `recipes::parse_recipe`, one recipe file's text to a `Recipe`.
-//! Pure: no files. Value checks (allowed status, api, ...) are E1b, not here.
+//! Tests for E1a + `#433`: `recipes::parse_recipe`, one recipe file's text to a `Recipe`.
+//! Pure: no files. Value checks (allowed status, api, route id, ...) live in `recipe_check.rs`.
 
 use flat3d_inject::recipes::{parse_recipe, Recipe, RecipeError};
 
@@ -22,6 +22,7 @@ fn good_recipe() -> Recipe {
         appid: 2651280,
         name: "Marvel's Spider-Man 2".into(),
         status: "works-now".into(),
+        route_id: None,
         route: "build: port spidy stereo screen".into(),
         engine: "custom".into(),
         api: "dx12".into(),
@@ -35,6 +36,23 @@ fn good_recipe() -> Recipe {
 #[test]
 fn a_full_recipe_parses_to_every_field() {
     assert_eq!(parse_recipe(2651280, GOOD), Ok(good_recipe()));
+}
+
+#[test]
+fn optional_route_key_parses_trims_unquotes_and_rejects_duplicates() {
+    let text = format!("{GOOD}route:   \"uevr\"  \n");
+    let mut expected = good_recipe();
+    expected.route_id = Some("uevr".into());
+    assert_eq!(parse_recipe(2651280, &text), Ok(expected));
+
+    let dup = format!("{GOOD}route: uevr\nroute: geo11\n");
+    assert_eq!(
+        parse_recipe(2651280, &dup),
+        Err(RecipeError::DuplicateKey {
+            key: "route".into(),
+            line: 13,
+        })
+    );
 }
 
 #[test]
@@ -79,8 +97,13 @@ fn an_unknown_key_is_ignored() {
 
 #[test]
 fn values_are_not_checked_here() {
-    let text = GOOD.replace("stereo-status: works-now", "stereo-status: maybe");
-    assert_eq!(parse_recipe(1, &text).unwrap().status, "maybe");
+    let text = format!(
+        "{}route: bogus\n",
+        GOOD.replace("stereo-status: works-now", "stereo-status: maybe")
+    );
+    let parsed = parse_recipe(1, &text).unwrap();
+    assert_eq!(parsed.status, "maybe");
+    assert_eq!(parsed.route_id.as_deref(), Some("bogus"));
 }
 
 #[test]

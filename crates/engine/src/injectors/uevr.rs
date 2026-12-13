@@ -1,4 +1,4 @@
-//! Unreal Engine 4/5 stereoscopic 3D route (`Route::Uevr`): Proton prefix profile staging and
+//! Unreal Engine 4/5 stereoscopic 3D route (`route: uevr`): Proton prefix profile staging and
 //! `PROTON_REMOTE_DEBUG_CMD` DLL injection.
 //!
 //! # Architectural Purpose
@@ -49,16 +49,77 @@
 //! - **Staged Companion Copies ([`copy_over`])**: Community profile files copy to `<target>.flat3d-new`,
 //!   move any pre-existing `<target>` to `<target>.flat3d-backup`, and rename `.flat3d-new` into
 //!   place—restoring `<target>` immediately if the final rename fails.
-//! - **Full Rollback ([`rollback`])**: Any error mid-apply reverses `record.replaced`, removes
-//!   `record.created`, and prunes newly created empty directories deepest-first.
+//! - **Full Rollback ([`crate::undo::rollback`])**: Any error mid-apply reverses `record.replaced`,
+//!   removes `record.created`, and prunes newly created empty directories deepest-first.
 
-use crate::injectors::{fetch, uevr_profile, RouteEnv};
+use crate::injectors::{fetch, uevr_profile, ApplyContext, RouteEnv, RouteHandler};
 use crate::paths::EnginePaths;
-use crate::recipes::RouteSettings;
+use crate::recipes::{self, RouteSettings, UEVR_KEYS};
 use crate::steam::Game;
 use crate::undo::{Replaced, UndoRecord};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// [`RouteHandler`] implementation for Unreal Engine 4/5 (`route: uevr`, `#434`).
+pub struct UevrRoute;
+
+/// Single static [`RouteHandler`] value exported by the UEVR route module (`#434`).
+pub static ROUTE: UevrRoute = UevrRoute;
+
+impl RouteHandler for UevrRoute {
+    /// Returns `"uevr"`, matched against `route: uevr` in `.recipe` files.
+    fn id(&self) -> &'static str {
+        "uevr"
+    }
+
+    /// Returns [`UEVR_KEYS`] (`uevr-exe` required, plus five optional tuning keys).
+    fn allowed_keys(&self) -> &'static [&'static str] {
+        &UEVR_KEYS
+    }
+
+    /// Validates `uevr-*` domain constraints and ensures `"uevr-exe"` is present.
+    fn check_settings(&self, settings: &RouteSettings) -> Result<(), String> {
+        if settings.is_empty() {
+            return Err("route settings are missing required keys".into());
+        }
+        for (key, value) in settings {
+            let valid = match key.as_str() {
+                "uevr-exe" => !value.trim().is_empty(),
+                "uevr-rendering" => matches!(value.as_str(), "native" | "synced"),
+                "uevr-2d-screen" | "uevr-native-stereo-fix" => {
+                    matches!(value.as_str(), "yes" | "no")
+                }
+                "uevr-delay" => value.parse::<u32>().is_ok_and(|n| n <= 120),
+                "uevr-profile" => recipes::is_pin_key(value),
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("bad value for `{key}`: `{value}`"));
+            }
+        }
+        for required in &UEVR_KEYS[0..1] {
+            if !settings.contains_key(*required) {
+                return Err(format!("missing required key `{required}`"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `["uevr"]` plus the optional `uevr-profile` pin key when configured.
+    fn pins_to_fetch(&self, settings: &RouteSettings) -> Vec<String> {
+        let mut keys = vec!["uevr".to_string()];
+        keys.extend(settings.get("uevr-profile").cloned());
+        keys
+    }
+
+    /// Stages the UEVR Proton prefix profile and produces the `PROTON_REMOTE_DEBUG_CMD`
+    /// [`RouteEnv`].
+    fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(UndoRecord, RouteEnv), String> {
+        let (applied, env) = apply_with_in(ctx.game, ctx.settings, ctx.paths, ctx.pins)?;
+        Ok((applied.record, env))
+    }
+}
 
 /// Pinned upstream UEVR release directory name expected under `<cache_dir>/uevr/<UEVR_VERSION>/`.
 pub const UEVR_VERSION: &str = "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d";
@@ -240,14 +301,7 @@ pub fn extras_from(s: &RouteSettings) -> Result<UevrExtras, String> {
     };
     let profile = match s.get("uevr-profile") {
         None => None,
-        Some(value)
-            if !value.is_empty()
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
-        {
-            Some(value.clone())
-        }
+        Some(value) if recipes::is_pin_key(value) => Some(value.clone()),
         Some(_) => return Err("bad-recipe: uevr-profile must be a pin key ([a-z0-9-]+)".into()),
     };
     Ok(UevrExtras {
@@ -322,7 +376,7 @@ fn route_error(code: &str, detail: impl std::fmt::Display) -> String {
     format!("{code}: {detail}")
 }
 
-/// Apply the UEVR route for `game`.
+/// Apply the UEVR route for `game` against the compiled-in [`fetch::PINS`] manifest.
 ///
 /// When `settings` names an optional community profile (`uevr-profile: <key>`), verifies that `<key>`
 /// is already fetched in `p.cache()`, normalizes and stages its companion files into the Proton
@@ -334,18 +388,31 @@ pub fn apply_with(
     settings: &RouteSettings,
     p: &EnginePaths,
 ) -> Result<(Applied, RouteEnv), String> {
+    apply_with_in(game, settings, p, &fetch::parse_pins(fetch::PINS))
+}
+
+/// Like [`apply_with`], but resolves any optional `uevr-profile` pin key against a caller-supplied
+/// `pins` table.
+pub fn apply_with_in(
+    game: &Game,
+    settings: &RouteSettings,
+    p: &EnginePaths,
+    pins: &BTreeMap<String, fetch::Pin>,
+) -> Result<(Applied, RouteEnv), String> {
     let extras = extras_from(settings)?;
     let fetched = match &extras.profile {
         None => None,
         Some(key) => {
-            let pin = fetch::pin(key).map_err(|e| {
+            let pin = fetch::pin_in(pins, key).map_err(|e| {
                 let e = crate::api::ApiError::from(e);
                 format!("{}: {}", e.code, e.message)
             })?;
             if !fetch::is_fetched(&pin, p) {
                 return Err(route_error(
                     "not-found",
-                    format!("the UEVR profile {key} is not fetched; run flat3d-inject setup fetch {key}"),
+                    format!(
+                        "the UEVR profile {key} is not fetched; run flat3d-inject setup fetch {key}"
+                    ),
                 ));
             }
             Some(fetch::cache_dir(&pin, p))
@@ -364,7 +431,8 @@ pub fn apply_with(
 /// 3. [`INJECTOR_EXE`] exists at [`injector_path`],
 /// 4. Neither `.flat3d-applied` nor `config.txt.flat3d-backup` already exists in the profile folder.
 ///
-/// Stages all files transactionally via [`write_all_text`], running [`rollback`] if any step fails.
+/// Stages all files transactionally via [`write_all_text`], running [`crate::undo::rollback`] if
+/// any step fails.
 #[doc(hidden)]
 pub fn apply_with_profile(
     game: &Game,
@@ -443,7 +511,7 @@ pub fn apply_with_profile(
         files,
         &mut record,
     ) {
-        rollback(&record);
+        crate::undo::rollback(&record);
         return Err(route_error("io", error));
     }
     let env = RouteEnv {
@@ -530,7 +598,7 @@ pub fn apply(
         created_dirs: Vec::new(),
     };
     if let Err(e) = write_all(&dir, &profile, &backup, &marker, settings, &mut record) {
-        rollback(&record);
+        crate::undo::rollback(&record);
         return Err(e);
     }
     Ok(Applied {
@@ -623,18 +691,6 @@ fn copy_over(src: &Path, target: &Path, record: &mut UndoRecord) -> Result<(), S
         record.created.push(target.to_path_buf());
     }
     Ok(())
-}
-
-/// Undo a half-finished apply: put back replaced files, remove created ones, and prune newly
-/// created empty directories deepest-first.
-fn rollback(record: &UndoRecord) {
-    for r in record.replaced.iter().rev() {
-        let _ = fs::rename(&r.backup, &r.path);
-    }
-    for p in record.created.iter().rev() {
-        let _ = fs::remove_file(p);
-    }
-    crate::undo::remove_created_dirs(record);
 }
 
 #[cfg(test)]

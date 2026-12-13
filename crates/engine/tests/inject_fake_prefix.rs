@@ -1,3 +1,6 @@
+//! End-to-end `injectors::inject` prefix staging, reuse, rollback, and refusal tests (`#433`,
+//! `#434`).
+
 use flat3d_inject::{api::ERROR_CODES, injectors, paths::EnginePaths, testing::FakeRunner, undo};
 use std::{fs, path::PathBuf};
 
@@ -5,9 +8,18 @@ use std::{fs, path::PathBuf};
 mod uevr_home;
 
 const APPID: u32 = 2075800;
+
 fn recipe(profile: Option<&str>, safe: &str) -> String {
-    format!("name: Game\nstereo-status: works-now\nstereo-route: uevr\nstereo-engine: custom\nstereo-api: unknown\nstereo-mod: none\nstereo-free: yes\nstereo-safe: {safe}\nstereo-checked: 2026-11-11\nuevr-exe: Game\n{}", profile.map(|s| format!("uevr-profile: {s}\n")).unwrap_or_default())
+    format!(
+        "name: Game\nstereo-status: works-now\nroute: uevr\nstereo-route: uevr description\n\
+         stereo-engine: custom\nstereo-api: unknown\nstereo-mod: none\nstereo-free: yes\n\
+         stereo-safe: {safe}\nstereo-checked: 2026-11-11\nuevr-exe: Game\n{}",
+        profile
+            .map(|s| format!("uevr-profile: {s}\n"))
+            .unwrap_or_default()
+    )
 }
+
 fn setup(case: &str, cached: bool, profile: Option<&str>, safe: &str) -> (PathBuf, EnginePaths) {
     let (root, mut p, _game) = uevr_home::uevr_ready(case);
     let library = root.join("lib");
@@ -21,7 +33,11 @@ fn setup(case: &str, cached: bool, profile: Option<&str>, safe: &str) -> (PathBu
         ),
     )
     .unwrap();
-    fs::write(library.join("steamapps/appmanifest_2075800.acf"), "\"AppState\" {\n \"appid\" \"2075800\"\n \"name\" \"Game\"\n \"StateFlags\" \"4\"\n \"installdir\" \"G\"\n}\n").unwrap();
+    fs::write(
+        library.join("steamapps/appmanifest_2075800.acf"),
+        "\"AppState\" {\n \"appid\" \"2075800\"\n \"name\" \"Game\"\n \"StateFlags\" \"4\"\n \"installdir\" \"G\"\n}\n",
+    )
+    .unwrap();
     let recipes = root.join("recipes");
     fs::create_dir_all(&recipes).unwrap();
     fs::write(recipes.join("2075800-game.recipe"), recipe(profile, safe)).unwrap();
@@ -52,6 +68,7 @@ fn inject_is_idempotent_and_never_touches_steam_or_launches() {
     let mut runner = FakeRunner::new();
     let first = injectors::inject(&p, APPID, &mut runner).unwrap();
     assert!(!first.launched);
+    assert_eq!(first.route, "uevr");
     let record_path = undo::record_path(&p.data, APPID);
     assert!(record_path.exists());
     let record = undo::UndoRecord::from_text(&fs::read_to_string(&record_path).unwrap()).unwrap();

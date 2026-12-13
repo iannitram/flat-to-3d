@@ -1,5 +1,8 @@
+//! Shipped `recipes/*.recipe` validation gate verifying schema, `route:` registration, route
+//! settings, and `packaging/pins` availability on `works-now` recipes (`#433`, `#434`).
+
 use flat3d_inject::injectors::fetch::{self, FetchError, Pin};
-use flat3d_inject::injectors::{check_injectable, route_of, Route};
+use flat3d_inject::injectors::{check_injectable, find_route};
 use flat3d_inject::recipes::{check_route_settings, load_recipes, route_settings, RouteSettings};
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,24 +12,11 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn pin_refs(route: Route, settings: &RouteSettings) -> Vec<String> {
-    let mut refs = Vec::new();
-    match route {
-        Route::Uevr => {
-            refs.push("uevr".to_string());
-            if let Some(profile) = settings.get("uevr-profile") {
-                refs.push(profile.clone());
-            }
-        }
-        Route::Geo11 => {
-            refs.push("geo11".to_string());
-            if let Some(fix) = settings.get("geo11-fix") {
-                refs.push(fix.clone());
-            }
-        }
-        Route::Aw2 | Route::Port | Route::NoRoute => {}
-    }
-    refs
+fn pin_refs(route_id: Option<&str>, settings: &RouteSettings) -> Vec<String> {
+    route_id
+        .and_then(find_route)
+        .map(|handler| handler.pins_to_fetch(settings))
+        .unwrap_or_default()
 }
 
 fn missing_pins(refs: &[String], pins: &BTreeMap<String, Pin>) -> Vec<String> {
@@ -36,24 +26,22 @@ fn missing_pins(refs: &[String], pins: &BTreeMap<String, Pin>) -> Vec<String> {
         .collect()
 }
 
-fn pin_settings(route: Route, settings: &RouteSettings) -> Vec<(&'static str, String)> {
-    let mut refs = Vec::new();
-    match route {
-        Route::Uevr => {
-            refs.push(("stereo-route", "uevr".to_string()));
-            if let Some(profile) = settings.get("uevr-profile") {
-                refs.push(("uevr-profile", profile.clone()));
-            }
-        }
-        Route::Geo11 => {
-            refs.push(("stereo-route", "geo11".to_string()));
-            if let Some(fix) = settings.get("geo11-fix") {
-                refs.push(("geo11-fix", fix.clone()));
-            }
-        }
-        Route::Aw2 | Route::Port | Route::NoRoute => {}
-    }
-    refs
+fn pin_settings(route_id: Option<&str>, settings: &RouteSettings) -> Vec<(&'static str, String)> {
+    let refs = pin_refs(route_id, settings);
+    refs.into_iter()
+        .map(|pin| {
+            let setting = match route_id {
+                Some("uevr") if settings.get("uevr-profile").is_some_and(|key| key == &pin) => {
+                    "uevr-profile"
+                }
+                Some("geo11") if settings.get("geo11-fix").is_some_and(|key| key == &pin) => {
+                    "geo11-fix"
+                }
+                _ => "route",
+            };
+            (setting, pin)
+        })
+        .collect()
 }
 
 #[test]
@@ -118,19 +106,19 @@ fn works_now_recipes_are_injectable() {
             panic!("recipes/{file}: cannot read recipe: {error}; fix file")
         });
         let settings = route_settings(&text);
-        if let Err(error) = check_route_settings(&recipe.route, &settings) {
+        let route_id = recipe.route_id.as_deref();
+        if let Err(error) = check_route_settings(route_id, &settings) {
             panic!("recipes/{file}: {error}; fix the route settings");
         }
 
-        let route = route_of(&recipe.route);
-        let refs = pin_refs(route, &settings);
+        let refs = pin_refs(route_id, &settings);
         let missing = missing_pins(&refs, &pins);
-        let settings_with_pins = pin_settings(route, &settings);
+        let settings_with_pins = pin_settings(route_id, &settings);
         if let Some(key) = missing.first() {
             let setting = settings_with_pins
                 .iter()
                 .find(|(_, pin)| pin == key)
-                .map_or("stereo-route", |(setting, _)| *setting);
+                .map_or("route", |(setting, _)| *setting);
             panic!("recipes/{file}: {setting} names pin {key}, which packaging/pins does not hold as a fetch:auto key; fix the key or add the pin (WP-02)");
         }
         for (setting, key) in settings_with_pins {

@@ -1,6 +1,7 @@
 # Seed (OD6): untested until sessions/g3-lana.toml passes; real recipe lands in recipes/ at works-now.
 name: Planet of Lana
 stereo-status: untested
+route: geo11
 stereo-route: geo-11 + sbs viewer
 stereo-engine: unity
 stereo-api: dx11
