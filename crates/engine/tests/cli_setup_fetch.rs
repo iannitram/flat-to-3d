@@ -1,4 +1,4 @@
-use flat3d_inject::{cli::setup_fetch::setup_fetch, testing::FakeRunner};
+use flat3d_inject::{injectors::fetch::setup_fetch, testing::FakeRunner};
 use std::fs;
 
 #[path = "support/scenes.rs"]
