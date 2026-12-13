@@ -1,13 +1,17 @@
 /**
  * @file Quick Access Menu (QAM) React panel for SteamOS Game Mode.
  *
- * Polls `status` (glasses connection & `3840x1080` 3D mode state) and `rows` (installed games with
- * per-game 3D switches and flat/3D explanations) every 2 seconds while the drawer is open,
- * deduplicating overlapping polls through `polling.current` and guarding post-unmount state writes
- * with `mounted.current`.
+ * Renders top-to-bottom (`#439`):
+ * 1. Live stereoscopic glasses display state (`not-connected`, `normal`, `3d`) and status message.
+ * 2. Any transient poll errors or Steam collection/launch-option synchronization errors.
+ * 3. Installed `works-now` games with per-game 3D switches (keeping switched-off games visible so
+ *    they can be toggled back on), or a concise empty-state notice when none are installed.
+ *
+ * Polls `status` and `rows("works-now")` every 2 seconds while the drawer is open, serializing
+ * overlapping polls through `polling.current` and guarding post-unmount state writes with
+ * `mounted.current`.
  */
 import {
-  ButtonItem,
   Field,
   PanelSection,
   PanelSectionRow,
@@ -15,36 +19,59 @@ import {
 } from "@decky/ui";
 import { useEffect, useRef, useState, type JSX } from "react";
 import {
-  doctor,
   rows,
   setSwitch,
   status,
   type ApiError,
 } from "./engine";
-import type { DoctorReport, GameRow, StatusReport } from "./types";
+import type { GameRow, GlassesState, StatusReport } from "./types";
 import { syncCollection } from "./collection";
 import { syncLaunchOptions } from "./launch";
+
+/** Header labels keyed by every canonical `GlassesState` wire variant from `api.rs`. */
+const GLASSES_LABELS: Record<GlassesState, string> = {
+  "not-connected": "Glasses: not-connected",
+  normal: "Glasses: normal",
+  "3d": "Glasses: 3d",
+};
 
 /** Root QAM panel component rendered inside Decky's drawer. */
 export function Content(): JSX.Element {
   const [glassesStatus, setGlassesStatus] = useState<StatusReport | null>(null);
-  const [games, setGames] = useState<GameRow[]>([]);
+  const [games, setGames] = useState<GameRow[] | null>(null);
   const [errors, setErrors] = useState<ApiError[]>([]);
   const [pollErrors, setPollErrors] = useState<ApiError[]>([]);
-  const [report, setReport] = useState<DoctorReport | null>(null);
 
   const mounted = useRef(true);
   const polling = useRef<Promise<void> | null>(null);
 
-  /** Fetches `status` and `rows` concurrently and replaces transient `pollErrors` atomically. */
+  /** Reconciles the engine-managed Steam library collection and `flat3d-run` launch options. */
+  const syncSteam = () => {
+    void syncCollection()
+      .then((plan) => ("code" in plan ? [plan] : syncLaunchOptions(plan)))
+      .catch((e): ApiError[] => [{ code: "io", message: String(e) }])
+      .then((syncErrors) => {
+        if (mounted.current && syncErrors.length > 0) {
+          setErrors((current) => [...current, ...syncErrors]);
+        }
+      });
+  };
+
+  /** Fetches `status` and `rows("works-now")` concurrently and replaces `pollErrors` atomically. */
   const poll = async () => {
-    const [statusResult, rowsResult] = await Promise.all([status(), rows()]);
+    const [statusResult, rowsResult] = await Promise.all([
+      status(),
+      rows("works-now"),
+    ]);
     if (!mounted.current) return;
     const nextErrors: ApiError[] = [];
     if (statusResult.ok) setGlassesStatus(statusResult.data);
     else nextErrors.push(statusResult.error);
-    if (rowsResult.ok) setGames(rowsResult.data);
-    else nextErrors.push(rowsResult.error);
+    if (rowsResult.ok) {
+      setGames(rowsResult.data.filter((row) => row.status === "works-now"));
+    } else {
+      nextErrors.push(rowsResult.error);
+    }
     setPollErrors(nextErrors);
   };
 
@@ -70,43 +97,32 @@ export function Content(): JSX.Element {
     mounted.current = true;
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2000);
-    void syncCollection()
-      .then((plan) =>
-        "code" in plan ? [plan] : syncLaunchOptions(plan),
-      )
-      .catch((e): ApiError[] => [{ code: "io", message: String(e) }])
-      .then((syncErrors) => {
-        if (mounted.current) setErrors((current) => [...current, ...syncErrors]);
-      });
+    syncSteam();
     return () => {
       mounted.current = false;
       window.clearInterval(timer);
     };
   }, []);
 
-  /** Persists a per-game 3D toggle (`switch set <appid> on|off`) and forces a fresh row reload. */
+  /** Persists a per-game 3D toggle (`switch set <appid> on|off`), reloads rows, and syncs Steam. */
   const runSwitch = async (row: GameRow, on: boolean) => {
     const result = await setSwitch(row.appid, on);
     if (!mounted.current) return;
-    if (!result.ok) setErrors((current) => [...current, result.error]);
-    await refresh(true);
-  };
-
-  /** Runs `flat3d-inject doctor` and displays any failing readiness checks with their `fix`. */
-  const checkSetup = async () => {
-    const result = await doctor();
-    if (!mounted.current) return;
     if (!result.ok) {
       setErrors((current) => [...current, result.error]);
-      return;
+    } else {
+      syncSteam();
     }
-    setReport(result.data);
+    await refresh(true);
   };
 
   return (
     <PanelSection>
       {glassesStatus ? (
-        <Field label={`Glasses: ${glassesStatus.glasses}`} description={glassesStatus.message} />
+        <Field
+          label={GLASSES_LABELS[glassesStatus.glasses]}
+          description={glassesStatus.message}
+        />
       ) : (
         <Field label="Flat to 3D" description="Loading…" />
       )}
@@ -117,28 +133,23 @@ export function Content(): JSX.Element {
           description={error.message}
         />
       ))}
-      {games.map((row) => (
-        <PanelSectionRow key={row.appid}>
-          <ToggleField
-            label={row.name}
-            description={row.flat_reason ?? row.status_label}
-            checked={row.switch_on}
-            onChange={(on) => void runSwitch(row, on)}
-          />
-        </PanelSectionRow>
-      ))}
-      <PanelSectionRow>
-        <ButtonItem onClick={() => void checkSetup()}>Check setup</ButtonItem>
-      </PanelSectionRow>
-      {report?.checks
-        .filter((check) => !check.ok)
-        .map(({ name, detail, fix }) => (
-          <Field
-            key={name}
-            label={name}
-            description={`${detail} — ${fix}`}
-          />
-        ))}
+      {games !== null && games.length === 0 ? (
+        <Field
+          label="Games"
+          description="No supported 3D games installed."
+        />
+      ) : (
+        (games ?? []).map((row) => (
+          <PanelSectionRow key={row.appid}>
+            <ToggleField
+              label={row.name}
+              description={row.flat_reason ?? row.status_label}
+              checked={row.switch_on}
+              onChange={(on) => void runSwitch(row, on)}
+            />
+          </PanelSectionRow>
+        ))
+      )}
     </PanelSection>
   );
 }
