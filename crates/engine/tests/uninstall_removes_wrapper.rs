@@ -1,4 +1,4 @@
-//! Uninstall removes launch wrappers recorded by the Decky launch sync.
+//! Uninstall removes launch wrappers recorded in per-game change journals (`#435`, ruling 75).
 
 use flat3d_inject::{install, launch_options, testing::FakeRunner};
 use std::{
@@ -102,6 +102,7 @@ fn uninstall_restores_each_launch_line_and_removes_its_records() {
     assert!(after.contains("\"LaunchOptions\" \"\""));
     assert!(after.contains(&format!("\"LaunchOptions\" \"{}\"", before[1])));
     assert!(!after.contains("flat3d-run"));
+    assert!(!home.join(".local/share/flat3d/undo").exists());
     assert!(!home.join(".local/share/flat3d/launch-options").exists());
     assert!(home
         .join(".local/share/Steam/userdata/1/config/localconfig.vdf")
@@ -141,9 +142,7 @@ fn missing_game_entry_is_skipped_and_its_record_is_removed() {
     uninstall_home(&home, &no_rule);
 
     assert!(!fs::read_to_string(&config_path).unwrap().contains(&applied));
-    assert!(!home
-        .join(".local/share/flat3d/launch-options/31.json")
-        .exists());
+    assert!(!launch_options::record_path(&home.join(".local/share/flat3d"), 31).exists());
 }
 
 #[test]
@@ -218,18 +217,19 @@ fn uninstall_leaves_a_recorded_line_without_a_wrapper_unchanged() {
 
 #[test]
 fn corrupt_launch_record_does_not_stop_uninstall() {
-    // Catches: one corrupt launch record aborts uninstall before installed files are removed, or
-    // the record (the only copy of the original line) is deleted.
+    // Catches: one corrupt journal aborts uninstall before installed files are removed, or
+    // the journal (the only copy of the original line) is deleted.
     let (_root, home, src) = setup("corrupt-record");
     let no_rule = install_home(&home, &src);
-    let records = home.join(".local/share/flat3d/launch-options");
-    fs::create_dir_all(&records).unwrap();
-    fs::write(records.join("71.json"), b"{not json").unwrap();
+    let data = home.join(".local/share/flat3d");
+    let record_file = launch_options::record_path(&data, 71);
+    fs::create_dir_all(record_file.parent().unwrap()).unwrap();
+    fs::write(&record_file, b"{not a valid journal").unwrap();
 
     uninstall_home(&home, &no_rule);
 
     assert!(!home.join(".local/bin/flat3d-run").exists());
-    assert!(records.join("71.json").exists());
+    assert!(record_file.exists());
 }
 
 #[test]
@@ -240,8 +240,7 @@ fn adding_a_wrapper_overwrites_the_existing_launch_record() {
     launch_options::save_record(&data, 81, "old %command%", "flat3d-run old %command%").unwrap();
     launch_options::save_record(&data, 81, "new %command%", "flat3d-run new %command%").unwrap();
 
-    let record: launch_options::LaunchRecord =
-        serde_json::from_slice(&fs::read(launch_options::record_path(&data, 81)).unwrap()).unwrap();
+    let record = launch_options::read_record(&data, 81).unwrap().unwrap();
     assert_eq!(record.before, "new %command%");
     assert_eq!(record.applied, "flat3d-run new %command%");
     let old: launch_options::LaunchRecord =
@@ -295,24 +294,26 @@ fn unedited_line_with_doubled_backslashes_is_restored_byte_for_byte() {
 
 #[test]
 fn future_and_unreadable_records_are_kept() {
-    // Catches: a record in a newer format, or one that is not UTF-8, being deleted (losing the
+    // Catches: a journal in a newer format, or one that is not UTF-8, being deleted (losing the
     // original line) or aborting uninstall.
     let (_root, home, src) = setup("keep-records");
     let no_rule = install_home(&home, &src);
-    let records = home.join(".local/share/flat3d/launch-options");
-    fs::create_dir_all(&records).unwrap();
+    let data = home.join(".local/share/flat3d");
+    let future = launch_options::record_path(&data, 72);
+    let non_utf8 = launch_options::record_path(&data, 73);
+    fs::create_dir_all(future.parent().unwrap()).unwrap();
     fs::write(
-        records.join("72.json"),
-        br#"{"version":99,"before":"a","applied":"b"}"#,
+        &future,
+        b"flat3d-journal 99\nkey\tsteam:72\nlaunch-options\ta\tb\n",
     )
     .unwrap();
-    fs::write(records.join("73.json"), [0xff, 0xfe, 0x00]).unwrap();
+    fs::write(&non_utf8, [0xff, 0xfe, 0x00]).unwrap();
 
     uninstall_home(&home, &no_rule);
 
     assert!(!home.join(".local/bin/flat3d-run").exists());
-    assert!(records.join("72.json").exists());
-    assert!(records.join("73.json").exists());
+    assert!(future.exists());
+    assert!(non_utf8.exists());
 }
 
 #[test]

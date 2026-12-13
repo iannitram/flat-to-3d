@@ -1,4 +1,5 @@
 use flat3d_inject::paths::EnginePaths;
+use flat3d_inject::undo;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -84,7 +85,10 @@ fn accessors_use_the_frozen_paths() {
     assert_eq!(p.run_log(), PathBuf::from("/h/.local/state/flat3d/run.log"));
     assert_eq!(p.cache(), PathBuf::from("/c/flat3d"));
     assert_eq!(p.uevr_cache(), PathBuf::from("/c/flat3d/uevr"));
-    assert_eq!(p.env_file(5), PathBuf::from("/d/flat3d/env/5.env"));
+    assert_eq!(
+        undo::record_path(&p.data, 5),
+        PathBuf::from("/d/flat3d/undo/5.txt")
+    );
     assert_eq!(p.wrapper_bin(), PathBuf::from("/h/.local/bin/flat3d-run"));
     assert_eq!(p.pins(), PathBuf::from("/d/flat3d/pins"));
     assert_eq!(p.display_dirs, [PathBuf::from("/d/flat3d/displays")]);

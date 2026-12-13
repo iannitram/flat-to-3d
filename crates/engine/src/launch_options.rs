@@ -1,4 +1,5 @@
-//! Steam launch-option composition, stripping, and persistence (`flat3d-run %command%`).
+//! Steam launch-option composition, stripping, and change-journal persistence
+//! (`flat3d-run %command%`, `#435`, ruling 75).
 //!
 //! # Architectural Role & Dual-Face Usage
 //! Steam runs a game through Flat-to-3D only when `flat3d-run` (or `~/.local/bin/flat3d-run`)
@@ -8,11 +9,12 @@
 //!   passes the returned [`crate::api::LaunchText::options`] to
 //!   `SteamClient.Apps.SetAppLaunchOptions`.
 //! - **Desktop Mode (`crates/app`) & CLI**: format copy-pasteable or recorded launch-option strings
-//!   directly in Rust and persist [`LaunchRecord`] JSON files under
-//!   `~/.local/share/flat3d/launch-options/<appid>.json`.
-//! - **Uninstall (`install::execute_uninstall`)**: reads saved [`LaunchRecord`] files and calls
-//!   [`crate::steam::remove_recorded_wrapper`] to splice `flat3d-run` cleanly out of every Steam
-//!   user's `localconfig.vdf` without disturbing edits the user made after enabling 3D.
+//!   directly in Rust and record [`crate::undo::JournalEntry::LaunchOptions`] inside the game's
+//!   unified change journal at `<data_dir>/undo/<appid>.txt` via [`save_record`].
+//! - **Uninstall (`install::execute_uninstall`)**: inspects `<data_dir>/undo/<appid>.txt` journals
+//!   and calls [`crate::steam::remove_recorded_wrapper`] with [`LaunchRecord`] to splice
+//!   `flat3d-run` cleanly out of every Steam user's `localconfig.vdf` without disturbing edits the
+//!   user made after enabling 3D.
 //!
 //! # Wrapper Placement Grammar
 //! Steam executes launch options starting with `%command%` by inserting the game executable in
@@ -27,8 +29,8 @@
 /// Canonical executable basename of the Steam launch wrapper (`"flat3d-run"`).
 pub const WRAPPER: &str = "flat3d-run";
 
-/// Audit record persisted at `<data_dir>/launch-options/<appid>.json` whenever `launch add` wraps a
-/// game's Steam launch options.
+/// In-memory view of a game's wrapped Steam launch options passed to
+/// [`crate::steam::remove_recorded_wrapper`] during `uninstall`.
 ///
 /// Capturing both `before` (the exact pre-wrap string) and `applied` (the exact string we returned)
 /// allows [`crate::steam::remove_recorded_wrapper`] during `uninstall` to tell whether the user
@@ -38,7 +40,7 @@ pub const WRAPPER: &str = "flat3d-run";
 ///   `%command%` if `before` had none) is spliced out, preserving the user's later edits.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchRecord {
-    /// Schema version of this JSON record (defaults to [`LAUNCH_RECORD_VERSION`] when absent).
+    /// Schema version of this record (defaults to [`LAUNCH_RECORD_VERSION`] when absent).
     #[serde(default = "default_launch_record_version")]
     pub version: u32,
     /// Original launch-options string before `flat3d-run` was added.
@@ -47,7 +49,7 @@ pub struct LaunchRecord {
     pub applied: String,
 }
 
-/// Current schema version (`1`) written to `<data_dir>/launch-options/<appid>.json`.
+/// Current schema version (`1`) populated on [`LaunchRecord`].
 pub const LAUNCH_RECORD_VERSION: u32 = 1;
 
 /// Serde default hook supplying [`LAUNCH_RECORD_VERSION`] for records lacking an explicit
@@ -56,38 +58,54 @@ fn default_launch_record_version() -> u32 {
     LAUNCH_RECORD_VERSION
 }
 
-/// Computes `<data_dir>/launch-options/<appid>.json` for a Steam `appid`.
+/// Return the unified change-journal path `<data_dir>/undo/<appid>.txt` where `appid`'s launch
+/// options and route mutations are persisted together.
 pub fn record_path(data_dir: &std::path::Path, appid: u32) -> std::path::PathBuf {
-    data_dir
-        .join("launch-options")
-        .join(format!("{appid}.json"))
+    crate::undo::record_path(data_dir, appid)
 }
 
-/// Atomically persists a [`LaunchRecord`] (`before` and `applied`) to
-/// `<data_dir>/launch-options/<appid>.json`.
-///
-/// Uses [`crate::fsx::write_atomic`] after ensuring `<data_dir>/launch-options/` exists so partial
-/// writes never corrupt uninstall records. Maps filesystem or serialization failures to
-/// `ApiError("io", ...)`.
+/// Load or create `appid`'s [`crate::undo::Journal`] at `<data_dir>/undo/<appid>.txt`, update its
+/// [`crate::undo::JournalEntry::LaunchOptions`] to `(before, applied)` while preserving any staged
+/// route entries, and save the journal atomically.
 pub fn save_record(
     data_dir: &std::path::Path,
     appid: u32,
     before: &str,
     applied: &str,
 ) -> Result<(), crate::api::ApiError> {
-    use std::fs;
-    let path = record_path(data_dir, appid);
-    fs::create_dir_all(path.parent().expect("launch record path has parent"))
-        .map_err(|e| crate::api::ApiError::new("io", &format!("{}: {e}", path.display())))?;
-    let record = LaunchRecord {
-        version: LAUNCH_RECORD_VERSION,
-        before: before.to_string(),
-        applied: applied.to_string(),
+    let key = crate::recipes::StoreKey::Steam(appid);
+    let path = crate::undo::record_path_keyed(data_dir, &key);
+    let mut journal = if path.exists() {
+        crate::undo::read_journal_keyed(data_dir, &key)?
+    } else {
+        crate::undo::Journal::steam(appid)
     };
-    let text =
-        serde_json::to_vec(&record).map_err(|e| crate::api::ApiError::new("io", &e.to_string()))?;
-    crate::fsx::write_atomic(&path, &text)
-        .map_err(|e| crate::api::ApiError::new("io", &format!("{}: {e}", path.display())))
+    journal.set_launch_options(before, applied);
+    crate::undo::write_journal(data_dir, &journal).map(|_| ())
+}
+
+/// Read `appid`'s recorded [`LaunchRecord`] out of `<data_dir>/undo/<appid>.txt`, returning
+/// `Ok(None)` when no journal exists or when the journal carries no `LaunchOptions` entry.
+pub fn read_record(data_dir: &std::path::Path, appid: u32) -> Result<Option<LaunchRecord>, String> {
+    let key = crate::recipes::StoreKey::Steam(appid);
+    let path = crate::undo::record_path_keyed(data_dir, &key);
+    let Some(text) = crate::fsx::read_opt(&path).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let journal = crate::undo::Journal::from_text(&text)?;
+    if journal.key != key {
+        return Err(format!(
+            "change journal is for {}, not steam:{appid}",
+            journal.key
+        ));
+    }
+    Ok(journal
+        .launch_options()
+        .map(|(before, applied)| LaunchRecord {
+            version: LAUNCH_RECORD_VERSION,
+            before: before.to_string(),
+            applied: applied.to_string(),
+        }))
 }
 
 /// Steam's substitution token representing the game executable and default arguments.

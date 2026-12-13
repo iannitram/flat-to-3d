@@ -48,7 +48,12 @@ fn install_copies_the_two_engine_binaries_and_keeps_user_config_out_of_uninstall
             ),
         ]
     );
-    for r in uninstall_plan(H).removes {
+    let uninstall = uninstall_plan(H);
+    assert_eq!(
+        uninstall.launch_records,
+        "/opt/user-home/.local/share/flat3d/undo"
+    );
+    for r in uninstall.removes {
         assert!(
             !r.contains(".config/flat3d") && !r.contains(".local/state"),
             "{r}"

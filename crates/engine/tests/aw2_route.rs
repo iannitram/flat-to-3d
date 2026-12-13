@@ -1,9 +1,9 @@
 //! Alan Wake 2 (`aw2`) `renderer.ini` JSON patching, `version.dll` proxy staging, and
-//! `RouteHandler` registration tests (`#434`).
+//! `RouteHandler` registration tests (`#434`, `#435`).
 
 use flat3d_inject::injectors::{aw2, find_route, RouteHandler};
 use flat3d_inject::recipes::RouteSettings;
-use flat3d_inject::undo::{self, UndoRecord};
+use flat3d_inject::undo::{self, Journal};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,15 +54,15 @@ fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     out
 }
 
-fn apply_and_record(data: &Path, game: &Path, prefix: &Path, source: &Path) -> UndoRecord {
-    let record = aw2::apply(APPID, game, prefix, source).unwrap();
-    undo::save_record(data, &record).unwrap();
-    record
+fn apply_and_record(data: &Path, game: &Path, prefix: &Path, source: &Path) -> Journal {
+    let journal = aw2::apply(APPID, game, prefix, source).unwrap();
+    undo::save_record(data, &journal).unwrap();
+    journal
 }
 
 #[test]
 fn aw2_apply_undo_restores_renderer_and_game_folder_byte_for_byte() {
-    // Catches: edits that do not use the shared undo record or leave backups/proxy files behind.
+    // Catches: edits that do not use the shared change journal or leave backups/proxy files behind.
     let (root, game, prefix, renderer, source) = setup("roundtrip");
     let before_game = tree(&game);
     let before_renderer = fs::read(&renderer).unwrap();
@@ -81,7 +81,7 @@ fn aw2_apply_twice_keeps_one_record_and_one_installed_proxy() {
     let first = apply_and_record(&data, &game, &prefix, &source);
     let after_first = tree(&game);
     let second = aw2::apply(APPID, &game, &prefix, &source).unwrap();
-    assert!(second.created.is_empty() && second.replaced.is_empty());
+    assert!(!second.has_route_changes());
     assert_eq!(tree(&game), after_first);
     assert_eq!(
         fs::read(undo::record_path(&data, APPID)).unwrap(),
