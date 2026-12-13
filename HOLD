@@ -1,0 +1,231 @@
+//! Table-driven command-line grammar, [`COMMANDS`] registry, dispatch pipeline, single-line JSON
+//! [`Response`] renderer, and POSIX exit-code mapper for `flat3d-inject`.
+//!
+//! # Architectural Role & Wire Contract
+//! `cli.rs` is the sole entry point used by terminal operators, CI verification harnesses, and the
+//! Game Mode Decky Loader plugin (`decky/main.py`):
+//! - **Single-table command registry ([`COMMANDS`])**: declares all 15 subcommands across six
+//!   groups (`Engine`, `System`, `Switch`, `View`, `Setup`, `Doctor`) in one place. Every
+//!   [`CommandSpec`] row pairs its documented metadata (`id`, `group`, `args`, `output`, `effects`,
+//!   audited against `docs/code-map.md`) directly with its row parser ([`CommandSpec::parse`]) and
+//!   row execution handler ([`CommandSpec::run`]), eliminating separate hand-written dispatch
+//!   tables and pass-through wrapper files (A5 `#440`).
+//! - **Argument parsing ([`parse_any`] / [`parse`])**: extracts `--json` **only before** any `--`
+//!   end-of-options separator (`json_before_separator`) so `flat3d-inject run <appid> -- game --json`
+//!   forwards `--json` untouched to the target game rather than treating it as a `flat3d-inject`
+//!   flag, then scans [`COMMANDS`] in order until a row claims the invocation.
+//! - **Output contract ([`render`])**:
+//!   - With `--json`: prints **one single-line JSON [`Response`]** object (`\n`-terminated) on
+//!     `stdout` and leaves `stderr` empty—even on parse or runtime errors—so `decky/main.py` can
+//!     always `json.loads` `stdout` reliably.
+//!   - Without `--json`: pretty-prints successful payloads as multi-line JSON on `stdout`, or
+//!     prints `error: <message>\n` on `stderr`.
+//! - **Exit codes ([`exit_code`] & [`ok_exit`])**:
+//!   - `0`: command succeeded (and, for `doctor`, every [`crate::api::DoctorCheck`] passed).
+//!   - `1`: operational runtime error (`not-found`, `bad-recipe`, `refused`, `command-failed`,
+//!     `io`, `link-not-ready`), **or** `doctor` completed with `DoctorReport.ok == false`.
+//!   - `2`: caller usage error (`usage`) or unimplemented roadmap work package (`not-built`).
+
+pub mod doctor;
+pub mod system;
+pub mod view;
+
+use crate::api::{ApiError, Response, StatusReport, SwitchState};
+use crate::exec::{CommandRunner, SystemRunner};
+use crate::paths::EnginePaths;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Core `Engine`-group CLI subcommand parsed by [`parse`] and [`COMMANDS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Lists all installed Steam games joined with their `.recipe` readiness status.
+    List,
+    /// Stages or updates stereo route files/overrides for `appid` without launching the game.
+    Inject {
+        /// Target Steam application ID.
+        appid: u32,
+    },
+    /// Reports live Xreal One Pro glasses connection and 2D/3D display mode.
+    Status,
+    /// Reverts all recorded stereo route file, directory, INI, and launch-option changes for
+    /// `appid`.
+    Undo {
+        /// Target Steam application ID.
+        appid: u32,
+    },
+}
+
+impl Command {
+    /// Returns the canonical command token echoed in [`Response::command`] (`"list"`, `"inject"`,
+    /// `"status"`, or `"undo"`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::List => "list",
+            Command::Inject { .. } => "inject",
+            Command::Status => "status",
+            Command::Undo { .. } => "undo",
+        }
+    }
+}
+
+/// Parsed `Engine`-group command paired with its `--json` output mode flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cli {
+    /// Selected core engine subcommand.
+    pub command: Command,
+    /// `true` when `--json` was supplied (enabling single-line [`Response`] output on stdout).
+    pub json: bool,
+}
+
+/// Fallback usage synopsis returned when top-level parsing fails to match a known command.
+pub const USAGE: &str =
+    "usage: flat3d-inject list | inject <appid> | status | undo <appid> [--json]";
+
+/// Usage synopsis returned when `inject` is given missing, extra, or non-`u32` arguments.
+pub const INJECT_USAGE: &str = "usage: flat3d-inject inject <appid> [--json]";
+
+/// Usage synopsis returned when `undo` is given missing, extra, or non-`u32` arguments.
+pub const UNDO_USAGE: &str = "usage: flat3d-inject undo <appid> [--json]";
+
+/// Usage synopsis returned when `switch get` is given missing, extra, or non-`u32` arguments.
+const SWITCH_GET_USAGE: &str = "usage: flat3d-inject switch get <appid>";
+
+/// Usage synopsis returned when `switch set` is given missing, extra, non-`u32`, or non-`on|off`
+/// arguments.
+const SWITCH_SET_USAGE: &str = "usage: flat3d-inject switch set <appid> on|off";
+
+/// Usage synopsis returned when `switch` is given an unknown or missing sub-verb.
+const SWITCH_USAGE: &str = "usage: flat3d-inject switch get <appid> | switch set <appid> on|off";
+
+/// Usage synopsis returned when `setup` is given an unknown sub-verb or missing `<key>`.
+const SETUP_FETCH_USAGE: &str = "usage: flat3d-inject setup fetch <key>";
+
+/// Parses `Engine`-group arguments (`list`, `status`, `inject <appid>`, `undo <appid>`, and
+/// optional `--json` anywhere in `args`) by delegating directly to the `Engine` rows in
+/// [`COMMANDS`].
+///
+/// Returns `Err` containing [`INJECT_USAGE`], [`UNDO_USAGE`], or [`USAGE`] on invalid syntax.
+pub fn parse(args: &[String]) -> Result<Cli, String> {
+    let json = args.iter().any(|a| a == "--json");
+    let words: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--json")
+        .cloned()
+        .collect();
+    for spec in COMMANDS.iter().filter(|spec| spec.group == "Engine") {
+        if let Some(result) = (spec.parse)(&words) {
+            return match result {
+                Ok(AnyCommand::Engine(command)) => Ok(Cli { command, json }),
+                Ok(other) => unreachable!("Engine row parsed non-Engine variant {other:?}"),
+                Err(msg) => Err(msg),
+            };
+        }
+    }
+    Err(USAGE.to_string())
+}
+
+/// Captured exit status and standard stream buffers produced by an in-process CLI execution
+/// ([`execute`], [`execute_with`], or [`render`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// POSIX process exit code (`0`, `1`, or `2`).
+    pub code: i32,
+    /// Complete text to write to standard output (always ends with `'\n'` when non-empty).
+    pub stdout: String,
+    /// Complete text to write to standard error (always empty when `json == true`).
+    pub stderr: String,
+}
+
+/// Maps an [`ApiError::code`] to its locked POSIX exit code: `2` for `"usage"` and `"not-built"`,
+/// and `1` for all operational/runtime error codes.
+pub fn exit_code(error: &ApiError) -> i32 {
+    match error.code.as_str() {
+        "usage" | "not-built" => 2,
+        _ => 1,
+    }
+}
+
+/// Formats a command's `Result<Value, ApiError>` into an [`Output`] according to the `--json` flag.
+///
+/// - When `json == true`: wraps `Ok(v)` in [`Response::success`] or `Err(e)` in
+///   [`Response::failure`] and emits a single compact JSON line on `stdout` (`stderr` is `""`),
+///   guaranteeing Decky's subprocess reader always receives valid JSON regardless of exit code.
+/// - When `json == false`: pretty-prints `Ok(v)` to `stdout`, or writes `error: <message>\n` to
+///   `stderr`.
+pub fn render(command: &str, result: Result<Value, ApiError>, json: bool) -> Output {
+    let code = match &result {
+        Ok(_) => 0,
+        Err(e) => exit_code(e),
+    };
+    if json {
+        let line = match result {
+            Ok(v) => serde_json::to_string(&Response::success(command, v)),
+            Err(e) => serde_json::to_string(&Response::<Value>::failure(command, e)),
+        }
+        .unwrap_or_default();
+        return Output {
+            code,
+            stdout: format!("{line}\n"),
+            stderr: String::new(),
+        };
+    }
+    match result {
+        Ok(v) => Output {
+            code,
+            stdout: format!("{}\n", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            stderr: String::new(),
+        },
+        Err(e) => Output {
+            code,
+            stdout: String::new(),
+            stderr: format!("error: {}\n", e.message),
+        },
+    }
+}
+
+/// Borrowed execution dependencies threaded through CLI command handlers (`paths`, subprocess
+/// `runner` seam, and `json` mode flag).
+///
+/// Allows integration tests to invoke [`execute_with`] and [`dispatch`] against isolated temp
+/// directories and a [`crate::testing::FakeRunner`] without touching real `$HOME` or spawning OS
+/// processes.
+pub struct Ctx<'a> {
+    /// Resolved XDG, Steam, recipe, system, cache, and log directories.
+    pub paths: &'a EnginePaths,
+    /// Subprocess execution seam ([`SystemRunner`] in production, `FakeRunner` in tests).
+    pub runner: &'a mut dyn CommandRunner,
+    /// Whether `--json` output was requested before `--`.
+    pub json: bool,
+}
+
+/// Top-level parsed CLI invocation covering all command groups plus `--json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnyCli {
+    /// Concrete subcommand across `Engine`, `System`, `Switch`, `View`, `Setup`, or `Doctor`.
+    pub command: AnyCommand,
+    /// `true` when `--json` appeared ahead of any `--` separator.
+    pub json: bool,
+}
+
+/// Per-game 3D opt-out switch subcommands (`switch get` and `switch set`) backed by
+/// [`crate::switches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchCommand {
+    /// `switch get <appid>`: reads whether 3D mode is enabled for `appid` (defaults to `true`).
+    Get {
+        /// Target Steam application ID.
+        appid: u32,
+    },
+    /// `switch set <appid> on|off`: persists the per-game 3D switch in
+    /// `~/.config/flat3d/settings`.
+    Set {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired switch state (`true` removes from `off` set, `false` records `game-off`).
+        on: bool,
+    },
+}
+
+/// Discೃತ/Discriminated... wait no! Let's check exact comment line 258 of cli.rs!
