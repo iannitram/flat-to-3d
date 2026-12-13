@@ -2,25 +2,31 @@
 //!
 //! # Architectural Role & Elm-Style Purity
 //!
-//! `flat3d-app` is the SteamOS Desktop Mode (KDE Plasma) companion face for Flat to 3D. Every
-//! domain rule — Steam VDF catalog discovery, `.recipe` parsing, per-game switch storage, undo
-//! journaling, and `doctor` diagnostics — lives inside `crates/engine` (`flat3d_inject`). This
-//! crate owns only UI state transitions and widget layout across three tabs:
+//! `flat3d-app` is the SteamOS Desktop Mode (KDE Plasma) companion face for Flat to 3D (`#438`,
+//! `SPEC.md` M24, M40). Every domain rule and user-facing sentence—Steam VDF catalog discovery,
+//! `.recipe` parsing, DRM glasses detection, per-game switch storage, undo journaling, `doctor`
+//! diagnostics, and status/notice wording—lives inside `crates/engine` (`flat3d_inject`). This
+//! crate owns only UI state transitions and widget layout:
 //!
-//! 1. **[`Tab::Setup`]** ([`setup_page`], [`view_setup`]): Runs `flat3d-inject doctor` and
-//!    renders per-check readiness markers and actionable remediation hints.
-//! 2. **[`Tab::Games`]** ([`games_page`], [`view_games`]): Displays installed games sorted by
-//!    stereo status (`works-now` first), lets the user filter by status, toggle per-game 3D
-//!    switches, and invoke `undo` to restore untouched game folders/prefixes.
-//! 3. **[`Tab::Logs`]** ([`logs_page`], [`view_logs`]): Tails recent `flat3d-run` launch-wrapper
-//!    and session lines with an errors-only toggle and clipboard copy.
+//! - **Persistent Glasses Banner** ([`view_glasses`]): Displayed across the top of the window above
+//!   all tabs, showing the engine-formatted connection state (`Not connected`,
+//!   `Connected (normal mode)`, or `Connected (3D mode)`) plus an M40 restart reminder whenever the
+//!   glasses change mode or disconnect while a wrapped game session is actively running.
+//! - **[`Tab::Setup`]** ([`setup_page`], [`view_setup`]): Runs in-process `doctor` probes and
+//!   renders per-check readiness markers and actionable remediation hints.
+//! - **[`Tab::Games`]** ([`games_page`], [`view_games`]): Displays installed games sorted by
+//!   stereo status (`works-now` first), lets the user filter by status, toggle per-game 3D
+//!   switches, inspect each title's 3D-or-flat launch outcome, and invoke `Undo` to restore
+//!   untouched game folders and Proton prefixes.
+//! - **[`Tab::Logs`]** ([`logs_page`], [`view_logs`]): Tails recent `flat3d-run` launch-wrapper
+//!   and session lines with an errors-only toggle and clipboard copy.
 //!
 //! # Strict I/O Boundary (`step_app_io` & `tests/app_wiring.rs`)
 //!
 //! All state transitions in [`update`] and the `*_page` modules are **100% pure and synchronous**:
 //! [`update`] mutates [`App`] in place and returns declarative [`Effect`] values. Only
-//! [`crate::engine`] is permitted to perform filesystem, subprocess, or worker-thread operations
-//! (enforced in CI by `tools/check.sh`'s `app-io` step and `crates/app/tests/app_wiring.rs`).
+//! [`crate::engine`] is permitted to perform filesystem or worker-thread calls into
+//! `flat3d_inject`, with zero external CLI subprocesses spawned anywhere in `crates/app`.
 
 pub mod engine;
 pub mod games_page;
@@ -30,13 +36,19 @@ pub mod view_games;
 pub mod view_logs;
 pub mod view_setup;
 
+use flat3d_inject::api::GlassesState;
+use flat3d_inject::face::desktop;
+use flat3d_inject::glasses::GlassesReport;
+use iced::widget::{button, column, row, text};
+use iced::Element;
+
 /// Top-level navigation tab in the Desktop Mode window.
 ///
 /// Defaults to [`Tab::Setup`] so first-time users immediately see display readiness instructions
 /// and the `Run doctor` button when opening the AppImage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// Readiness checks and `doctor` diagnostic runner.
+    /// Readiness checks and in-process `doctor` diagnostic runner.
     #[default]
     Setup,
     /// Installed game catalog, status filter, per-game 3D switches, and one-click `Undo`.
@@ -49,21 +61,12 @@ impl Tab {
     /// Ordered navigation bar entries rendered across the top of the window.
     pub const ALL: [Tab; 3] = [Tab::Setup, Tab::Games, Tab::Logs];
 
-    /// Human-readable button label for the navigation bar.
+    /// Engine-supplied button label for the navigation bar.
     pub fn title(self) -> &'static str {
         match self {
-            Tab::Setup => "Setup",
-            Tab::Games => "Games",
-            Tab::Logs => "Logs",
-        }
-    }
-
-    /// Fallback copy retained for layout harness tests before a page has loaded data.
-    pub fn placeholder(self) -> &'static str {
-        match self {
-            Tab::Setup => "Setup: placeholder. The page is not built yet.",
-            Tab::Games => "Games: placeholder. The page is not built yet.",
-            Tab::Logs => "Logs: placeholder. The page is not built yet.",
+            Tab::Setup => desktop::TAB_SETUP,
+            Tab::Games => desktop::TAB_GAMES,
+            Tab::Logs => desktop::TAB_LOGS,
         }
     }
 }
@@ -81,12 +84,29 @@ pub struct App {
     pub now: u64,
     /// Monotonic count of 1 Hz [`Message::Tick`] events processed since launch.
     pub ticks: u64,
+    /// Latest detected stereoscopic glasses connection/mode state (`None` prior to first probe).
+    pub glasses: Option<GlassesState>,
+    /// Detailed connector/mode description or probe error from [`flat3d_inject::glasses`].
+    pub glasses_detail: String,
+    /// `true` when `<state_dir>/runs/` records at least one live wrapped game process.
+    pub game_running: bool,
+    /// Active `SPEC.md` M40 reminder shown when `glasses` changed mode while `game_running` was
+    /// `true`, cleared once no game is running or when dismissed by the user.
+    pub glasses_notice: Option<String>,
     /// Sub-state for [`Tab::Games`].
     pub games: games_page::GamesState,
     /// Sub-state for [`Tab::Setup`].
     pub setup: setup_page::SetupState,
     /// Sub-state for [`Tab::Logs`].
     pub logs: logs_page::LogsState,
+}
+
+impl App {
+    /// Formats the persistent top-of-window glasses status banner via
+    /// [`flat3d_inject::face::desktop::format_glasses_banner`].
+    pub fn glasses_banner(&self) -> String {
+        desktop::format_glasses_banner(self.glasses, &self.glasses_detail)
+    }
 }
 
 /// Top-level Elm event union dispatched by widgets, timer subscriptions, and completed effects.
@@ -96,6 +116,10 @@ pub enum Message {
     Select(Tab),
     /// Periodic 1 Hz heartbeat carrying the current Unix timestamp in seconds.
     Tick(u64),
+    /// Completion callback from [`Effect::LoadGlasses`] carrying `(GlassesReport, game_running)`.
+    GlassesLoaded(Result<(GlassesReport, bool), String>),
+    /// User clicked `Dismiss` on the mid-game glasses mode-change reminder banner.
+    DismissGlassesNotice,
     /// Event scoped to the Games tab ([`games_page::Msg`]).
     Games(games_page::Msg),
     /// Event scoped to the Setup tab ([`setup_page::Msg`]).
@@ -111,16 +135,26 @@ pub enum Message {
 /// [`crate::engine`].
 ///
 /// Modeling side effects as `Eq`-comparable values allows integration tests (`tests/app_wiring.rs`)
-/// to verify exact CLI invocations and reload triggers without spawning processes.
+/// to verify exact engine calls and reload triggers without opening a display server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Fetch sorted, filtered [`flat3d_inject::face::rows::GameRow`] entries (`rows --filter <f>`).
-    LoadRows { filter: String },
-    /// Persist a per-game 3D switch change (`switch set <appid> on|off`).
-    SetSwitch { appid: u32, on: bool },
-    /// Reverse all journaled route changes for `<appid>` (`undo <appid>`).
+    /// Probe live DRM glasses state and active run-record liveness via `flat3d_inject`.
+    LoadGlasses,
+    /// Fetch sorted, filtered [`flat3d_inject::face::rows::GameRow`] entries for `filter`.
+    LoadRows {
+        /// Status filter key (`"all"` or a tier from `flat3d_inject::status::STATUSES`).
+        filter: String,
+    },
+    /// Persist a per-game 3D switch change in `~/.config/flat3d/settings`.
+    SetSwitch {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired switch value (`true` enables 3D, `false` records `game-off`).
+        on: bool,
+    },
+    /// Reverse all journaled route changes for a Steam application ID.
     Undo(u32),
-    /// Run a Setup diagnostic command (`doctor`).
+    /// Run an in-process Setup diagnostic suite (`doctor`).
     RunSetup(setup_page::SetupKind),
     /// Read recent log lines from `~/.local/state/flat3d/run.log` and active run records.
     LoadLogs,
@@ -132,12 +166,22 @@ pub enum Effect {
 ///
 /// # Transition Rules
 ///
-/// - Switching to [`Tab::Games`] immediately queues [`Effect::LoadRows`] with the active filter;
-///   switching to [`Tab::Logs`] immediately queues [`Effect::LoadLogs`]; switching to
-///   [`Tab::Setup`] leaves any prior [`flat3d_inject::api::DoctorReport`] on screen until the user
-///   presses `Run doctor`.
-/// - The 1 Hz [`Message::Tick`] updates `now`/`ticks` and auto-refreshes logs only while
-///   [`Tab::Logs`] is active, avoiding idle subprocess churn on other tabs.
+/// - Switching tabs via [`Message::Select`] refreshes [`Effect::LoadGlasses`] and immediately loads
+///   the target page's data ([`Effect::LoadRows`] on [`Tab::Games`], [`Effect::LoadLogs`] on
+///   [`Tab::Logs`]), while preserving any prior [`flat3d_inject::api::DoctorReport`] on
+///   [`Tab::Setup`].
+/// - The 1 Hz [`Message::Tick`] updates `now`/`ticks`, polls [`Effect::LoadGlasses`] so the
+///   persistent glasses banner updates within ~1 second of an OSD mode switch (`SPEC.md` M35), and
+///   also refreshes logs when [`Tab::Logs`] is active.
+/// - [`Message::GlassesLoaded`] updates `glasses`, `glasses_detail`, and `game_running`:
+///   - When `game_running` is `true` and `glasses` transitioned from a previous state to a
+///     different [`GlassesState`], sets `glasses_notice` to the engine's `SPEC.md` M40 restart
+///     reminder.
+///   - When `game_running` becomes `false` (or [`Message::DismissGlassesNotice`] arrives), clears
+///     `glasses_notice`.
+///   - When [`Tab::Games`] is active and `GlassesState` changed, automatically queues
+///     [`Effect::LoadRows`] so each row's `plays_3d` and `flat_reason` reflect the new display
+///     mode immediately.
 /// - When [`Message::SwitchSaved`] succeeds, rows are reloaded so engine-computed `plays_3d` and
 ///   `flat_reason` fields stay authoritative over optimistic UI toggles.
 pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
@@ -146,21 +190,52 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
         Message::Select(tab) => {
             app.active = tab;
             match tab {
-                Tab::Games => vec![E::LoadRows {
-                    filter: app.games.filter.clone(),
-                }],
-                Tab::Logs => vec![E::LoadLogs],
-                Tab::Setup => vec![],
+                Tab::Games => vec![
+                    E::LoadGlasses,
+                    E::LoadRows {
+                        filter: app.games.filter.clone(),
+                    },
+                ],
+                Tab::Logs => vec![E::LoadGlasses, E::LoadLogs],
+                Tab::Setup => vec![E::LoadGlasses],
             }
         }
         Message::Tick(now) => {
             app.now = now;
             app.ticks += 1;
             if app.active == Tab::Logs {
-                vec![E::LoadLogs]
+                vec![E::LoadGlasses, E::LoadLogs]
+            } else {
+                vec![E::LoadGlasses]
+            }
+        }
+        Message::GlassesLoaded(Ok((report, running))) => {
+            let previous = app.glasses;
+            let changed = previous != Some(report.state);
+            app.glasses = Some(report.state);
+            app.glasses_detail = report.detail;
+            app.game_running = running;
+            if !running {
+                app.glasses_notice = None;
+            } else if previous.is_some_and(|prev| prev != report.state) {
+                app.glasses_notice =
+                    Some(desktop::mid_game_mode_change_notice(report.state).to_string());
+            }
+            if changed && app.active == Tab::Games {
+                vec![E::LoadRows {
+                    filter: app.games.filter.clone(),
+                }]
             } else {
                 vec![]
             }
+        }
+        Message::GlassesLoaded(Err(error)) => {
+            app.glasses_detail = desktop::format_glasses_error(&error);
+            vec![]
+        }
+        Message::DismissGlassesNotice => {
+            app.glasses_notice = None;
+            vec![]
         }
         Message::Games(message) => games_page::update(&mut app.games, message)
             .map(|a| match a {
@@ -191,4 +266,21 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             vec![]
         }
     }
+}
+
+/// Pure `iced` widget builder for the persistent top-of-window glasses banner and optional
+/// `SPEC.md` M40 mid-game restart reminder.
+pub fn view_glasses(app: &App) -> Element<'_, Message> {
+    let mut banner = column![text(app.glasses_banner())].spacing(6);
+    if let Some(notice) = &app.glasses_notice {
+        banner = banner.push(
+            row![
+                text(notice),
+                button(text(desktop::DISMISS_NOTICE_BUTTON))
+                    .on_press(Message::DismissGlassesNotice)
+            ]
+            .spacing(12),
+        );
+    }
+    banner.into()
 }

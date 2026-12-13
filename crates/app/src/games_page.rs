@@ -2,20 +2,21 @@
 //!
 //! # Architectural Role
 //!
-//! Displays the user's installed games joined with Flat to 3D's stereo recipes (computed by the
-//! engine's `rows` view), allowing the player in SteamOS Desktop Mode to:
-//! - Filter the catalog by recipe status (`"all"`, `"works-now"`, `"likely"`, `"build"`,
-//!   `"not-safe"`, `"wont-work"`, `"untested"`).
+//! Displays the user's installed games joined with Flat to 3D's stereo recipes (computed by
+//! [`flat3d_inject::rows::game_rows`]), allowing the player in SteamOS Desktop Mode to:
+//! - Filter the catalog by recipe status ([`desktop::ALL_GAMES_FILTER`] or a tier from
+//!   [`flat3d_inject::status::STATUSES`]).
 //! - Toggle each game's per-game **3D switch** on or off (persisted in `~/.config/flat3d/settings`;
 //!   note there is intentionally *no* manual `Inject` button in the UI because `flat3d-run` applies
 //!   routes automatically when Play is pressed with the glasses in 3D mode).
-//! - Press **Undo** on a game to restore any modified game/prefix files back to flat.
+//! - Press **Undo** on a game to restore any modified game or Proton prefix files back to flat.
 //!
 //! # Purity Invariant
 //!
 //! Zero I/O happens here: [`update`] mutates [`GamesState`] and returns an optional [`Action`]
 //! translated by [`crate::update`] into an [`crate::Effect`].
 
+use flat3d_inject::face::desktop;
 use flat3d_inject::rows::GameRow;
 
 /// View-model state owned by the **Games** tab.
@@ -23,11 +24,12 @@ use flat3d_inject::rows::GameRow;
 pub struct GamesState {
     /// Current sorted, filtered game rows received from the engine.
     pub rows: Vec<GameRow>,
-    /// Active status filter key (`"all"` by default, or one of `flat3d_inject::status::STATUSES`).
+    /// Active status filter key ([`desktop::ALL_GAMES_FILTER`] by default, or one of
+    /// `flat3d_inject::status::STATUSES`).
     pub filter: String,
     /// Latest load, switch-save, or undo error banner, cleared on the next successful load or undo press.
     pub error: Option<String>,
-    /// Human-readable summary from the most recent completed `Undo` operation (e.g. `"Put 2 files back."`).
+    /// Human-readable summary from the most recent completed `Undo` operation.
     pub note: Option<String>,
 }
 
@@ -35,7 +37,7 @@ impl Default for GamesState {
     fn default() -> Self {
         Self {
             rows: vec![],
-            filter: "all".into(),
+            filter: desktop::ALL_GAMES_FILTER.into(),
             error: None,
             note: None,
         }
@@ -45,15 +47,20 @@ impl Default for GamesState {
 /// Messages handled by the **Games** page state machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
-    /// Result of an asynchronous `rows --filter <filter>` query.
+    /// Result of an asynchronous `game_rows` query for the active filter.
     Rows(Result<Vec<GameRow>, String>),
     /// User selected a different status filter in the dropdown pick-list.
     Filter(String),
     /// User toggled the 3D switch for `appid` to `on`.
-    Switch { appid: u32, on: bool },
+    Switch {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired switch state.
+        on: bool,
+    },
     /// User clicked the `Undo` button for `appid`.
     UndoPressed(u32),
-    /// Result of an asynchronous `undo <appid>` execution carrying its `UndoResult::summary`.
+    /// Result of an asynchronous `undo_game` execution carrying its `UndoResult::summary`.
     UndoDone(Result<String, String>),
 }
 
@@ -61,9 +68,17 @@ pub enum Msg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Reload the game table using `filter`.
-    LoadRows { filter: String },
+    LoadRows {
+        /// Status filter slug.
+        filter: String,
+    },
     /// Persist `appid`'s 3D switch setting (`on`).
-    SetSwitch { appid: u32, on: bool },
+    SetSwitch {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired switch state.
+        on: bool,
+    },
     /// Revert all recorded Flat to 3D changes for `appid`.
     Undo(u32),
 }

@@ -1,0 +1,338 @@
+//! User-facing copy, status banner formatters, mid-game mode-switch notices, and active run-record
+//! probes for the SteamOS Desktop Mode `iced` window (`#438`, `SPEC.md` M24, M35, M40).
+//!
+//! # Architectural Role (Zero UI Prose in `crates/app`)
+//! Following the *Two faces, one engine* contract (`SPEC.md` rulings 39, 40, 62), `crates/app`
+//! owns only pure state transitions and `iced` widget layout—never hardcoded user-facing sentences
+//! or domain classification rules. Every window title, navigation tab label, glasses banner
+//! heading, mid-game restart reminder (`SPEC.md` M40), `doctor` checklist line formatter, per-row
+//! 3D/flat launch-outcome caption, and error string rendered by `flat3d-app` is produced by pure
+//! functions and constants in this module.
+//!
+//! In addition, [`active_game_running`] and [`active_game_running_with`] inspect ephemeral
+//! `flat3d-run` session records under `<state_dir>/runs/run-<pid>.txt` via
+//! [`crate::runs::parse_run_record`] and [`crate::runs::running_modes`] so Desktop Mode's worker
+//! thread can tell whether a wrapped game is currently running when the user plugs in, unplugs, or
+//! switches the glasses between normal (`1920x1080`) and 3D (`3840x1080`) mode.
+
+use std::fmt::Display;
+use std::fs;
+use std::path::Path;
+
+use super::rows::GameRow;
+use crate::api::{ApiError, GlassesState};
+use crate::paths::EnginePaths;
+use crate::runs::{parse_run_record, running_modes, RunRecord};
+use crate::state::runs_dir;
+use crate::status::STATUSES;
+
+/// Native Wayland/X11 window title for the Desktop Mode application.
+pub const WINDOW_TITLE: &str = "Flat to 3D";
+
+/// Navigation bar button label for the **Setup** tab (`doctor` readiness checks).
+pub const TAB_SETUP: &str = "Setup";
+
+/// Navigation bar button label for the **Games** tab (catalog, 3D switches, and `Undo`).
+pub const TAB_GAMES: &str = "Games";
+
+/// Navigation bar button label for the **Logs** tab (`run.log` and active session tail).
+pub const TAB_LOGS: &str = "Logs";
+
+/// Initial top-banner text shown briefly before the first background DRM probe completes.
+pub const GLASSES_SCANNING: &str = "Checking connected displays…";
+
+/// Button label allowing the user to acknowledge and clear a mid-game mode-change reminder banner.
+pub const DISMISS_NOTICE_BUTTON: &str = "Dismiss";
+
+/// Onboarding copy displayed on the **Setup** tab before `doctor` has been executed.
+pub const SETUP_INTRO: &str =
+    "Plug in the glasses, switch them to 3D mode (3840x1080), and run doctor to check setup.";
+
+/// Action button label on the **Setup** tab that runs the in-process `doctor` readiness suite.
+pub const RUN_DOCTOR_BUTTON: &str = "Run doctor";
+
+/// Default filter key on the **Games** tab selecting all installed games regardless of status tier.
+pub const ALL_GAMES_FILTER: &str = "all";
+
+/// Per-row button label on the **Games** tab that reverses journaled stereo route edits for a game.
+pub const UNDO_BUTTON: &str = "Undo";
+
+/// Per-row launch-outcome caption shown when [`GameRow::plays_3d`] is `true` (recipe ready, switch
+/// enabled, and glasses currently in Full-SBS 3D mode).
+pub const PLAYS_IN_3D_LABEL: &str = "Plays in 3D";
+
+/// Dropdown option label on the **Logs** tab showing all merged log lines.
+pub const LOGS_FILTER_ALL: &str = "All";
+
+/// Dropdown option label on the **Logs** tab showing only lines classified by
+/// [`crate::face::logs::is_error_line`].
+pub const LOGS_FILTER_ERRORS: &str = "Errors";
+
+/// Manual reload button label on the **Logs** tab.
+pub const LOGS_REFRESH_BUTTON: &str = "Refresh";
+
+/// Clipboard export button label on the **Logs** tab.
+pub const LOGS_COPY_BUTTON: &str = "Copy";
+
+/// Fallback diagnostic emitted if a background worker thread terminates without sending a message.
+pub const WORKER_STOPPED: &str = "worker stopped";
+
+/// Maps a [`GlassesState`] into its canonical Desktop Mode status heading (`#438`, `SPEC.md` M35).
+///
+/// Returns one of:
+/// - `"Not connected"` ([`GlassesState::NotConnected`])
+/// - `"Connected (normal mode)"` ([`GlassesState::Normal`])
+/// - `"Connected (3D mode)"` ([`GlassesState::ThreeD`])
+pub fn glasses_heading(state: GlassesState) -> &'static str {
+    match state {
+        GlassesState::NotConnected => "Not connected",
+        GlassesState::Normal => "Connected (normal mode)",
+        GlassesState::ThreeD => "Connected (3D mode)",
+    }
+}
+
+/// Formats the persistent top-of-window glasses banner from the latest optional [`GlassesState`]
+/// and DRM detection `detail` string.
+///
+/// - Before the first probe completes (`state == None`), returns `detail` if an early probe error
+///   was recorded, or [`GLASSES_SCANNING`] when `detail` is empty.
+/// - Once `state` is `Some(s)`, returns [`glasses_heading`] followed by `" — {detail}"` when
+///   `detail` is non-empty.
+pub fn format_glasses_banner(state: Option<GlassesState>, detail: &str) -> String {
+    let detail = detail.trim();
+    match state {
+        None if detail.is_empty() => GLASSES_SCANNING.to_string(),
+        None => detail.to_string(),
+        Some(s) if detail.is_empty() => glasses_heading(s).to_string(),
+        Some(s) => format!("{} — {detail}", glasses_heading(s)),
+    }
+}
+
+/// Formats a display-profile or sysfs error encountered while probing glasses state for the banner.
+pub fn format_glasses_error(error: &str) -> String {
+    format!("Glasses check failed: {error}")
+}
+
+/// Returns the `SPEC.md` M40 reminder shown when the glasses are unplugged, plugged in, or switched
+/// between normal (`1920x1080`) and 3D (`3840x1080`) mode while a wrapped game is actively running.
+///
+/// Because `flat3d-run` applies or restores stereo route hooks only at game launch and never kills
+/// a running game mid-session, switching between flat and 3D requires quitting and restarting the
+/// game from Steam.
+pub fn mid_game_mode_change_notice(state: GlassesState) -> &'static str {
+    match state {
+        GlassesState::NotConnected => {
+            "Glasses disconnected while a game is running. The game keeps running; restart the game to change between 3D and flat."
+        }
+        GlassesState::Normal => {
+            "Glasses switched to normal mode while a game is running. Restart the game to change between 3D and flat."
+        }
+        GlassesState::ThreeD => {
+            "Glasses switched to 3D mode while a game is running. Restart the game to change between 3D and flat."
+        }
+    }
+}
+
+/// Formats the status detail and optional remediation command for one `doctor` check in Desktop
+/// Mode's **Setup** checklist.
+///
+/// Passing checks (`ok == true`) suppress `fix` even if provided; failing checks join non-empty
+/// `detail` and `fix` with `" — "`.
+pub fn format_step_hint(ok: bool, detail: &str, fix: &str) -> String {
+    match (detail.is_empty(), fix.is_empty() || ok) {
+        (false, true) => detail.to_string(),
+        (true, false) => fix.to_string(),
+        (false, false) => format!("{detail} — {fix}"),
+        (true, true) => String::new(),
+    }
+}
+
+/// Formats a single `✓`/`○` checklist line rendered on the **Setup** tab.
+pub fn format_step_line(done: bool, title: &str, hint: &str) -> String {
+    let marker = if done { "✓" } else { "○" };
+    if hint.is_empty() {
+        format!("{marker} {title}")
+    } else {
+        format!("{marker} {title} — {hint}")
+    }
+}
+
+/// Returns the ordered list of status filter keys for the **Games** tab dropdown:
+/// [`ALL_GAMES_FILTER`] (`"all"`) followed by every status slug in [`STATUSES`].
+pub fn status_filter_options() -> Vec<String> {
+    std::iter::once(ALL_GAMES_FILTER.to_string())
+        .chain(STATUSES.iter().map(|s| (*s).to_string()))
+        .collect()
+}
+
+/// Returns the per-row 3D-or-flat launch-outcome caption displayed on the **Games** tab:
+/// [`PLAYS_IN_3D_LABEL`] (`"Plays in 3D"`) when `row.plays_3d` is `true`, or the engine-computed
+/// `row.flat_reason` explanation from [`crate::launch_decision::decide`] when `row.plays_3d` is
+/// `false`.
+pub fn row_outcome_label(row: &GameRow) -> &str {
+    if row.plays_3d {
+        PLAYS_IN_3D_LABEL
+    } else {
+        row.flat_reason.as_deref().unwrap_or("")
+    }
+}
+
+/// Formats a structured [`ApiError`] into a compact `"<code>: <message>"` UI error banner line.
+pub fn format_api_error(error: &ApiError) -> String {
+    format!("{}: {}", error.code, error.message)
+}
+
+/// Wraps a filesystem or display-profile failure into the canonical `"io: <detail>"` UI error
+/// banner format matching [`format_api_error`].
+pub fn format_io_error(detail: &impl Display) -> String {
+    format_api_error(&ApiError::new("io", &detail.to_string()))
+}
+
+/// Formats an unexpected JSON-to-[`crate::api::DoctorReport`] deserialization failure from an
+/// in-process `doctor` execution.
+pub fn format_doctor_decode_error(error: &impl Display) -> String {
+    format!("command-failed: bad doctor report: {error}")
+}
+
+/// Checks whether a Linux OS process `pid` is currently alive by testing `/proc/<pid>` in procfs.
+///
+/// Returns `false` for `pid == 0` or once the process has exited and been reaped. Requires zero
+/// privileges and zero `unsafe` FFI calls on SteamOS/Linux hosts.
+pub fn pid_alive(pid: u32) -> bool {
+    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Scans `<paths.state_dir>/runs/run-*.txt` and returns `true` iff at least one valid
+/// [`RunRecord`] belongs to a currently live process according to `alive(pid)`.
+///
+/// Missing `runs/` directories, non-`run-*.txt` files, malformed records, and stale records left
+/// behind by exited processes (`!alive(record.pid)`) are ignored cleanly.
+pub fn active_game_running_with(paths: &EnginePaths, alive: &dyn Fn(u32) -> bool) -> bool {
+    let dir = runs_dir(&paths.state_dir.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut records: Vec<RunRecord> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("run-") || !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Some(record) = parse_run_record(&text) {
+            records.push(record);
+        }
+    }
+    let (three_d, flat) = running_modes(&records, alive);
+    three_d || flat
+}
+
+/// Returns `true` iff `<paths.state_dir>/runs/` contains at least one [`RunRecord`] whose process
+/// is currently alive on this Linux host ([`pid_alive`]).
+pub fn active_game_running(paths: &EnginePaths) -> bool {
+    active_game_running_with(paths, &pid_alive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runs::RunMode;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn glasses_headings_and_banners_cover_all_three_states() {
+        assert_eq!(glasses_heading(GlassesState::NotConnected), "Not connected");
+        assert_eq!(
+            glasses_heading(GlassesState::Normal),
+            "Connected (normal mode)"
+        );
+        assert_eq!(glasses_heading(GlassesState::ThreeD), "Connected (3D mode)");
+        assert_eq!(format_glasses_banner(None, ""), GLASSES_SCANNING);
+        assert_eq!(
+            format_glasses_banner(
+                Some(GlassesState::ThreeD),
+                "Xreal One Pro connected on card0-DP-1 in 3D mode (3840x1080 @ 60 Hz)"
+            ),
+            "Connected (3D mode) — Xreal One Pro connected on card0-DP-1 in 3D mode (3840x1080 @ 60 Hz)"
+        );
+    }
+
+    #[test]
+    fn mid_game_notices_explain_restart_requirement() {
+        for state in [
+            GlassesState::NotConnected,
+            GlassesState::Normal,
+            GlassesState::ThreeD,
+        ] {
+            let notice = mid_game_mode_change_notice(state);
+            assert!(
+                notice.to_lowercase().contains("restart"),
+                "notice for {state:?} must mention restart: {notice}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_and_row_formatters_preserve_expected_labels() {
+        assert_eq!(format_step_hint(true, "ok", "fix"), "ok");
+        assert_eq!(
+            format_step_hint(false, "missing", "flat3d-inject install"),
+            "missing — flat3d-inject install"
+        );
+        assert_eq!(format_step_line(true, "steam", "ready"), "✓ steam — ready");
+        assert_eq!(format_step_line(false, "pins", ""), "○ pins");
+
+        let three_d_row = GameRow {
+            appid: 1,
+            name: "G".into(),
+            status: "works-now".into(),
+            status_label: "Works now".into(),
+            status_colour: "#2e9e5b".into(),
+            switch_on: true,
+            plays_3d: true,
+            flat_reason: None,
+        };
+        assert_eq!(row_outcome_label(&three_d_row), "Plays in 3D");
+
+        let flat_row = GameRow {
+            plays_3d: false,
+            flat_reason: Some("3D switch is off".into()),
+            ..three_d_row
+        };
+        assert_eq!(row_outcome_label(&flat_row), "3D switch is off");
+    }
+
+    #[test]
+    fn active_game_running_checks_live_pids_only() {
+        let unique = format!(
+            "flat3d-desktop-runs-{}-{}",
+            std::process::id(),
+            crate::sys::unix_now()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let env = BTreeMap::from([
+            ("HOME".to_string(), root.display().to_string()),
+            (
+                "XDG_RUNTIME_DIR".to_string(),
+                root.join("run").display().to_string(),
+            ),
+        ]);
+        let paths = EnginePaths::from_env(&env, 1000).unwrap();
+        let runs = paths.state_dir.join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        let rec = RunRecord {
+            appid: 2651280,
+            pid: 4242,
+            mode: RunMode::ThreeD,
+        };
+        fs::write(runs.join("run-4242.txt"), rec.to_text()).unwrap();
+
+        assert!(!active_game_running_with(&paths, &|_| false));
+        assert!(active_game_running_with(&paths, &|pid| pid == 4242));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

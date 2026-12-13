@@ -3,7 +3,7 @@ name = "flat3d-app"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
-description = "Flat to 3D's desktop app: the iced window for Setup, Headset, Games and Logs"
+description = "Flat to 3D's desktop app: the iced window for Setup, Games and Logs"
 publish = false
 
 [lib]
