@@ -9,9 +9,9 @@
 //! 1. Decky passes the current app IDs in Steam's `"3D Ready"` collection to
 //!    `flat3d-inject collection --current 2651280,502500 --json`.
 //! 2. [`three_d_ready_appids`] queries [`crate::launch_decision::decide`] assuming
-//!    [`crate::api::GlassesState::ThreeD`], selecting installed games whose recipe is injectable
-//!    (`safe == "yes"`, `status == "works-now"`, valid stereo route) **and** whose per-game 3D
-//!    switch in `~/.config/flat3d/settings` is `on`.
+//!    [`crate::api::GlassesState::ThreeD`], selecting installed Steam games whose recipe is
+//!    injectable (`safe == "yes"`, `status == "works-now"`, valid stereo route) **and** whose
+//!    per-game 3D switch in `~/.config/flat3d/settings` is `on`.
 //! 3. [`collection_diff`] computes the minimal sorted `add` and `remove` sets serialized in
 //!    [`crate::api::CollectionPlan`], which Decky applies to `collectionStore` only when non-empty.
 //!
@@ -42,9 +42,8 @@ pub struct CollectionDiff {
 /// collection.
 ///
 /// Queries [`crate::launch_decision::decide`] with [`GlassesState::ThreeD`], the user's per-game
-/// 3D switch (`settings.game_on(g.appid)`), and the game's validated [`Recipe`] from `recipes`.
-/// Consequently, `"3D Ready"` holds **exactly** the injectable `works-now` games whose per-game 3D
-/// switch is `on` (`SPEC.md` M30).
+/// 3D switch (`settings.game_on(appid)`), and the game's validated [`Recipe`] from `recipes`.
+/// Non-Steam store games are excluded because Steam's `collectionStore` indexes Steam `appid`s.
 pub fn three_d_ready_appids(
     games: &[Game],
     recipes: &BTreeMap<StoreKey, Recipe>,
@@ -52,14 +51,18 @@ pub fn three_d_ready_appids(
 ) -> Vec<u32> {
     let set: BTreeSet<u32> = games
         .iter()
-        .filter(|g| {
-            let recipe = g.has_recipe.then(|| recipes.get(&g.key())).flatten();
+        .filter_map(|g| {
+            let key = g.key();
+            let StoreKey::Steam(appid) = key else {
+                return None;
+            };
+            let recipe = g.has_recipe.then(|| recipes.get(&key)).flatten();
             matches!(
-                decide(GlassesState::ThreeD, settings.game_on(g.appid), recipe),
+                decide(GlassesState::ThreeD, settings.game_on(appid), recipe),
                 LaunchDecision::ThreeD { .. }
             )
+            .then_some(appid)
         })
-        .map(|g| g.appid)
         .collect();
     set.into_iter().collect()
 }
