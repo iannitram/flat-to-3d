@@ -26,17 +26,20 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Installed Steam game joined with its stereo recipe readiness status (`flat3d-inject list`).
+/// Installed store game joined with its stereo recipe readiness status (`flat3d-inject list`).
 ///
 /// Produced by [`crate::catalog::join`], sorted and filtered by [`crate::status`], and enriched
 /// into UI presentation rows ([`GameRow`]) by [`crate::face::rows::game_rows`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Game {
-    /// Numeric Steam application ID from `appmanifest_<appid>.acf`.
+    /// Numeric Steam application ID (`0` for non-Steam stores).
     pub appid: u32,
-    /// Human-readable game title from Steam's ACF manifest.
+    /// Canonical store-qualified identifier (`"steam:<appid>"` or non-Steam `<store>:<id>`,
+    /// `#437`).
+    pub store_key: String,
+    /// Human-readable game title from the store manifest.
     pub name: String,
-    /// Absolute filesystem path to the game's installation directory under `steamapps/common/`.
+    /// Absolute filesystem path to the game's installation directory.
     pub install_dir: String,
     /// Stereo readiness tier from [`crate::status::STATUSES`] (defaults to `"untested"` when no
     /// `.recipe` file exists for this title).
@@ -46,10 +49,13 @@ pub struct Game {
 }
 
 impl Game {
-    /// Returns the canonical [`crate::recipes::StoreKey`] (`steam:<appid>`) used to look up this
+    /// Returns the canonical [`crate::recipes::StoreKey`] parsed from `self.store_key` (falling
+    /// back to `StoreKey::Steam(self.appid)` if `store_key` is unparseable), used to look up this
     /// game in keyed recipe maps and deterministic tie-breaking sorts.
     pub fn key(&self) -> crate::recipes::StoreKey {
-        crate::recipes::StoreKey::Steam(self.appid)
+        self.store_key
+            .parse()
+            .unwrap_or(crate::recipes::StoreKey::Steam(self.appid))
     }
 }
 
@@ -59,7 +65,7 @@ impl Game {
 /// key/value bags (`extra`), giving UI panels and JSON consumers a flat, stable schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipe {
-    /// Steam application ID (`0` for non-Steam store keys such as `epic:<app name>`).
+    /// Steam application ID (`0` for non-Steam [`crate::recipes::StoreKey`] variants).
     pub appid: u32,
     /// Canonical game title declared in the recipe's `name:` field.
     pub name: String,

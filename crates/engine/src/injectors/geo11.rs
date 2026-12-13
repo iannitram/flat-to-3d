@@ -126,10 +126,15 @@ impl RouteHandler for Geo11Route {
     /// Stages the Geo-11 overlay and shader fixes into the game folder and produces the
     /// `WINEDLLOVERRIDES` [`RouteEnv`].
     fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(Journal, RouteEnv), String> {
+        let Some(appid) = ctx.game.steam_appid() else {
+            return Err(
+                "not-built: the geo11 route needs a Steam game folder: #356 (WP-31)".into(),
+            );
+        };
         let (applied, env) = apply_in(
             &ctx.paths.cache(),
             &ctx.game.install_dir,
-            ctx.game.appid,
+            appid,
             ctx.settings,
             ctx.pins,
         )?;

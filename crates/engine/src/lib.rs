@@ -18,10 +18,12 @@
 //! # Module Layout
 //! - **Contract & Presentation**: [`api`] (shared serde types and error catalog), [`status`]
 //!   (readiness tiers, hex colours, sorting), and [`face`] ([`collection`], [`logs`], [`rows`]).
-//! - **Discovery & Profiles**: [`steam`] (VDF/ACF library discovery and `localconfig.vdf` splice
-//!   cleanup), [`recipes`] (store-keyed `.recipe` parser and validator), [`catalog`] (installed
-//!   games joined with recipes), [`glasses`] (stateless `/sys/class/drm` + `.display` glasses
-//!   detector), and [`systems`] (OS/GPU profile matching for `doctor`).
+//! - **Discovery & Profiles**: [`store`] (`InstalledGame` and `Store` adapter seam), [`steam`]
+//!   (modular VDF/ACF library discovery, `compatdata`, `localconfig.vdf` splicing, and
+//!   `SteamStore`), [`epic_user_settings`] (`EpicStore` and Proton `user_settings.py` hook),
+//!   [`recipes`] (store-keyed `.recipe` parser, validator, and unified finder), [`catalog`]
+//!   (installed store games joined with recipes), [`glasses`] (stateless `/sys/class/drm` +
+//!   `.display` glasses detector), and [`systems`] (OS/GPU profile matching for `doctor`).
 //! - **Launch & Persistence**: [`launch_decision`] (single 3D-or-flat policy and `FlatReason`
 //!   wording), [`wrapper`] (`flat3d-run` execution pipeline), [`injectors`] (stereo route handlers
 //!   and SHA-256-pinned downloads), [`undo`] and [`ini_patch`] (reversible game-tree edits),
@@ -51,6 +53,7 @@ pub mod runs;
 pub mod state;
 pub mod status;
 pub mod steam;
+pub mod store;
 pub mod switches;
 pub mod sys;
 pub mod systems;

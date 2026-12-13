@@ -399,3 +399,32 @@ fn exe_suffix_is_stripped_once_and_case_insensitively() {
         .all(|f| f.starts_with(&dir)));
     assert!(env.env.iter().any(|(_, v)| v.contains("Foo.exe")));
 }
+
+#[test]
+fn apply_uses_steam_compatdata_when_prefix_lives_in_primary_steam_root() {
+    let (_root, p, game) = uevr_home::uevr_ready("apply-cross-lib-compatdata");
+    let steam_root = p.home.join(flat3d_inject::steam::DEFAULT_STEAM_ROOT);
+    let primary_compatdata = steam_root.join("steamapps/compatdata");
+    fs::create_dir_all(primary_compatdata.join(game.appid.to_string())).unwrap();
+
+    let (applied, _) =
+        uevr::apply_with(&game, &settings(&[("uevr-exe", "SWZeroCompany.exe")]), &p).unwrap();
+    let expected_dir = uevr::profile_dir(&primary_compatdata, game.appid, "SWZeroCompany");
+    assert!(expected_dir.join(uevr::PROFILE_FILE).is_file());
+    assert!(expected_dir.join(uevr::MARKER_FILE).is_file());
+    assert!(!game
+        .install_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("compatdata")
+        .exists());
+    assert_eq!(
+        applied.record.created_files(),
+        vec![
+            expected_dir.join(uevr::MARKER_FILE),
+            expected_dir.join(uevr::PROFILE_FILE),
+        ]
+    );
+}

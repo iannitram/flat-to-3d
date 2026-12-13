@@ -1,18 +1,17 @@
-//! Epic Games Launcher Proton hook: marked per-game blocks in `user_settings.py` with
-//! reference-counted shared origin backups.
+//! Epic Games Store module: [`EpicStore`] adapter (`#437`) and Proton `user_settings.py`
+//! marker-block hook with reference-counted shared origin backups.
 //!
 //! # Architectural Purpose
-//! Unlike Steam—which lets `flat3d-run %command%` wrap each game's launch environment individually—
-//! games launched from inside the Epic Games Launcher running under Proton inherit the launcher's
-//! Proton session and lack per-title launch options. Proton provides one Python configuration hook
-//! evaluated whenever Proton starts a command: `$HOME/.config/epic-proton/user_settings.py`.
-//!
-//! This module splices a self-contained, marker-delimited Python snippet into `user_settings.py` for
-//! each enabled Epic title (`epic:<app_name>`). At Proton startup, the snippet checks whether the
-//! game's target `.exe` basename is present in `sys.argv` (normalizing Windows `\` separators and
-//! lowercasing) and, only when matched, populates Proton's `user_settings` dictionary with the 3D
-//! launch environment (`STEAM_COMPAT_LAUNCHER_SERVICE`, etc.), merging `:`-delimited paths into
-//! `PRESSURE_VESSEL_FILESYSTEMS_RW` without clobbering paths set earlier by the user or launcher.
+//! Consolidates all Epic Games Store integration into one module (`#437`):
+//! - **[`EpicStore`]**: implements [`crate::store::Store`], returning roadmap-tagged
+//!   [`crate::NotBuilt`] diagnostics for SteamOS Epic launcher discovery and wrapper attachment
+//!   until `#450` (`WP-31`) lands.
+//! - **Proton `user_settings.py` Hook**: splices a self-contained, marker-delimited Python snippet
+//!   into `$HOME/.config/epic-proton/user_settings.py` for each enabled Epic title
+//!   (`epic:<app_name>`). At Proton startup, the snippet checks whether the game's target `.exe`
+//!   basename is present in `sys.argv` and populates Proton's `user_settings` dictionary with the
+//!   3D launch environment (`STEAM_COMPAT_LAUNCHER_SERVICE`, etc.), merging `:`-delimited paths
+//!   into `PRESSURE_VESSEL_FILESYSTEMS_RW` without clobbering paths set earlier.
 //!
 //! # Marked Block Format in `$HOME/.config/epic-proton/user_settings.py`
 //! ```text
@@ -23,41 +22,79 @@
 //!     user_settings['STEAM_COMPAT_LAUNCHER_SERVICE'] = 'proton'
 //! # <<< flat-to-3d epic:AlanWake2 <<<
 //! ```
-//!
-//! # Reference-Counted Shared Origin Backup Design
-//! Because multiple Epic titles (`epic:AppA`, `epic:AppB`, ...) share the single
-//! `user_settings.py` file, storing a point-in-time snapshot per game would corrupt `AppB` if
-//! `AppA` were undone later. Instead, every Epic game's change [`Journal`]
-//! (`<data_dir>/undo/epic-<app_name>.txt`) records the **shared pre-3D origin** of
-//! `user_settings.py`:
-//! - **Pre-existing file**: The first enabled Epic game saves the untouched bytes once to
-//!   `<data_dir>/undo/user_settings.py.flat3d-epic.bak` and records a
-//!   [`JournalEntry::ReplacedFile`] pointing to that shared backup.
-//! - **Newly created file**: If `user_settings.py` did not exist, the first game initializes it from
-//!   [`CREATED_TEXT`] and records [`JournalEntry::CreatedDir`] for any newly made parent folders
-//!   (`~/.config/epic-proton`) followed by [`JournalEntry::CreatedFile`] for `user_settings.py`.
-//! - **Subsequent peer games ([`peer_records`])**: Copy that exact origin metadata from an
-//!   existing peer journal so every active Epic journal agrees on how `user_settings.py` began.
-//! - **Selective vs. Final Undo ([`undo`] & [`put_back_original`])**:
-//!   - While other `flat-to-3d` blocks remain in `user_settings.py`, [`undo`] splices out *only*
-//!     `epic:<app_name>`'s block and deletes `epic-<app_name>.txt`, keeping the shared backup and
-//!     directories alive for remaining peers.
-//!   - When the **last** `flat-to-3d` block is removed and no peer journals remain,
-//!     [`put_back_original`] checks whether the remaining bytes equal the original pre-3D file
-//!     (accounting for the trailing `\n` added if the original lacked one): if unedited outside our
-//!     blocks, it restores the exact original bytes (or unlinks the [`CREATED_TEXT`] file and prunes
-//!     empty created directories) and deletes the shared `.bak`; if the user manually edited
-//!     `user_settings.py` outside our blocks in the meantime, those user edits are preserved!
 
 use crate::api::{ApiError, UndoResult};
-use crate::injectors::RouteEnv;
+use crate::injectors::{self, RouteEnv, RouteHandler};
 use crate::paths::EnginePaths;
-use crate::recipes::StoreKey;
+use crate::recipes::{self, Recipe, RouteSettings, StoreKey};
+use crate::store::{InstalledGame, Store};
 use crate::undo::{Journal, JournalEntry};
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+/// [`Store`] adapter for Epic Games Store on SteamOS (`#437`, awaiting `#450` / `WP-31`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EpicStore;
+
+/// Static [`EpicStore`] singleton registered in [`crate::store::STORES`].
+pub static EPIC_STORE: EpicStore = EpicStore;
+
+impl Store for EpicStore {
+    /// Returns `"epic"`, matching [`crate::recipes::STORES`] and `epic:<app_name>` store keys.
+    fn id(&self) -> &'static str {
+        "epic"
+    }
+
+    /// Reports the roadmap-tagged [`crate::NotBuilt`] sentinel until Epic's SteamOS launcher
+    /// manifest layout is wired in `#450` (`WP-31`).
+    fn installed_games(&self, _paths: &EnginePaths) -> Result<Vec<InstalledGame>, ApiError> {
+        Err(crate::NotBuilt(
+            "epic_user_settings: Epic SteamOS launcher store adapter awaits #450 (WP-31)",
+        )
+        .into())
+    }
+
+    /// Reports the roadmap-tagged [`crate::NotBuilt`] sentinel until Epic's SteamOS launcher
+    /// wrapper attach is wired in `#450` (`WP-31`).
+    fn add_wrapper(&self, _paths: &EnginePaths, _key: &StoreKey) -> Result<(), ApiError> {
+        Err(crate::NotBuilt(
+            "epic_user_settings: Epic SteamOS launcher wrapper attach awaits #450 (WP-31)",
+        )
+        .into())
+    }
+
+    /// Reports the roadmap-tagged [`crate::NotBuilt`] sentinel until Epic's SteamOS launcher
+    /// wrapper removal is wired in `#450` (`WP-31`).
+    fn remove_wrapper(&self, _paths: &EnginePaths, _key: &StoreKey) -> Result<(), ApiError> {
+        Err(crate::NotBuilt(
+            "epic_user_settings: Epic SteamOS launcher wrapper removal awaits #450 (WP-31)",
+        )
+        .into())
+    }
+}
+
+/// Stage an [`StoreKey::Epic`] game (`epic:<app_name>`) through `routes` by validating `app_name`
+/// and `exe:`, computing its 3D environment delta, and splicing a marked per-executable hook block
+/// into `$HOME/.config/epic-proton/user_settings.py` (`#437`).
+pub fn ensure_applied_with_routes(
+    routes: &[&dyn RouteHandler],
+    app_name: &str,
+    recipe: &Recipe,
+    settings: &RouteSettings,
+    paths: &EnginePaths,
+) -> Result<RouteEnv, String> {
+    check_app_name(app_name).map_err(injectors::api_error_string)?;
+    let exe = settings
+        .get(recipes::EPIC_EXE_KEY)
+        .ok_or_else(|| format!("bad-recipe: the recipe for epic:{app_name} has no `exe:` line"))?;
+    check_exe(exe).map_err(injectors::api_error_string)?;
+    let (route_id, injector) = injectors::epic_injector_env_with_routes(routes, recipe, settings)?;
+    let env = three_d_env(&route_id, &injector);
+    apply(paths, app_name, exe, &env).map_err(injectors::api_error_string)?;
+    Ok(injector)
+}
 
 /// Common prefix opening every `flat-to-3d` per-app block marker line in `user_settings.py`.
 const BEGIN_PREFIX: &str = "# >>> flat-to-3d epic:";
@@ -105,9 +142,6 @@ pub enum Applied {
 }
 
 /// Validate that `app_name` is non-empty and consists strictly of `[A-Za-z0-9_-]`.
-///
-/// Prevents marker injection (`>>>`), path traversal in `epic-<app_name>.txt`, and malformed
-/// `StoreKey::Epic` identifiers; returns `ApiError` (`"refused"`) otherwise.
 pub fn check_app_name(app_name: &str) -> Result<(), ApiError> {
     let ok = !app_name.is_empty()
         && app_name
@@ -125,9 +159,6 @@ pub fn check_app_name(app_name: &str) -> Result<(), ApiError> {
 
 /// Validate that `exe` is a plain executable filename (not starting with `.`, containing only ASCII
 /// alphanumerics, `.`, `_`, `-`, or `' '`).
-///
-/// Rejects path separators, quotes, backslashes, and control characters so `exe` can never escape
-/// basename matching or inject arbitrary Python syntax into `user_settings.py`.
 pub fn check_exe(exe: &str) -> Result<(), ApiError> {
     let plain = !exe.is_empty()
         && !exe.starts_with('.')
@@ -145,8 +176,7 @@ pub fn check_exe(exe: &str) -> Result<(), ApiError> {
 }
 
 /// Build the complete 3D [`RouteEnv`] for an Epic launch by delegating to
-/// [`crate::wrapper::exec_spec_with`] with [`crate::wrapper::Plan::ThreeD`], guaranteeing that Epic
-/// `user_settings.py` blocks and Steam `flat3d-run` launches derive identical baseline Proton flags.
+/// [`crate::wrapper::exec_spec_with`] with [`crate::wrapper::Plan::ThreeD`].
 pub fn three_d_env(route_id: &str, injector: &RouteEnv) -> RouteEnv {
     let spec = crate::wrapper::exec_spec_with(
         &crate::wrapper::Plan::ThreeD {
@@ -167,11 +197,6 @@ fn py_str(value: &str) -> String {
 }
 
 /// Render the complete `# >>> ... >>>` / `# <<< ... <<<` marked Python block for `(app_name, exe, env)`.
-///
-/// Imports `os` and `sys` under private `_f3d_*` aliases so user namespace symbols in
-/// `user_settings.py` are not polluted, guards mutations behind a case-insensitive `sys.argv`
-/// basename match on `exe`, merges `PRESSURE_VESSEL_FILESYSTEMS_RW` entries without duplicates, and
-/// emits `    pass` when `env.env` is empty so the `if` body stays syntactically valid Python.
 pub fn block(app_name: &str, exe: &str, env: &RouteEnv) -> String {
     let mut text = format!("{}\n", begin_marker(app_name));
     text.push_str("import os as _f3d_os\nimport sys as _f3d_sys\n");
@@ -223,12 +248,7 @@ fn line_text(line: &str) -> &str {
     line.trim_end_matches(['\n', '\r'])
 }
 
-/// Locate the exact byte range `start..end` of `app_name`'s marked block in `text` (including both
-/// marker lines and the closing line's trailing newline).
-///
-/// Rejects corrupted marker structures—duplicate begin markers or an unclosed begin marker—with
-/// [`io::ErrorKind::InvalidData`] so [`splice`] and [`remove_block`] never slice across unrelated
-/// user Python code.
+/// Locate the exact byte range `start..end` of `app_name`'s marked block in `text`.
 fn block_span(path: &Path, text: &str, app_name: &str) -> io::Result<Option<Range<usize>>> {
     let (begin, end) = (begin_marker(app_name), end_marker(app_name));
     let mut found = None;
@@ -275,8 +295,7 @@ pub fn block_names(text: &str) -> Vec<String> {
 }
 
 /// Replace `app_name`'s marked block in `original` in place with `new_block`, or append `new_block`
-/// at EOF (inserting a separating `\n` first if `original` is non-empty and lacks a final newline).
-/// Every byte outside `app_name`'s block is preserved verbatim.
+/// at EOF.
 pub fn splice(path: &Path, original: &str, app_name: &str, new_block: &str) -> io::Result<String> {
     match block_span(path, original, app_name)? {
         Some(span) => Ok(format!(
@@ -295,8 +314,7 @@ pub fn splice(path: &Path, original: &str, app_name: &str, new_block: &str) -> i
     }
 }
 
-/// Return `text` with `app_name`'s marked block excised, keeping every byte before and after the
-/// block verbatim (or returning `text` unchanged if no block for `app_name` is present).
+/// Return `text` with `app_name`'s marked block excised.
 pub fn remove_block(path: &Path, text: &str, app_name: &str) -> io::Result<String> {
     Ok(match block_span(path, text, app_name)? {
         Some(span) => format!("{}{}", &text[..span.start], &text[span.end..]),
@@ -310,7 +328,7 @@ fn io_error(error: io::Error) -> ApiError {
 }
 
 /// Read `file` as raw bytes and validated UTF-8 text, returning `Ok(None)` when `file` does not
-/// exist or `Err` (`"command-failed"`) on I/O failure or non-UTF-8 contents.
+/// exist.
 fn read_file(file: &Path) -> Result<Option<(Vec<u8>, String)>, ApiError> {
     match fs::read(file) {
         Ok(bytes) => {
@@ -323,8 +341,7 @@ fn read_file(file: &Path) -> Result<Option<(Vec<u8>, String)>, ApiError> {
     }
 }
 
-/// Check whether `journal` tracks `user_settings.py` (`file` appears in a `ReplacedFile` or
-/// `CreatedFile` entry), distinguishing it from journals for other Epic mechanisms.
+/// Check whether `journal` tracks `user_settings.py`.
 fn is_ours(journal: &Journal, file: &Path) -> bool {
     journal.entries.iter().any(|entry| match entry {
         JournalEntry::ReplacedFile { path, .. } => path == file,
@@ -335,10 +352,6 @@ fn is_ours(journal: &Journal, file: &Path) -> bool {
 
 /// Load every other Epic game's `epic-*.txt` change journal that also manages `user_settings.py`
 /// (`file`), excluding `except`, sorted by `app_name`.
-///
-/// Used both during [`apply`] (to inherit shared origin metadata when another Epic game already
-/// initialized or backed up `user_settings.py`) and during [`undo`] (to verify no peer journals
-/// still reference the shared backup or created folders before cleaning them up).
 fn peer_records(
     paths: &EnginePaths,
     file: &Path,
@@ -377,17 +390,6 @@ fn peer_records(
 
 /// Write our marked 3D environment block for `epic:<app_name>` into `user_settings.py` and persist
 /// its reference-counted change [`Journal`].
-///
-/// - Validates `app_name`, `exe`, and ensures `env.unset` is empty (Proton's `user_settings` dict
-///   can only set variables, not unset inherited ones).
-/// - If `epic-<app_name>.txt` already exists for `user_settings.py`, either returns
-///   [`Applied::AlreadyThere`] when the on-disk block matches byte-for-byte or atomically splices
-///   the updated block in place.
-/// - Refuses (`"refused"`) orphan blocks that lack a change journal so unrecorded states are never
-///   silently adopted.
-/// - Records the shared origin (inheriting from [`peer_records`], writing
-///   [`shared_backup_path`], or recording `CreatedDir` + `CreatedFile`), saves `epic-<app_name>.txt`
-///   *before* mutating `user_settings.py`, and rolls back new backups/folders/journals on failure.
 pub fn apply(
     paths: &EnginePaths,
     app_name: &str,
@@ -463,7 +465,6 @@ pub fn apply(
                 ),
             ));
         }
-        // Every journal for the file names the same origin; copy it in chronological order.
         journal.entries = peer
             .entries
             .iter()
@@ -500,7 +501,6 @@ pub fn apply(
             }
         }
     }
-    // Rollback removes only what this call made; copied peer folders are not ours to remove.
     let rollback = |journal: &Journal| {
         if let Some(backup) = &backup_made {
             let _ = fs::remove_file(backup);
@@ -522,10 +522,7 @@ pub fn apply(
     Ok(Applied::Added)
 }
 
-/// Undo an Epic game's change from its change [`Journal`]. For a `user_settings.py` journal only
-/// this game's block is removed; when it was the last of our blocks, the file goes back to its
-/// original bytes, or is deleted with the folders we made. A journal for another change (an
-/// external launcher config) is undone the usual way via [`crate::undo::undo_game_keyed`].
+/// Undo an Epic game's change from its change [`Journal`].
 pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError> {
     check_app_name(app_name)?;
     let key = StoreKey::Epic(app_name.to_string());
@@ -594,13 +591,6 @@ pub fn undo(paths: &EnginePaths, app_name: &str) -> Result<UndoResult, ApiError>
 }
 
 /// Finalize `user_settings.py` once the last `flat-to-3d` block has been stripped (`left`).
-///
-/// - If `user_settings.py` pre-existed (`JournalEntry::ReplacedFile`) and `left` equals the shared
-///   backup bytes (or equals the backup bytes plus the single `\n` [`splice`] added when the
-///   original lacked a final newline), atomically restores the exact original backup bytes.
-/// - If `user_settings.py` was created by us and `left` equals [`CREATED_TEXT`], deletes `file`.
-/// - Otherwise (the user edited `user_settings.py` outside our blocks after 3D was enabled),
-///   atomically writes `left` so our block is gone while every user edit survives.
 fn put_back_original(file: &Path, journal: &Journal, left: &str) -> Result<Vec<String>, ApiError> {
     let mut restored = Vec::new();
     let backup = journal.entries.iter().find_map(|entry| match entry {
@@ -613,7 +603,6 @@ fn put_back_original(file: &Path, journal: &Journal, left: &str) -> Result<Vec<S
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_error(e)),
         };
-        // Our first block was appended after a newline we added when the file lacked one.
         let unedited = original.as_ref().filter(|original| {
             let mut joined = original.to_vec();
             joined.push(b'\n');

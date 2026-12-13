@@ -1,4 +1,4 @@
-//! Locked tests for E1d: `api`'s data types.
+//! Locked tests for E1d (`api`'s data types), updated for `Game::store_key` in `#437`.
 
 use flat3d_inject::api::{Game, InjectResult, Recipe, StatusReport};
 use serde_json::{from_value, json, to_value};
@@ -23,14 +23,20 @@ fn sm2_recipe() -> flat3d_inject::recipes::Recipe {
 fn a_game_has_these_keys() {
     let g = Game {
         appid: 2075800,
+        store_key: "steam:2075800".into(),
         name: "STAR WARS Zero Company".into(),
         install_dir: "/opt/steam/steamapps/common/Zero Company".into(),
         status: "works-now".into(),
         has_recipe: true,
     };
-    let v = json!({"appid": 2075800, "name": "STAR WARS Zero Company",
+    let v = json!({
+        "appid": 2075800,
+        "store_key": "steam:2075800",
+        "name": "STAR WARS Zero Company",
         "install_dir": "/opt/steam/steamapps/common/Zero Company",
-        "status": "works-now", "has_recipe": true});
+        "status": "works-now",
+        "has_recipe": true
+    });
     assert_eq!(to_value(&g).unwrap(), v);
     assert_eq!(from_value::<Game>(v).unwrap(), g);
 }

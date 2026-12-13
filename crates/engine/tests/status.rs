@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 fn g(appid: u32, name: &str, status: &str) -> Game {
     Game {
         appid,
+        store_key: format!("steam:{appid}"),
         name: name.into(),
         install_dir: format!("/g/{appid}"),
         status: status.into(),

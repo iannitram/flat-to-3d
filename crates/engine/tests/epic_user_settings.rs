@@ -1,4 +1,4 @@
-//! Proton `user_settings.py` marker-block splice and undo for Epic store games.
+//! Proton `user_settings.py` marker-block splice and undo for Epic store games (`#437`).
 
 use flat3d_inject::epic_user_settings::{
     apply, begin_marker, end_marker, shared_backup_path, three_d_env, undo, user_settings_path,
@@ -7,7 +7,7 @@ use flat3d_inject::epic_user_settings::{
 use flat3d_inject::injectors::{ensure_applied_in, RouteEnv};
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::recipes::{self, StoreKey};
-use flat3d_inject::steam::Game;
+use flat3d_inject::store::InstalledGame;
 use flat3d_inject::testing::FakeRunner;
 use std::collections::BTreeMap;
 use std::fs;
@@ -49,9 +49,9 @@ fn apply_and_undo_restore_existing_user_settings_byte_for_byte() {
     let text = recipe_text(APP);
     let recipe = recipes::parse_recipe_keyed(StoreKey::Epic(APP.into()), &text).unwrap();
     let settings = recipes::route_settings(&text);
-    let game = Game {
-        appid: 0,
-        name: format!("epic:{APP}"),
+    let game = InstalledGame {
+        key: StoreKey::Epic(APP.into()),
+        name: "Alan Wake 2".into(),
         install_dir: PathBuf::new(),
     };
     ensure_applied_in(

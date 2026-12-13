@@ -125,3 +125,29 @@ fn flat_launch_leaves_argv_and_env_untouched_and_writes_reason() {
         assert!(record_text(&launch).contains(&format!("reason\t{code}\n")));
     }
 }
+
+#[test]
+fn steam_game_id_without_steam_app_id_falls_back_to_missing_appid_flat_launch() {
+    let argv = s(&["proton", "waitforexitandrun", "EpicGamesLauncher.exe"]);
+    let env = BTreeMap::from([
+        ("HOME".into(), "/h".into()),
+        ("SteamGameId".into(), "42".into()),
+    ]);
+    let settings = Settings::default();
+    let rec = recipe();
+    let mut route = |_id: u32, _r: &Recipe| -> Result<RouteEnv, String> {
+        panic!("route must not run when SteamAppId is missing");
+    };
+    let launch = prepare_with_route(
+        &argv,
+        &env,
+        GlassesState::ThreeD,
+        Ok(&settings),
+        Ok(Some(&rec)),
+        &mut route,
+        99,
+    );
+    assert_eq!(launch.record.mode, RunMode::Flat);
+    assert_eq!(launch.record.appid, 0);
+    assert!(record_text(&launch).contains("reason\tmissing-appid\n"));
+}

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 fn g(appid: u32, status: &str, has_recipe: bool) -> Game {
     Game {
         appid,
+        store_key: format!("steam:{appid}"),
         name: format!("G{appid}"),
         install_dir: format!("/g/{appid}"),
         status: status.into(),

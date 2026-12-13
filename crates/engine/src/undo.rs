@@ -7,7 +7,7 @@
 //! launch options wrapped with `flat3d-run`, and the active route's settings and launch
 //! environment—is recorded in **one** atomic per-game [`Journal`] under `<data_dir>/undo/`:
 //! - **Steam titles**: `<data_dir>/undo/<appid>.txt` (`key\tsteam:<appid>`).
-//! - **Epic titles**: `<data_dir>/undo/epic-<app_name>.txt` (`key\tepic:<app_name>`).
+//! - **Epic titles**: `<data_dir>/undo/epic-<app_name>.txt` (keyed by [`StoreKey::Epic`]).
 //!
 //! Having a single authoritative journal per game retires both the legacy `flat3d-undo 1` format
 //! (explicitly rejected by [`Journal::from_text`]), the separate `<data_dir>/env/<appid>.env`
@@ -104,7 +104,7 @@ pub enum JournalEntry {
 /// or `<data_dir>/undo/epic-<app_name>.txt` (Epic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Journal {
-    /// Store-qualified game identifier (`steam:<appid>` or `epic:<app_name>`).
+    /// Store-qualified game identifier ([`StoreKey`]).
     pub key: StoreKey,
     /// Optional metadata describing the currently staged stereo route and its launch environment.
     pub applied: Option<AppliedRoute>,
@@ -898,11 +898,12 @@ fn io_error(what: &str, path: &Path, e: &io::Error) -> ApiError {
     ApiError::new("io", &format!("{} {}: {}", what, path.display(), e))
 }
 
-/// Render a [`StoreKey`] as its CLI-facing target label (`"<appid>"` or `"epic:<app_name>"`).
+/// Render a [`StoreKey`] as its CLI-facing target label (`"<appid>"` for Steam, or the
+/// [`StoreKey`]'s `Display` representation for other stores).
 fn key_label(key: &StoreKey) -> String {
     match key {
         StoreKey::Steam(appid) => appid.to_string(),
-        StoreKey::Epic(name) => format!("epic:{name}"),
+        other => other.to_string(),
     }
 }
 
@@ -1126,7 +1127,7 @@ pub fn undo_route_changes(data_dir: &Path, key: &StoreKey) -> Result<bool, ApiEr
     Ok(true)
 }
 
-/// Restore a game (`steam:<appid>` or `epic:<app_name>`) completely to flat from its on-disk
+/// Restore a game identified by [`StoreKey`] completely to flat from its on-disk
 /// [`Journal`] and delete the journal file once every reversal step succeeds.
 pub fn undo_game_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoResult, ApiError> {
     let path = record_path_keyed(data_dir, key);
@@ -1146,7 +1147,7 @@ pub fn undo_game_keyed(data_dir: &Path, key: &StoreKey) -> Result<UndoResult, Ap
                 changes, appid
             ),
         ),
-        StoreKey::Epic(name) => (0, format!("{} change(s) put back for epic:{name}", changes)),
+        other => (0, format!("{changes} change(s) put back for {other}")),
     };
     Ok(UndoResult {
         appid,
@@ -1334,7 +1335,7 @@ mod tests {
         assert_eq!(path, record_path_keyed(&data, &key));
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("key\tepic:AlanWake2\n"));
+        assert!(text.contains(&format!("key\t{key}\n")));
         let parsed = Journal::from_text(&text).unwrap();
         assert_eq!(parsed.key, key);
 

@@ -111,7 +111,10 @@ impl RouteHandler for UevrRoute {
     /// Stages the UEVR Proton prefix profile and produces the `PROTON_REMOTE_DEBUG_CMD`
     /// [`RouteEnv`].
     fn apply(&self, ctx: &ApplyContext<'_>) -> Result<(Journal, RouteEnv), String> {
-        let (applied, env) = apply_with_in(ctx.game, ctx.settings, ctx.paths, ctx.pins)?;
+        let Some(steam_game) = ctx.game.as_steam_game() else {
+            return Err("not-built: the uevr route needs a Steam game folder: #356 (WP-31)".into());
+        };
+        let (applied, env) = apply_with_in(&steam_game, ctx.settings, ctx.paths, ctx.pins)?;
         Ok((applied.record, env))
     }
 }
@@ -441,20 +444,19 @@ pub fn apply_with_profile(
         .map(uevr_profile::read)
         .transpose()
         .map_err(|e| route_error("refused", e))?;
-    let compatdata = game
-        .install_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(|s| s.join("compatdata"))
-        .ok_or_else(|| {
-            route_error(
-                "not-found",
-                format!(
-                    "game folder {} is not under steamapps/common",
-                    game.install_dir.display()
-                ),
-            )
-        })?;
+    let library = crate::steam::library_of(game).ok_or_else(|| {
+        route_error(
+            "not-found",
+            format!(
+                "game folder {} is not under steamapps/common",
+                game.install_dir.display()
+            ),
+        )
+    })?;
+    let steam_root = p.home.join(crate::steam::DEFAULT_STEAM_ROOT);
+    let compatdata = crate::steam::compatdata(&steam_root, game)
+        .and_then(|app_prefix| app_prefix.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| library.join("steamapps").join("compatdata"));
     let dir = uevr_dir(p);
     for dll in UEVR_DLLS {
         if !dir.join(dll).is_file() {

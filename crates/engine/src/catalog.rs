@@ -1,67 +1,80 @@
-//! Joins installed Steam games discovered on disk with their stereo `.recipe` metadata.
+//! Joins installed store games discovered across [`crate::store::Store`] adapters with their
+//! stereo `.recipe` metadata (`#437`, rulings 55, 76 & 77).
 //!
-//! # Data Flow & Search Precedence
-//! [`catalog`] bridges [`crate::steam::installed_games`] and [`crate::recipes`]:
-//! 1. Scans `~/.local/share/Steam/steamapps/libraryfolders.vdf` (and every mounted Steam library
-//!    folder, including microSD and external drives) for fully installed Steam titles.
-//! 2. For each installed game, searches [`EnginePaths::recipe_dirs`] in priority order:
-//!    `$FLAT3D_SRC_DIR/recipes` first when set (development/checkout override), followed by
-//!    `~/.local/share/flat3d/recipes` (installed user-space data).
-//! 3. Within each directory, [`find_recipe`] prefers an exact `<appid>.recipe` filename over
-//!    slugged `<appid>-<slug>.recipe` files (such as `2651280-spider-man-2.recipe`), breaking
-//!    multiple slugged matches lexicographically so recipe resolution is deterministic across
-//!    filesystems whose `readdir` order varies (ext4/btrfs/tmpfs).
-//! 4. Parses and validates matched recipes, then produces [`Catalog`] containing the raw
-//!    [`steam::Game`] list, the keyed [`recipes::Recipe`] map, and the joined [`api::Game`] slice
-//!    consumed by Desktop Mode (`crates/app`), Game Mode (`decky/`), `list`, `rows`, and
-//!    `collection`.
+//! # Data Flow & Multi-Store Search Precedence
+//! [`catalog`] and [`catalog_with_stores`] bridge [`crate::store::Store::installed_games`] and
+//! [`crate::recipes::find_recipe`]:
+//! 1. Queries each registered [`crate::store::Store`] adapter for installed [`InstalledGame`]
+//!    records. Store adapters whose discovery is not yet implemented (`err.code == "not-built"`,
+//!    such as [`crate::store::EpicStore`] prior to `#450`) are skipped cleanly so active stores
+//!    continue listing uninterrupted, whereas real I/O or corrupt-manifest errors abort immediately.
+//! 2. Sorts all discovered [`InstalledGame`] entries deterministically by case-insensitive Unicode
+//!    title, breaking ties by [`recipes::StoreKey`].
+//! 3. For each installed game, calls the single [`recipes::find_recipe`] lookup by `&game.key`
+//!    across [`EnginePaths::recipe_dirs`] (`$FLAT3D_SRC_DIR/recipes` first when set, followed by
+//!    `~/.local/share/flat3d/recipes`), parses and validates matched `.recipe` files, and produces
+//!    [`Catalog`] carrying [`InstalledGame`] records, keyed [`recipes::Recipe`] entries, and joined
+//!    [`api::Game`] DTOs (with `store_key`).
 
-use crate::{api, paths::EnginePaths, recipes, steam};
+use crate::{
+    api,
+    paths::EnginePaths,
+    recipes,
+    store::{InstalledGame, Store, STORES},
+};
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 
-/// Complete snapshot of installed Steam games, their validated stereo recipes, and the joined
-/// API game records.
+/// Complete snapshot of installed store games, their validated stereo recipes, and the joined API
+/// game records.
 pub struct Catalog {
-    /// Raw installed Steam games sorted by `(appid)` as returned by [`steam::installed_games`].
-    pub installed: Vec<steam::Game>,
-    /// Validated recipes keyed by [`recipes::StoreKey`] (`steam:<appid>`) for installed games
-    /// that have a matching `.recipe` file.
+    /// Store-neutral installed games sorted by `(name.to_lowercase(), key)`.
+    pub installed: Vec<InstalledGame>,
+    /// Validated recipes keyed by [`recipes::StoreKey`] for installed games that have a matching
+    /// `.recipe` file.
     pub recipes: BTreeMap<recipes::StoreKey, recipes::Recipe>,
     /// Installed games joined with recipe readiness status (`"untested"` when no recipe exists).
     pub games: Vec<api::Game>,
 }
 
-/// Discovers installed Steam games and loads their matching `.recipe` files across
-/// [`EnginePaths::recipe_dirs`].
-///
-/// # Why Missing Recipe Directories Are Ignored
-/// Before `flat3d-inject install` has been run on a fresh SteamOS system, `~/.local/share/flat3d/recipes`
-/// may not exist yet. [`find_recipe`] skips `ErrorKind::NotFound` directories cleanly so `list`
-/// and `rows` still report installed Steam titles (marked `"untested"`) instead of failing.
-///
-/// # Errors
-/// - Returns [`api::ApiError`] with code `"io"` if Steam's `libraryfolders.vdf` or an existing
-///   recipe directory/file cannot be read (for example missing `libraryfolders.vdf` or permission
-///   denial).
-/// - Returns [`api::ApiError`] with code `"bad-recipe"` (naming the offending `.recipe` path) if
-///   a matched recipe fails [`recipes::parse_recipe`] or [`recipes::check_recipe`].
+/// Discovers installed games across all built-in [`crate::store::STORES`] and loads their matching
+/// `.recipe` files across [`EnginePaths::recipe_dirs`].
 pub fn catalog(paths: &EnginePaths) -> Result<Catalog, api::ApiError> {
-    let steam_root = paths.home.join(steam::DEFAULT_STEAM_ROOT);
-    let installed = steam::installed_games(&steam_root).map_err(|error| {
-        let vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
-        api::ApiError::new("io", &format!("{}: {error}", vdf.display()))
-    })?;
+    catalog_with_stores(paths, STORES)
+}
+
+/// Discovers installed games across a caller-supplied `stores` slice and joins them with validated
+/// `.recipe` files from [`EnginePaths::recipe_dirs`] (`#437`).
+///
+/// Unbuilt store adapters returning `ApiError` with code `"not-built"` are ignored during catalog
+/// scanning so unimplemented roadmap stores do not block `list`, `rows`, or `collection`, while
+/// enabling tests and future store adapters to plug into catalog discovery without editing callers.
+pub fn catalog_with_stores(
+    paths: &EnginePaths,
+    stores: &[&dyn Store],
+) -> Result<Catalog, api::ApiError> {
+    let mut installed = Vec::new();
+    for store in stores {
+        match store.installed_games(paths) {
+            Ok(games) => installed.extend(games),
+            Err(err) if err.code == "not-built" => {}
+            Err(err) => return Err(err),
+        }
+    }
+    installed.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.key.cmp(&b.key))
+    });
 
     let mut found = BTreeMap::new();
     for game in &installed {
-        let Some((path, text)) = find_recipe(&paths.recipe_dirs, game.appid)
+        let Some((path, text)) = recipes::find_recipe(&paths.recipe_dirs, &game.key)
             .map_err(|error| api::ApiError::new("io", &error))?
         else {
             continue;
         };
-        let recipe = recipes::parse_recipe(game.appid, &text)
+        let recipe = recipes::parse_recipe_keyed(game.key.clone(), &text)
             .and_then(|recipe| {
                 recipes::check_recipe(&recipe)?;
                 Ok(recipe)
@@ -69,7 +82,7 @@ pub fn catalog(paths: &EnginePaths) -> Result<Catalog, api::ApiError> {
             .map_err(|error| {
                 api::ApiError::new("bad-recipe", &format!("{}: {error}", path.display()))
             })?;
-        found.insert(recipes::StoreKey::Steam(game.appid), recipe);
+        found.insert(game.key.clone(), recipe);
     }
     let games = join(&installed, &found);
     Ok(Catalog {
@@ -79,22 +92,23 @@ pub fn catalog(paths: &EnginePaths) -> Result<Catalog, api::ApiError> {
     })
 }
 
-/// Joins installed [`steam::Game`] records with validated [`recipes::Recipe`] entries while
+/// Joins installed [`InstalledGame`] records with validated [`recipes::Recipe`] entries while
 /// preserving the input slice's order.
 ///
-/// Games without a matching [`recipes::StoreKey::Steam`] entry receive `status: "untested"` and
+/// Games without a matching [`recipes::StoreKey`] entry receive `status: "untested"` and
 /// `has_recipe: false`, ensuring every installed title appears in `list` and UI library views
-/// without special-casing `Option` downstream.
+/// alongside its canonical `store_key`.
 pub fn join(
-    games: &[steam::Game],
+    games: &[InstalledGame],
     recipes: &BTreeMap<recipes::StoreKey, recipes::Recipe>,
 ) -> Vec<api::Game> {
     games
         .iter()
         .map(|game| {
-            let recipe = recipes.get(&recipes::StoreKey::Steam(game.appid));
+            let recipe = recipes.get(&game.key);
             api::Game {
-                appid: game.appid,
+                appid: game.steam_appid().unwrap_or(0),
+                store_key: game.key.to_string(),
                 name: game.name.clone(),
                 install_dir: game.install_dir.display().to_string(),
                 status: recipe.map_or_else(|| "untested".to_string(), |r| r.status.clone()),
@@ -102,49 +116,4 @@ pub fn join(
             }
         })
         .collect()
-}
-
-/// Searches `dirs` in order for a `.recipe` file belonging to `appid`, returning its path and
-/// UTF-8 contents if found.
-///
-/// # Resolution Order & Edge Cases
-/// Within each directory in `dirs`:
-/// 1. If `<dir>` does not exist (`ErrorKind::NotFound`), advances to the next directory. Any other
-///    directory I/O error (such as `PermissionDenied`) aborts immediately with `Err`.
-/// 2. Checks for an exact `<appid>.recipe` regular file first.
-/// 3. Otherwise collects all regular files matching `<appid>-*.recipe`, sorts their filenames
-///    lexicographically (avoiding nondeterministic `read_dir` ordering), and picks the first one.
-/// 4. Returns right away from the first directory in `dirs` that yields a match, allowing
-///    `$FLAT3D_SRC_DIR/recipes` to shadow `~/.local/share/flat3d/recipes`.
-pub fn find_recipe(dirs: &[PathBuf], appid: u32) -> Result<Option<(PathBuf, String)>, String> {
-    let exact_name = format!("{appid}.recipe");
-    let prefix = format!("{appid}-");
-    for dir in dirs {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {error}", dir.display())),
-        };
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&prefix) && name.ends_with(".recipe") && entry.path().is_file() {
-                names.push(name);
-            }
-        }
-        names.sort();
-        let exact = dir.join(&exact_name);
-        let found = if exact.is_file() {
-            Some(exact)
-        } else {
-            names.first().map(|name| dir.join(name))
-        };
-        if let Some(path) = found {
-            let text = fs::read_to_string(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            return Ok(Some((path, text)));
-        }
-    }
-    Ok(None)
 }
