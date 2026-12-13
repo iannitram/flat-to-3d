@@ -661,7 +661,7 @@ pub fn load_recipes_keyed(folder: &Path) -> Result<BTreeMap<StoreKey, Recipe>, R
         };
         if prefix.is_empty() || slug.is_empty() {
             return Err(RecipeError::BadFileName(name));
-        };
+        }
         let is_steam_file = prefix.bytes().all(|b| b.is_ascii_digit());
         let steam_appid = if is_steam_file {
             Some(
