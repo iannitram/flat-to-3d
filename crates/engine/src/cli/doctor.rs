@@ -1,5 +1,5 @@
-//! Handler for `flat3d-inject doctor`: read-only host readiness checks with runnable remediation
-//! commands.
+//! Parser and handler for `flat3d-inject doctor`: read-only host readiness checks with runnable
+//! remediation commands.
 //!
 //! # Architectural Role & Exit-Code Semantics
 //! Both CLI operators and Desktop Mode's **Setup** screen rely on `doctor` to verify that the
@@ -24,7 +24,7 @@
 //! `flat3d-inject doctor` (including `--json`) to exit with status `1` so shell scripts and CI
 //! gates can fail fast while still parsing the full JSON report.
 
-use super::{Ctx, DoctorCommand};
+use super::{AnyCommand, Ctx, DoctorCommand};
 use crate::{
     api::{ApiError, DoctorCheck, DoctorReport},
     exec::CommandRunner,
@@ -37,6 +37,26 @@ use crate::{
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+/// Usage diagnostic emitted when `doctor` receives trailing positional or flag arguments.
+const DOCTOR_USAGE: &str = "usage: flat3d-inject doctor";
+
+/// Row parser for `flat3d-inject doctor` in [`super::COMMANDS`].
+pub fn parse(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args.first().map(String::as_str) {
+        Some("doctor") if args.len() == 1 => Some(Ok(AnyCommand::Doctor(DoctorCommand::Run))),
+        Some("doctor") => Some(Err(DOCTOR_USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row execution handler for `flat3d-inject doctor` in [`super::COMMANDS`].
+pub fn run_command(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
+    let AnyCommand::Doctor(doc) = cmd else {
+        return Err(ApiError::new("usage", DOCTOR_USAGE));
+    };
+    run(doc, ctx)
+}
 
 /// Executes the `doctor` subcommand against `ctx.paths`, `ctx.runner`, and the compiled
 /// [`fetch::PINS`] manifest, serializing the resulting [`DoctorReport`] to a `serde_json::Value`.

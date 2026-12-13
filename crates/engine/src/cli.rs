@@ -1,17 +1,19 @@
-//! Command-line grammar, [`COMMANDS`] metadata registry, dispatch pipeline, single-line JSON
+//! Table-driven command-line grammar, [`COMMANDS`] registry, dispatch pipeline, single-line JSON
 //! [`Response`] renderer, and POSIX exit-code mapper for `flat3d-inject`.
 //!
 //! # Architectural Role & Wire Contract
 //! `cli.rs` is the sole entry point used by terminal operators, CI verification harnesses, and the
 //! Game Mode Decky Loader plugin (`decky/main.py`):
+//! - **Single-table command registry ([`COMMANDS`])**: declares all 15 subcommands across six
+//!   groups (`Engine`, `System`, `Switch`, `View`, `Setup`, `Doctor`) in one place. Every
+//!   [`CommandSpec`] row pairs its documented metadata (`id`, `group`, `args`, `output`, `effects`,
+//!   audited against `docs/code-map.md`) directly with its row parser ([`CommandSpec::parse`]) and
+//!   row execution handler ([`CommandSpec::run`]), eliminating separate hand-written dispatch
+//!   tables and pass-through wrapper files (A5 `#440`).
 //! - **Argument parsing ([`parse_any`] / [`parse`])**: extracts `--json` **only before** any `--`
 //!   end-of-options separator (`json_before_separator`) so `flat3d-inject run <appid> -- game --json`
 //!   forwards `--json` untouched to the target game rather than treating it as a `flat3d-inject`
-//!   flag.
-//! - **Command registry ([`COMMANDS`])**: enumerates all 15 subcommands across five groups
-//!   (`Engine`, `System`, `View`, `Setup`, `Doctor`) with their argument shapes, [`crate::api`]
-//!   return types, and declared [`SideEffect`] profiles, audited against `docs/code-map.md` by
-//!   `tools/docs/check.py`.
+//!   flag, then scans [`COMMANDS`] in order until a row claims the invocation.
 //! - **Output contract ([`render`])**:
 //!   - With `--json`: prints **one single-line JSON [`Response`]** object (`\n`-terminated) on
 //!     `stdout` and leaves `stderr` empty—even on parse or runtime errors—so `decky/main.py` can
@@ -25,20 +27,17 @@
 //!   - `2`: caller usage error (`usage`) or unimplemented roadmap work package (`not-built`).
 
 pub mod doctor;
-pub mod engine;
-pub mod inject;
-pub mod setup_fetch;
 pub mod system;
-pub mod undo;
 pub mod view;
 
-use crate::api::{ApiError, Response};
+use crate::api::{ApiError, Response, StatusReport, SwitchState};
 use crate::exec::{CommandRunner, SystemRunner};
 use crate::paths::EnginePaths;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 
-/// Core `Engine`-group CLI subcommand parsed by [`parse`].
+/// Core `Engine`-group CLI subcommand parsed by [`parse`] and [`COMMANDS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Lists all installed Steam games joined with their `.recipe` readiness status.
@@ -80,8 +79,7 @@ pub struct Cli {
     pub json: bool,
 }
 
-/// Fallback usage synopsis returned when top-level `Engine`-group parsing fails to match a known
-/// command.
+/// Fallback usage synopsis returned when top-level parsing fails to match a known command.
 pub const USAGE: &str =
     "usage: flat3d-inject list | inject <appid> | status | undo <appid> [--json]";
 
@@ -91,34 +89,41 @@ pub const INJECT_USAGE: &str = "usage: flat3d-inject inject <appid> [--json]";
 /// Usage synopsis returned when `undo` is given missing, extra, or non-`u32` arguments.
 pub const UNDO_USAGE: &str = "usage: flat3d-inject undo <appid> [--json]";
 
+/// Usage synopsis returned when `switch get` is given missing, extra, or non-`u32` arguments.
+const SWITCH_GET_USAGE: &str = "usage: flat3d-inject switch get <appid>";
+
+/// Usage synopsis returned when `switch set` is given missing, extra, non-`u32`, or non-`on|off`
+/// arguments.
+const SWITCH_SET_USAGE: &str = "usage: flat3d-inject switch set <appid> on|off";
+
+/// Usage synopsis returned when `switch` is given an unknown or missing sub-verb.
+const SWITCH_USAGE: &str = "usage: flat3d-inject switch get <appid> | switch set <appid> on|off";
+
+/// Usage synopsis returned when `setup` is given an unknown sub-verb or missing `<key>`.
+const SETUP_FETCH_USAGE: &str = "usage: flat3d-inject setup fetch <key>";
+
 /// Parses `Engine`-group arguments (`list`, `status`, `inject <appid>`, `undo <appid>`, and
-/// optional `--json` anywhere in `args`).
+/// optional `--json` anywhere in `args`) by delegating directly to the `Engine` rows in
+/// [`COMMANDS`].
 ///
-/// Returns `Err` containing [`INJECT_USAGE`], [`UNDO_USAGE`], or [`USAGE`] on invalid syntax so
-/// [`parse_any`] wraps the message in `ApiError("usage", ...)` (exit code `2`).
+/// Returns `Err` containing [`INJECT_USAGE`], [`UNDO_USAGE`], or [`USAGE`] on invalid syntax.
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     let json = args.iter().any(|a| a == "--json");
-    let words: Vec<&str> = args
+    let words: Vec<String> = args
         .iter()
-        .map(String::as_str)
-        .filter(|a| *a != "--json")
+        .filter(|a| a.as_str() != "--json")
+        .cloned()
         .collect();
-    let command = match words.as_slice() {
-        ["list"] => Command::List,
-        ["status"] => Command::Status,
-        ["inject", appid] => match appid.parse::<u32>() {
-            Ok(appid) => Command::Inject { appid },
-            Err(_) => return Err(INJECT_USAGE.to_string()),
-        },
-        ["inject", ..] => return Err(INJECT_USAGE.to_string()),
-        ["undo", appid] => match appid.parse::<u32>() {
-            Ok(appid) => Command::Undo { appid },
-            Err(_) => return Err(UNDO_USAGE.to_string()),
-        },
-        ["undo", ..] => return Err(UNDO_USAGE.to_string()),
-        _ => return Err(USAGE.to_string()),
-    };
-    Ok(Cli { command, json })
+    for spec in COMMANDS.iter().filter(|spec| spec.group == "Engine") {
+        if let Some(result) = (spec.parse)(&words) {
+            return match result {
+                Ok(AnyCommand::Engine(command)) => Ok(Cli { command, json }),
+                Ok(other) => unreachable!("Engine row parsed non-Engine variant {other:?}"),
+                Err(msg) => Err(msg),
+            };
+        }
+    }
+    Err(USAGE.to_string())
 }
 
 /// Captured exit status and standard stream buffers produced by an in-process CLI execution
@@ -183,8 +188,9 @@ pub fn render(command: &str, result: Result<Value, ApiError>, json: bool) -> Out
 /// Borrowed execution dependencies threaded through CLI command handlers (`paths`, subprocess
 /// `runner` seam, and `json` mode flag).
 ///
-/// Allows integration tests to invoke [`execute_with`] against isolated temp directories and a
-/// [`crate::testing::FakeRunner`] without touching real `$HOME` or spawning OS processes.
+/// Allows integration tests to invoke [`execute_with`] and [`dispatch`] against isolated temp
+/// directories and a [`crate::testing::FakeRunner`] without touching real `$HOME` or spawning OS
+/// processes.
 pub struct Ctx<'a> {
     /// Resolved XDG, Steam, recipe, system, cache, and log directories.
     pub paths: &'a EnginePaths,
@@ -194,13 +200,32 @@ pub struct Ctx<'a> {
     pub json: bool,
 }
 
-/// Top-level parsed CLI invocation covering all five command groups plus `--json`.
+/// Top-level parsed CLI invocation covering all command groups plus `--json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnyCli {
-    /// Concrete subcommand across `Engine`, `System`, `View`, `Setup`, or `Doctor`.
+    /// Concrete subcommand across `Engine`, `System`, `Switch`, `View`, `Setup`, or `Doctor`.
     pub command: AnyCommand,
     /// `true` when `--json` appeared ahead of any `--` separator.
     pub json: bool,
+}
+
+/// Per-game 3D opt-out switch subcommands (`switch get` and `switch set`) backed by
+/// [`crate::switches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchCommand {
+    /// `switch get <appid>`: reads whether 3D mode is enabled for `appid` (defaults to `true`).
+    Get {
+        /// Target Steam application ID.
+        appid: u32,
+    },
+    /// `switch set <appid> on|off`: persists the per-game 3D switch in
+    /// `~/.config/flat3d/settings`.
+    Set {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired switch state (`true` removes from `off` set, `false` records `game-off`).
+        on: bool,
+    },
 }
 
 /// Discriminated union of every subcommand family accepted by `flat3d-inject`.
@@ -208,9 +233,10 @@ pub struct AnyCli {
 pub enum AnyCommand {
     /// Core catalog/route commands (`list`, `inject`, `status`, `undo`).
     Engine(Command),
-    /// Host install, per-game switch, and direct launch-wrapper commands (`install`, `uninstall`,
-    /// `switch get|set`, `run`).
+    /// Host installation and direct launch-wrapper commands (`install`, `uninstall`, `run`).
     System(system::SystemCommand),
+    /// Per-game 3D opt-out switch commands (`switch get`, `switch set`).
+    Switch(SwitchCommand),
     /// Shared face presentation queries and launch-option transformers (`rows`, `launch`,
     /// `collection`, `logs`).
     View(ViewCommand),
@@ -230,8 +256,8 @@ pub enum ViewCommand {
         filter: String,
     },
     /// `launch add|remove [--appid <appid>] --options <string>`: composes or strips `flat3d-run`
-    /// in a Steam launch-option string (persisting a [`crate::launch_options::LaunchRecord`] on
-    /// `add` when `appid` is supplied).
+    /// in a Steam launch-option string (persisting a [`crate::undo::JournalEntry::LaunchOptions`]
+    /// journal entry on `add` when `appid` is supplied).
     Launch {
         /// `true` for `launch add`, `false` for `launch remove`.
         add: bool,
@@ -252,7 +278,7 @@ pub enum ViewCommand {
     },
 }
 
-/// Subcommands belonging to the `Setup` group (`cli/setup_fetch.rs`).
+/// Subcommands belonging to the `Setup` group ([`crate::injectors::fetch::setup_fetch`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupCommand {
     /// `setup fetch <key>`: downloads, SHA-256-verifies, and unpacks `<key>` from `packaging/pins`
@@ -284,13 +310,30 @@ pub enum SideEffect {
     RunsCommands,
 }
 
-/// Static specification of one CLI subcommand in [`COMMANDS`], mirroring the `## Commands` table in
-/// `docs/code-map.md`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Row-level argument parser function pointer stored on each [`CommandSpec`] in [`COMMANDS`].
+///
+/// Receives the `--json`-stripped argument slice (preserving `"--"` and trailing words for `run`)
+/// and returns:
+/// - `Some(Ok(cmd))` when this row owns the invocation and its arguments are valid;
+/// - `Some(Err(usage_line))` when this row owns the command prefix but its arguments are malformed;
+/// - `None` when the invocation targets a different row.
+pub type CommandParser = fn(&[String]) -> Option<Result<AnyCommand, String>>;
+
+/// Row-level execution handler function pointer stored on each [`CommandSpec`] in [`COMMANDS`].
+///
+/// Invoked directly by [`dispatch`] / [`execute_with`] on the matched [`CommandSpec`] row to run
+/// the command and serialize its payload into a `serde_json::Value`.
+pub type CommandHandler = fn(&AnyCommand, &mut Ctx<'_>) -> Result<Value, ApiError>;
+
+/// Static specification of one CLI subcommand in [`COMMANDS`], coupling its documented contract
+/// metadata (`id`, `group`, `args`, `output`, `effects` in `docs/code-map.md`) directly with its
+/// argument [`CommandSpec::parse`] function and execution [`CommandSpec::run`] handler.
+#[derive(Clone, Copy)]
 pub struct CommandSpec {
     /// Canonical command identifier (such as `"list"`, `"switch set"`, or `"setup fetch"`).
     pub id: &'static str,
-    /// Functional command group (`"Engine"`, `"System"`, `"View"`, `"Setup"`, or `"Doctor"`).
+    /// Functional command group (`"Engine"`, `"System"`, `"Switch"`, `"View"`, `"Setup"`, or
+    /// `"Doctor"`).
     pub group: &'static str,
     /// Positional and flag synopsis following `id`.
     pub args: &'static str,
@@ -298,7 +341,42 @@ pub struct CommandSpec {
     pub output: &'static str,
     /// Declared [`SideEffect`] slice for this command.
     pub effects: &'static [SideEffect],
+    /// Row-specific parser invoked by [`parse_any`] and [`parse`] when scanning [`COMMANDS`].
+    pub parse: CommandParser,
+    /// Row-specific execution handler invoked by [`dispatch`] and [`execute_with`].
+    pub run: CommandHandler,
 }
+
+impl fmt::Debug for CommandSpec {
+    /// Formats the declarative metadata fields of this [`CommandSpec`] (omitting raw `fn` addresses
+    /// for deterministic debug output).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandSpec")
+            .field("id", &self.id)
+            .field("group", &self.group)
+            .field("args", &self.args)
+            .field("output", &self.output)
+            .field("effects", &self.effects)
+            .finish()
+    }
+}
+
+impl PartialEq for CommandSpec {
+    /// Compares declarative command metadata (`id`, `group`, `args`, `output`, `effects`) without
+    /// comparing raw function pointer addresses across codegen units.
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.group, self.args, self.output, self.effects)
+            == (
+                other.id,
+                other.group,
+                other.args,
+                other.output,
+                other.effects,
+            )
+    }
+}
+
+impl Eq for CommandSpec {}
 
 /// Reusable [`SideEffect`] slice for pure [`SideEffect::ReadOnly`] commands.
 const RO: &[SideEffect] = &[SideEffect::ReadOnly];
@@ -312,8 +390,9 @@ const WRITE: &[SideEffect] = &[SideEffect::WritesFiles];
 /// Reusable [`SideEffect`] slice for commands that both write files and run external commands.
 const WRUN: &[SideEffect] = &[SideEffect::WritesFiles, SideEffect::RunsCommands];
 
-/// Authoritative metadata table of all 15 `flat3d-inject` commands, kept in lockstep with
-/// `docs/code-map.md` and [`AnyCommand::id`].
+/// Authoritative table of all 15 `flat3d-inject` commands driving both argument parsing
+/// ([`parse_any`], [`parse`]) and execution dispatch ([`dispatch`], [`execute_with`]), kept in
+/// lockstep with `docs/code-map.md`.
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "list",
@@ -321,6 +400,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "",
         output: "Game (array)",
         effects: RO,
+        parse: parse_list,
+        run: run_list,
     },
     CommandSpec {
         id: "inject",
@@ -328,6 +409,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "<appid>",
         output: "InjectResult",
         effects: WRUN,
+        parse: parse_inject,
+        run: run_inject,
     },
     CommandSpec {
         id: "status",
@@ -335,6 +418,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "",
         output: "StatusReport",
         effects: RO,
+        parse: parse_status,
+        run: run_status,
     },
     CommandSpec {
         id: "undo",
@@ -342,6 +427,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "<appid>",
         output: "UndoResult",
         effects: WRITE,
+        parse: parse_undo,
+        run: run_undo,
     },
     CommandSpec {
         id: "install",
@@ -349,6 +436,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "",
         output: "InstallReport",
         effects: WRUN,
+        parse: system::parse_install,
+        run: system::run_install,
     },
     CommandSpec {
         id: "uninstall",
@@ -356,20 +445,26 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "",
         output: "InstallReport",
         effects: WRUN,
+        parse: system::parse_uninstall,
+        run: system::run_uninstall,
     },
     CommandSpec {
         id: "switch get",
-        group: "System",
+        group: "Switch",
         args: "<appid>",
         output: "SwitchState",
         effects: RO,
+        parse: parse_switch_get,
+        run: run_switch_get,
     },
     CommandSpec {
         id: "switch set",
-        group: "System",
+        group: "Switch",
         args: "<appid> on|off",
         output: "SwitchState",
         effects: WRITE,
+        parse: parse_switch_set,
+        run: run_switch_set,
     },
     CommandSpec {
         id: "run",
@@ -377,6 +472,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "<appid> -- <command...>",
         output: "",
         effects: WRUN,
+        parse: system::parse_run,
+        run: system::run_exec,
     },
     CommandSpec {
         id: "rows",
@@ -384,6 +481,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "[--filter <status>|all]",
         output: "GameRow (array)",
         effects: RO,
+        parse: view::parse_rows,
+        run: view::run_rows,
     },
     CommandSpec {
         id: "launch",
@@ -391,6 +490,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "add|remove [--appid <appid>] --options <options>",
         output: "LaunchText",
         effects: WRITE,
+        parse: view::parse_launch,
+        run: view::run_launch,
     },
     CommandSpec {
         id: "collection",
@@ -398,6 +499,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "[--current <appids>]",
         output: "CollectionPlan",
         effects: RO,
+        parse: view::parse_collection,
+        run: view::run_collection,
     },
     CommandSpec {
         id: "logs",
@@ -405,6 +508,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "[--limit <n>]",
         output: "LogLines",
         effects: RO,
+        parse: view::parse_logs,
+        run: view::run_logs,
     },
     CommandSpec {
         id: "setup fetch",
@@ -412,6 +517,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "<key>",
         output: "SetupReport",
         effects: WRUN,
+        parse: parse_setup_fetch,
+        run: run_setup_fetch,
     },
     CommandSpec {
         id: "doctor",
@@ -419,6 +526,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         args: "",
         output: "DoctorReport",
         effects: PROBE,
+        parse: doctor::parse,
+        run: doctor::run_command,
     },
 ];
 
@@ -431,9 +540,11 @@ impl AnyCommand {
             Self::System(c) => match c {
                 system::SystemCommand::Install => "install",
                 system::SystemCommand::Uninstall => "uninstall",
-                system::SystemCommand::SwitchGet { .. } => "switch get",
-                system::SystemCommand::SwitchSet { .. } => "switch set",
                 system::SystemCommand::Run { .. } => "run",
+            },
+            Self::Switch(c) => match c {
+                SwitchCommand::Get { .. } => "switch get",
+                SwitchCommand::Set { .. } => "switch set",
             },
             Self::View(c) => match c {
                 ViewCommand::Rows { .. } => "rows",
@@ -449,6 +560,193 @@ impl AnyCommand {
     }
 }
 
+/// Row parser for `flat3d-inject list`.
+fn parse_list(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args.first().map(String::as_str) {
+        Some("list") if args.len() == 1 => Some(Ok(AnyCommand::Engine(Command::List))),
+        Some("list") => Some(Err(USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject inject <appid>`.
+fn parse_inject(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [verb, appid] if verb == "inject" => Some(
+            appid
+                .parse::<u32>()
+                .map(|appid| AnyCommand::Engine(Command::Inject { appid }))
+                .map_err(|_| INJECT_USAGE.to_string()),
+        ),
+        [verb, ..] if verb == "inject" => Some(Err(INJECT_USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject status`.
+fn parse_status(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args.first().map(String::as_str) {
+        Some("status") if args.len() == 1 => Some(Ok(AnyCommand::Engine(Command::Status))),
+        Some("status") => Some(Err(USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject undo <appid>`.
+fn parse_undo(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [verb, appid] if verb == "undo" => Some(
+            appid
+                .parse::<u32>()
+                .map(|appid| AnyCommand::Engine(Command::Undo { appid }))
+                .map_err(|_| UNDO_USAGE.to_string()),
+        ),
+        [verb, ..] if verb == "undo" => Some(Err(UNDO_USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject switch get <appid>`.
+fn parse_switch_get(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [head, verb, appid] if head == "switch" && verb == "get" => Some(
+            appid
+                .parse::<u32>()
+                .map(|appid| AnyCommand::Switch(SwitchCommand::Get { appid }))
+                .map_err(|_| SWITCH_GET_USAGE.to_string()),
+        ),
+        [head, verb, ..] if head == "switch" && verb == "get" => {
+            Some(Err(SWITCH_GET_USAGE.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject switch set <appid> on|off` (also reporting [`SWITCH_USAGE`] when
+/// `"switch"` is invoked with an unknown or missing sub-verb).
+fn parse_switch_set(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [head, verb, ..] if head == "switch" && verb == "get" => None,
+        [head, verb, appid, state] if head == "switch" && verb == "set" => {
+            let on = match state.as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            match (appid.parse::<u32>().ok(), on) {
+                (Some(appid), Some(on)) => {
+                    Some(Ok(AnyCommand::Switch(SwitchCommand::Set { appid, on })))
+                }
+                _ => Some(Err(SWITCH_SET_USAGE.to_string())),
+            }
+        }
+        [head, verb, ..] if head == "switch" && verb == "set" => {
+            Some(Err(SWITCH_SET_USAGE.to_string()))
+        }
+        [head, ..] if head == "switch" => Some(Err(SWITCH_USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject setup fetch <key>`.
+fn parse_setup_fetch(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [head, verb, key] if head == "setup" && verb == "fetch" && key != "--" => {
+            Some(Ok(AnyCommand::Setup(SetupCommand::Fetch {
+                key: key.clone(),
+            })))
+        }
+        [head, ..] if head == "setup" => Some(Err(SETUP_FETCH_USAGE.to_string())),
+        _ => None,
+    }
+}
+
+/// Row execution handler for `flat3d-inject list`: loads the joined Steam + recipe catalog for
+/// `ctx.paths` via [`crate::catalog::catalog`].
+fn run_list(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    if !matches!(cmd, AnyCommand::Engine(Command::List)) {
+        return Err(ApiError::new("usage", USAGE));
+    }
+    let games = crate::catalog::catalog(ctx.paths)?.games;
+    serde_json::to_value(games).map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject inject <appid>`: manually stages stereo route files via
+/// [`crate::injectors::inject`].
+fn run_inject(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Engine(Command::Inject { appid }) = cmd else {
+        return Err(ApiError::new("usage", INJECT_USAGE));
+    };
+    let result = crate::injectors::inject(ctx.paths, *appid, ctx.runner)?;
+    serde_json::to_value(result).map_err(|e| ApiError::new("io", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject status`: probes DRM connector sysfs state against
+/// `.display` profiles via [`crate::glasses::detect_in_paths`].
+fn run_status(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    if !matches!(cmd, AnyCommand::Engine(Command::Status)) {
+        return Err(ApiError::new("usage", USAGE));
+    }
+    let report: StatusReport = crate::glasses::detect_in_paths(ctx.paths)
+        .map_err(|e| ApiError::new("io", &e.to_string()))?
+        .to_status_report();
+    serde_json::to_value(report).map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject undo <appid>`: reverses every journaled stereo route
+/// change for `appid` via [`crate::undo::undo_game`].
+fn run_undo(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Engine(Command::Undo { appid }) = cmd else {
+        return Err(ApiError::new("usage", UNDO_USAGE));
+    };
+    let result = crate::undo::undo_game(&ctx.paths.data, *appid)?;
+    serde_json::to_value(result).map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject switch get <appid>`: reads per-game switch state from
+/// `~/.config/flat3d/settings` via [`crate::switches::read_settings`].
+fn run_switch_get(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Switch(SwitchCommand::Get { appid }) = cmd else {
+        return Err(ApiError::new("usage", SWITCH_GET_USAGE));
+    };
+    let settings = crate::switches::read_settings(&ctx.paths.settings())
+        .map_err(|e| ApiError::new("io", &e))?;
+    serde_json::to_value(SwitchState {
+        appid: *appid,
+        on: settings.game_on(*appid),
+    })
+    .map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject switch set <appid> on|off`: atomically updates
+/// `~/.config/flat3d/settings` via [`crate::switches::write_settings`].
+fn run_switch_set(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Switch(SwitchCommand::Set { appid, on }) = cmd else {
+        return Err(ApiError::new("usage", SWITCH_SET_USAGE));
+    };
+    let path = ctx.paths.settings();
+    let mut settings =
+        crate::switches::read_settings(&path).map_err(|e| ApiError::new("io", &e))?;
+    settings.set_game(*appid, *on);
+    crate::switches::write_settings(&path, &settings)
+        .map_err(|e| ApiError::new("io", &e.to_string()))?;
+    serde_json::to_value(SwitchState {
+        appid: *appid,
+        on: *on,
+    })
+    .map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject setup fetch <key>`: pre-fetches and SHA-256-verifies
+/// `<key>` from `packaging/pins` via [`crate::injectors::fetch::setup_fetch`].
+fn run_setup_fetch(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Setup(SetupCommand::Fetch { key }) = cmd else {
+        return Err(ApiError::new("usage", SETUP_FETCH_USAGE));
+    };
+    let report = crate::injectors::fetch::setup_fetch(key, ctx.paths, ctx.runner)?;
+    serde_json::to_value(report).map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
 /// Checks whether `"--json"` appears in `args` strictly *before* the first `"--"` argument
 /// separator so child-command flags after `"--"` (in `flat3d-inject run <appid> -- <cmd> --json`)
 /// never accidentally enable JSON envelope mode on `flat3d-inject` itself.
@@ -457,85 +755,50 @@ fn json_before_separator(args: &[String]) -> bool {
     args[..sep].iter().any(|x| x == "--json")
 }
 
-/// Parses any full `flat3d-inject` argument slice (excluding `argv[0]`) into an [`AnyCli`].
-///
-/// Strips `--json` only from arguments preceding `"--"`, preserves everything after `"--"` verbatim
-/// for `run <appid> -- <argv...>`, and routes through `System`, `View`, `Setup`, `Doctor`, and
-/// finally `Engine` parsers, converting any syntax mismatch into `ApiError("usage", ...)`.
-pub fn parse_any(args: &[String]) -> Result<AnyCli, ApiError> {
+/// Looks up the [`CommandSpec`] row in [`COMMANDS`] matching `id`.
+pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|spec| spec.id == id)
+}
+
+/// Scans [`COMMANDS`] in registry order after stripping `--json` ahead of any `"--"` separator,
+/// returning both the matched [`CommandSpec`] row and the parsed [`AnyCli`].
+fn parse_matched(args: &[String]) -> Result<(&'static CommandSpec, AnyCli), ApiError> {
     let sep = args.iter().position(|x| x == "--").unwrap_or(args.len());
-    let mut head: Vec<String> = args[..sep]
+    let json = json_before_separator(args);
+    let mut cleaned: Vec<String> = args[..sep]
         .iter()
         .filter(|x| x.as_str() != "--json")
         .cloned()
         .collect();
-    let json = json_before_separator(args);
-    let mut full = head.clone();
     if sep < args.len() {
-        full.push("--".into());
-        full.extend(args[sep + 1..].iter().cloned());
+        cleaned.push("--".into());
+        cleaned.extend(args[sep + 1..].iter().cloned());
     }
-    if let Some(result) = system::parse_system(&full) {
-        return result
-            .map(|c| AnyCli {
-                command: AnyCommand::System(c),
-                json,
-            })
-            .map_err(|e| ApiError::new("usage", &e));
-    }
-    if let Some(result) = view::parse(&full) {
-        return result
-            .map(|c| AnyCli {
-                command: AnyCommand::View(c),
-                json,
-            })
-            .map_err(|e| ApiError::new("usage", &e));
-    }
-    let setup = match head.as_slice() {
-        [a, b, key] if a == "setup" && b == "fetch" => {
-            Some(Ok(SetupCommand::Fetch { key: key.clone() }))
+    for spec in COMMANDS {
+        if let Some(result) = (spec.parse)(&cleaned) {
+            return result
+                .map(|command| (spec, AnyCli { command, json }))
+                .map_err(|e| ApiError::new("usage", &e));
         }
-        [a, ..] if a == "setup" => Some(Err("usage: flat3d-inject setup fetch <key>".to_string())),
-        _ => None,
-    };
-    if let Some(result) = setup {
-        return result
-            .map(|c| AnyCli {
-                command: AnyCommand::Setup(c),
-                json,
-            })
-            .map_err(|e| ApiError::new("usage", &e));
     }
-    if head.as_slice() == ["doctor"] {
-        return Ok(AnyCli {
-            command: AnyCommand::Doctor(DoctorCommand::Run),
-            json,
-        });
-    }
-    if head.first().is_some_and(|x| x == "doctor") {
-        return Err(ApiError::new("usage", "usage: flat3d-inject doctor"));
-    }
-    head.extend(if sep < args.len() {
-        let mut x = vec!["--".to_string()];
-        x.extend(args[sep + 1..].iter().cloned());
-        x
-    } else {
-        vec![]
-    });
-    parse(&head)
-        .map(|c| AnyCli {
-            command: AnyCommand::Engine(c.command),
-            json: json || c.json,
-        })
-        .map_err(|e| ApiError::new("usage", &e))
+    Err(ApiError::new("usage", USAGE))
+}
+
+/// Parses any full `flat3d-inject` argument slice (excluding `argv[0]`) into an [`AnyCli`] by
+/// iterating directly over [`COMMANDS`].
+///
+/// Strips `--json` only from arguments preceding `"--"`, preserves everything after `"--"` verbatim
+/// for `run <appid> -- <argv...>`, and converts any syntax mismatch into `ApiError("usage", ...)`.
+pub fn parse_any(args: &[String]) -> Result<AnyCli, ApiError> {
+    parse_matched(args).map(|(_, cli)| cli)
 }
 
 /// Post-success exit-code hook allowing `flat3d-inject doctor` to return POSIX exit status `1`
-/// when `DoctorReport.ok == false` even though the command executed and rendered a `Response::success`
-/// payload. All other successful commands exit `0`.
-pub fn ok_exit(cmd: &AnyCommand, data: &serde_json::Value) -> i32 {
+/// when `DoctorReport.ok == false` even though the command executed and rendered a
+/// `Response::success` payload. All other successful commands exit `0`.
+pub fn ok_exit(cmd: &AnyCommand, data: &Value) -> i32 {
     if matches!(cmd, AnyCommand::Doctor(DoctorCommand::Run))
-        && data.get("ok") == Some(&serde_json::Value::Bool(false))
+        && data.get("ok") == Some(&Value::Bool(false))
     {
         1
     } else {
@@ -543,38 +806,29 @@ pub fn ok_exit(cmd: &AnyCommand, data: &serde_json::Value) -> i32 {
     }
 }
 
-/// Routes a parsed [`AnyCommand`] to its submodule handler and returns the JSON-converted data
-/// payload (prior to [`Response`] envelope wrapping in [`render`]).
-fn dispatch(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
-    match cmd {
-        AnyCommand::Engine(c @ (Command::List | Command::Status)) => engine::run(c, ctx),
-        AnyCommand::Engine(c @ Command::Inject { .. }) => inject::run(c, ctx),
-        AnyCommand::Engine(c @ Command::Undo { .. }) => undo::run(c, ctx),
-        AnyCommand::System(c) => system::run(c, ctx),
-        AnyCommand::View(c) => view::run(c, ctx),
-        AnyCommand::Setup(SetupCommand::Fetch { key }) => {
-            let report = setup_fetch::setup_fetch(key, ctx.paths, ctx.runner)?;
-            serde_json::to_value(report)
-                .map_err(|e| ApiError::new("command-failed", &e.to_string()))
-        }
-        AnyCommand::Doctor(c) => doctor::run(c, ctx),
-    }
+/// Dispatches a parsed [`AnyCommand`] directly through its [`CommandSpec::run`] handler in
+/// [`COMMANDS`] without a separate hand-written command match table.
+pub fn dispatch(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let spec = find_command(cmd.id()).ok_or_else(|| {
+        ApiError::new(
+            "command-failed",
+            &format!("unregistered command {}", cmd.id()),
+        )
+    })?;
+    (spec.run)(cmd, ctx)
 }
 
-/// Parses, dispatches, and renders `args` against a caller-provided [`Ctx`] (used directly by
-/// hermetic integration tests and called by [`execute`]).
+/// Parses, dispatches via the matched [`CommandSpec::run`] pointer, and renders `args` against a
+/// caller-provided [`Ctx`] (used directly by hermetic integration tests and called by [`execute`]).
 ///
-/// Note that [`Response::command`] uses the top-level command word (`"switch"` for `"switch get"`,
-/// `"setup"` for `"setup fetch"`, `""` on parse errors) so envelope command tags stay concise and
-/// backwards-compatible across sub-verbs.
+/// Note that [`Response::command`] uses the top-level command word (`"switch"` for `"switch get"` /
+/// `"switch set"`, `"setup"` for `"setup fetch"`, `""` on parse errors) so envelope command tags
+/// stay concise and backwards-compatible across sub-verbs.
 pub fn execute_with(args: &[String], ctx: &mut Ctx<'_>) -> Output {
-    match parse_any(args) {
-        Ok(parsed) => {
-            let name = match &parsed.command {
-                AnyCommand::Engine(c) => c.name(),
-                _ => parsed.command.id().split_whitespace().next().unwrap_or(""),
-            };
-            let result = dispatch(&parsed.command, ctx);
+    match parse_matched(args) {
+        Ok((spec, parsed)) => {
+            let name = spec.id.split_whitespace().next().unwrap_or("");
+            let result = (spec.run)(&parsed.command, ctx);
             let hook = result
                 .as_ref()
                 .ok()
