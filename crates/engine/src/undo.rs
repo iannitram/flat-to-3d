@@ -122,7 +122,7 @@ pub enum UndoAction {
         /// Path holding the saved pre-3D file bytes.
         backup: PathBuf,
         /// Target path to restore.
-    path: PathBuf,
+        path: PathBuf,
     },
     /// Remove a directory created during staging if it is currently empty.
     RemoveDir(PathBuf),
