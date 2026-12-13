@@ -2,11 +2,13 @@
 //!
 //! # Layout & Presentation Rules
 //!
-//! Renders a top control bar (`All` / `Errors` `pick_list`, `Refresh` button, `Copy` button) above
-//! a `scrollable` column of visible log lines returned by [`logs_page::visible`], plus an optional
-//! bottom `error` message if log loading failed. Contains zero state mutation or I/O.
+//! Renders a top control bar (`All` / `Errors` `pick_list`, `Refresh` button, `Copy` button) using
+//! labels from [`flat3d_inject::face::desktop`] above a `scrollable` column of visible log lines
+//! returned by [`logs_page::visible`], plus an optional bottom `error` message if log loading
+//! failed. Contains zero state mutation, I/O, or hardcoded UI strings.
 
 use crate::logs_page::{self, Filter, LogsState, Msg};
+use flat3d_inject::face::desktop;
 use iced::widget::{button, column, pick_list, row, scrollable, text};
 use iced::Element;
 
@@ -18,19 +20,19 @@ pub fn view(s: &LogsState) -> Element<'_, Msg> {
     let content = column![
         row![
             pick_list(
-                ["All", "Errors"],
+                [desktop::LOGS_FILTER_ALL, desktop::LOGS_FILTER_ERRORS],
                 Some(match s.filter {
-                    Filter::All => "All",
-                    Filter::Errors => "Errors",
+                    Filter::All => desktop::LOGS_FILTER_ALL,
+                    Filter::Errors => desktop::LOGS_FILTER_ERRORS,
                 }),
-                |value| Msg::SetFilter(if value == "Errors" {
+                |value| Msg::SetFilter(if value == desktop::LOGS_FILTER_ERRORS {
                     Filter::Errors
                 } else {
                     Filter::All
                 }),
             ),
-            button("Refresh").on_press(Msg::Refresh),
-            button("Copy").on_press(Msg::CopyPressed)
+            button(desktop::LOGS_REFRESH_BUTTON).on_press(Msg::Refresh),
+            button(desktop::LOGS_COPY_BUTTON).on_press(Msg::CopyPressed)
         ]
         .spacing(8),
         scrollable(lines),
