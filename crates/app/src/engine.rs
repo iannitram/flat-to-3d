@@ -8,7 +8,7 @@
 //! deterministic functions of state. Every [`Effect`] is fulfilled in-process by calling linked
 //! `flat3d_inject` functions ([`glasses::detect_in_paths`], [`desktop::active_game_running`],
 //! [`catalog::catalog`], [`switches::read_settings`], [`switches::write_settings`],
-//! [`rows::game_rows`], [`undo::undo_game`], [`cli::doctor::run`], and [`read_logs`]) without
+//! [`rows::game_rows`], [`undo::undo_game`], [`cli::doctor::doctor_report`], and [`read_logs`]) without
 //! spawning external processes or serializing CLI stdout envelopes.
 
 use crate::{games_page, logs_page, setup_page, Effect, Message};
@@ -76,18 +76,11 @@ fn set_switch(p: &EnginePaths, appid: u32, on: bool) -> Result<(), String> {
     switches::write_settings(&path, &settings).map_err(|e| desktop::format_io_error(&e))
 }
 
-/// Runs the in-process `doctor` suite against `p` using [`exec::SystemRunner`] and decodes the
-/// resulting [`DoctorReport`].
+/// Runs the in-process `doctor` suite directly against `p` using [`exec::SystemRunner`] and
+/// [`cli::doctor::doctor_report`].
 fn run_doctor(p: &EnginePaths) -> Result<DoctorReport, String> {
     let mut runner = exec::SystemRunner;
-    let mut ctx = cli::Ctx {
-        paths: p,
-        runner: &mut runner,
-        json: false,
-    };
-    let value = cli::doctor::run(&cli::DoctorCommand::Run, &mut ctx).map_err(|e| error_text(&e))?;
-    serde_json::from_value::<DoctorReport>(value)
-        .map_err(|e| desktop::format_doctor_decode_error(&e))
+    Ok(cli::doctor::doctor_report(p, &mut runner))
 }
 
 /// Executes a single non-clipboard [`Effect`] in-process against an explicit [`EnginePaths`] and
