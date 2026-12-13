@@ -272,7 +272,7 @@ impl RouteHandler for FakeRoute {
         let marker = ctx.game.install_dir.join(".flat3d-fake");
         fs::write(&target, b"fake-sbs-hook").map_err(|e| format!("io: {e}"))?;
         fs::write(&marker, b"1").map_err(|e| format!("io: {e}"))?;
-        let mut journal = Journal::steam(ctx.game.appid);
+        let mut journal = Journal::new(ctx.game.key.clone());
         journal.record_created_file(target);
         journal.record_created_file(marker);
         let stem = dll.trim_end_matches(".dll");

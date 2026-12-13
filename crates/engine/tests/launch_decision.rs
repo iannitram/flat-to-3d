@@ -39,6 +39,7 @@ fn mk_recipe(
 fn mk_game(appid: u32, name: &str, recipe: Option<&Recipe>) -> Game {
     Game {
         appid,
+        store_key: format!("steam:{appid}"),
         name: name.into(),
         install_dir: format!("/games/{appid}"),
         status: recipe.map_or_else(|| "untested".into(), |r| r.status.clone()),

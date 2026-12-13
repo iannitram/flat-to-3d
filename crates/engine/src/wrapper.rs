@@ -1,6 +1,6 @@
 //! Launch wrapper orchestration: 3D-or-flat execution via [`crate::launch_decision`], environment
 //! assembly, automatic flat-launch restoration (`SPEC.md` M40), and active session run records
-//! (`#432`, `#433`, `#434`, `#435`, `SPEC.md` M9, M30, M40).
+//! (`#432`, `#433`, `#434`, `#435`, `#437`, `SPEC.md` M9, M30, M40).
 //!
 //! # Architectural Purpose
 //! Whenever Steam launches a wrapped title (`flat3d-run %command%`), this module queries
@@ -23,17 +23,19 @@
 //! # Step-by-Step Lifecycle ([`run_with_glasses`])
 //! 1. **Read User Switches**: Loads `~/.config/flat3d/settings` (per-`appid` overrides). Errors
 //!    are prefixed with `"settings: ..."` (`reason` code `"settings-error"`).
-//! 2. **Resolve & Validate Recipe**: Extracts `SteamAppId` (falling back to `SteamGameId`), locates
-//!    `<appid>-*.recipe` across `paths.recipe_dirs`, parses core metadata, and validates allowed
-//!    field values. Errors are prefixed with `"recipe: ..."` (`reason` code `"recipe-error"`).
+//! 2. **Resolve & Validate Recipe**: Extracts `SteamAppId` strictly (`#437`), locates the game's
+//!    `.recipe` via [`crate::recipes::find_recipe`] across `paths.recipe_dirs`, parses core
+//!    metadata, and validates allowed field values. Errors are prefixed with `"recipe: ..."`
+//!    (`reason` code `"recipe-error"`).
 //! 3. **Unified 3D/Flat Decision ([`plan`] -> [`crate::launch_decision::decide`])**: Evaluates
 //!    static recipe gates (`no-recipe`, `not-safe`, `not-works-now`, `no-route`), the per-game 3D
 //!    switch (`game-switch-off`), and [`GlassesState`] (`glasses-not-connected`,
 //!    `glasses-normal-mode`, or `ThreeD { route }`).
 //! 4. **Route Application or Flat Restoration (`SPEC.md` M40)**:
 //!    - When [`Plan::ThreeD`] is selected, verifies `HOME` is non-empty, locates the installed
-//!      Steam game folder, validates route-specific keys, calls [`ensure_applied`] to fetch pins
-//!      and stage DLLs/profiles/INIs, and merges `WINEDLLOVERRIDES` via [`merge_dll_overrides`].
+//!      Steam game folder via [`crate::store::STEAM_STORE`], validates route-specific keys, calls
+//!      [`ensure_applied`] to fetch pins and stage DLLs/profiles/INIs, and merges
+//!      `WINEDLLOVERRIDES` via [`merge_dll_overrides`].
 //!    - When [`RunMode::Flat`] is selected (including after a route fallback), invokes
 //!      [`crate::undo::undo_route_changes`] best-effort so any persistent 3D proxy DLLs, backed-up
 //!      configs, or patched INI keys from an earlier 3D session are restored to the game's own flat
@@ -46,26 +48,15 @@
 //! 6. **Run Record & Log Persistence**: Atomically writes `<state_dir>/runs/run-<pid>.txt` via
 //!    [`fsx::write_atomic`] and appends a timestamped summary line to `<log_dir>/run.log` before
 //!    invoking `launcher(&launch)`.
-//!
-//! # On-Disk Run Record Format (`<state_dir>/runs/run-<pid>.txt`)
-//! Built on [`RunRecord::to_text`], with `reason` and `note` tab-separated lines appended whenever
-//! `mode` is `flat`:
-//! ```text
-//! flat3d-run 1
-//! appid\t2651280
-//! pid\t41820
-//! mode\tflat
-//! reason\tglasses-normal-mode
-//! note\tGlasses are in normal mode (switch to 3D mode)
-//! ```
 
 use crate::api::GlassesState;
 use crate::exec::CommandRunner;
 use crate::injectors::{ensure_applied, RouteEnv};
 use crate::paths::EnginePaths;
-use crate::recipes::{self, Recipe};
+use crate::recipes::{self, Recipe, StoreKey};
 use crate::runs::{RunMode, RunRecord};
-use crate::{fsx, launch_decision, state, steam};
+use crate::store::{Store, STEAM_STORE};
+use crate::{fsx, launch_decision, state};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -90,15 +81,14 @@ pub struct Launch {
     pub message: String,
 }
 
-/// Extract a non-zero Steam application ID from the inherited launch environment.
+/// Extract a non-zero Steam application ID strictly from `SteamAppId` in the launch environment
+/// (`#437`).
 ///
-/// Checks `SteamAppId` first (standard Steam client variable) and falls back to `SteamGameId`
-/// (set by Steam Game Mode / reaper in some launch paths). Rejects `0` and non-numeric strings
-/// with `"missing or invalid Steam appid"` so non-Steam or malformed environments safely fall back
-/// to a flat launch with reason code `"missing-appid"`.
+/// Does not fall back to `SteamGameId` (which carries 64-bit shortcut IDs for non-Steam entries).
+/// Rejects `0` and non-numeric strings with `"missing or invalid Steam appid"` so non-Steam or
+/// malformed environments safely fall back to a flat launch with reason code `"missing-appid"`.
 fn appid(env: &BTreeMap<String, String>) -> Result<u32, String> {
     env.get("SteamAppId")
-        .or_else(|| env.get("SteamGameId"))
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|id| *id != 0)
         .ok_or_else(|| "missing or invalid Steam appid".into())
@@ -137,11 +127,6 @@ pub const FLAT_REASONS: [&str; 11] = [
 ];
 
 /// Map a [`Launch::message`] string to one of the eleven canonical [`FLAT_REASONS`] codes.
-///
-/// Strips any leading `"flat: "` prefix and any trailing `"; run record: <io error>"` suffix so
-/// secondary disk errors while saving the run record do not obscure the primary flat-launch cause,
-/// delegates policy reasons to [`FlatReason::code_from_ui_reason`], and maps pre-exec runtime
-/// errors to `"missing-appid"`, `"settings-error"`, `"recipe-error"`, or `"route-error"`.
 fn reason_code(message: &str) -> &'static str {
     let text = message.strip_prefix("flat: ").unwrap_or(message);
     let text = text.split("; run record: ").next().unwrap_or(text);
@@ -163,10 +148,6 @@ fn one_line(text: &str) -> String {
 }
 
 /// Serialize a [`Launch`] into the exact on-disk text for `<state_dir>/runs/run-<pid>.txt`.
-///
-/// Starts with [`RunRecord::to_text`] (`flat3d-run 1`, `appid`, `pid`, `mode`) and, for flat
-/// launches, appends `reason\t<code>` and `note\t<single-line detail>` so status commands and the
-/// UI faces can display why 3D injection did not activate.
 pub fn record_text(launch: &Launch) -> String {
     let mut text = launch.record.to_text();
     if launch.record.mode == RunMode::Flat {
@@ -192,8 +173,6 @@ fn record_path(paths: &EnginePaths, pid: u32) -> PathBuf {
 }
 
 /// Create `<state_dir>/runs/` if needed and atomically write a run record file for `pid`.
-///
-/// Uses [`fsx::write_atomic`] so concurrent readers never observe a half-written record.
 fn save_record(paths: &EnginePaths, pid: u32, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(state::runs_dir(&paths.state_dir.to_string_lossy()))?;
     fsx::write_atomic(&record_path(paths, pid), text.as_bytes())
@@ -215,10 +194,6 @@ fn log_run(paths: &EnginePaths, launch: &Launch, now: u64, message: &str) {
 
 /// Append an extra `key\tvalue` metadata line to an existing run record and log `key: value` to
 /// `run.log`.
-///
-/// Used by post-plan instrumentation hooks to attach runtime observations to a launch's record
-/// atomically without disturbing earlier lines. Best-effort: silently skips the record update if
-/// the record file does not exist on disk.
 pub fn note_run(paths: &EnginePaths, launch: &Launch, now: u64, key: &str, value: &str) {
     let path = record_path(paths, launch.record.pid);
     if let Ok(mut text) = std::fs::read_to_string(&path) {
@@ -233,13 +208,6 @@ pub fn note_run(paths: &EnginePaths, launch: &Launch, now: u64, key: &str, value
 
 /// Construct the final [`ExecSpec`] for a [`Plan`] by combining baseline Proton launcher flags
 /// with the stereo route's [`RouteEnv`].
-///
-/// - When `plan` is [`Plan::Flat`], returns `argv` with empty `env` and `unset` lists so the flat
-///   launch environment is completely untouched.
-/// - When `plan` is [`Plan::ThreeD`], seeds `STEAM_COMPAT_LAUNCHER_SERVICE=proton` (which unlocks
-///   Proton's `PROTON_REMOTE_DEBUG_CMD` hook inside the Steam Linux Runtime container), folds in
-///   `route.env` (overwriting earlier keys in place if duplicated), and retains unique `route.unset`
-///   keys that were not explicitly set in `env`.
 pub fn exec_spec_with(plan: &Plan, argv: &[String], route: &RouteEnv) -> ExecSpec {
     if !matches!(plan, Plan::ThreeD { .. }) {
         return ExecSpec {
@@ -272,7 +240,7 @@ pub fn exec_spec_with(plan: &Plan, argv: &[String], route: &RouteEnv) -> ExecSpe
 }
 
 /// Yield the trimmed, non-empty DLL names on the left-hand side of a single `;`-delimited
-/// `WINEDLLOVERRIDES` clause (such as `"d3d11,nvapi64=n,b"` -> `["d3d11", "nvapi64"]`).
+/// `WINEDLLOVERRIDES` clause.
 fn dll_names(piece: &str) -> impl Iterator<Item = &str> {
     piece
         .split_once('=')
@@ -283,15 +251,6 @@ fn dll_names(piece: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Merge an inherited `WINEDLLOVERRIDES` string with a stereo route's required DLL overrides.
-///
-/// Wine/Proton parses `WINEDLLOVERRIDES` as `;`-separated clauses of `dll1,dll2=mode`. Rather than
-/// blindly overwriting the user's or Steam's inherited `WINEDLLOVERRIDES` (which could break
-/// unrelated overrides like `winmm=n,b` or DXVK settings) or leaving conflicting earlier entries
-/// for `d3d11` / `nvapi64` / `dxgi`, this function:
-/// 1. Collects every DLL name claimed by `route`,
-/// 2. Filters those names (case-insensitively) out of each inherited clause, dropping clauses
-///    whose DLL list becomes empty while preserving the `=mode` of partially retained clauses, and
-/// 3. Appends `route` at the end.
 fn merge_dll_overrides(inherited: &str, route: &str) -> String {
     let taken: Vec<&str> = route.split(';').flat_map(dll_names).collect();
     let mut pieces: Vec<String> = Vec::new();
@@ -311,8 +270,8 @@ fn merge_dll_overrides(inherited: &str, route: &str) -> String {
     pieces.join(";")
 }
 
-/// Prefix `error` with `tag` (for example `"settings: "`) unless it already starts with `tag`,
-/// keeping error category prefixes normalized for [`reason_code`].
+/// Prefix `error` with `tag` unless it already starts with `tag`, keeping error category prefixes
+/// normalized for [`reason_code`].
 fn tag_error(tag: &str, error: String) -> String {
     if error.starts_with(tag) {
         error
@@ -323,15 +282,9 @@ fn tag_error(tag: &str, error: String) -> String {
 
 /// Pure, dependency-injected core of launch preparation.
 ///
-/// Evaluates `appid(env)`, `settings`, `recipe`, and [`plan`] (delegating to
-/// [`crate::launch_decision::decide`]); if 3D injection is selected, checks that `HOME` is
-/// present, invokes the `route(appid, recipe)` callback to stage files and obtain a [`RouteEnv`],
-/// merges any inherited `WINEDLLOVERRIDES` into the route's `WINEDLLOVERRIDES`, and packages the
-/// resulting [`Launch`].
-///
-/// Any `Err(msg)` from `appid`, `settings`, `recipe`, missing `HOME`, or `route` is caught and
-/// converted into a safe 2D flat [`Launch`] with empty environment modifications (`appid` defaults
-/// to `0` in [`RunRecord`] if `SteamAppId`/`SteamGameId` was missing or invalid).
+/// Any `Err(msg)` from `appid` (`SteamAppId` only), `settings`, `recipe`, missing `HOME`, or
+/// `route` is caught and converted into a safe 2D flat [`Launch`] with empty environment
+/// modifications (`appid` defaults to `0` in [`RunRecord`] if `SteamAppId` was missing or invalid).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn prepare_with_route(
     argv: &[String],
@@ -403,10 +356,8 @@ pub fn prepare_with_route(
     }
 }
 
-/// Probes live DRM [`GlassesState`] via [`crate::glasses::detect_in_paths`] (degrading to
-/// [`GlassesState::NotConnected`] if `.display` parsing ever fails so `flat3d-run` never blocks a
-/// flat launch), applies the recipe's route when in 3D mode, persists the run record, and calls
-/// `launcher` once.
+/// Probes live DRM [`GlassesState`] via [`crate::glasses::detect_in_paths`], applies the recipe's
+/// route when in 3D mode, persists the run record, and calls `launcher` once.
 pub fn run_with<T>(
     argv: &[String],
     env: &BTreeMap<String, String>,
@@ -423,14 +374,6 @@ pub fn run_with<T>(
 }
 
 /// End-to-end launch orchestration with an explicit [`GlassesState`] hardware classification.
-///
-/// Reads `~/.config/flat3d/settings`, discovers and validates the game's recipe from
-/// `paths.recipe_dirs`, resolves the Steam install directory under `DEFAULT_STEAM_ROOT` and calls
-/// [`ensure_applied`] when 3D is planned (or calls [`crate::undo::undo_route_changes`] best-effort
-/// when launching flat so persistent 3D overrides are restored before the game reads its own
-/// settings, per `SPEC.md` M40), saves `<state_dir>/runs/run-<pid>.txt` and logs to
-/// `<log_dir>/run.log`, and finally invokes `launcher(&launch)` once (logging `"exec: <err>"` if
-/// `launcher` fails).
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_glasses<T>(
     argv: &[String],
@@ -445,7 +388,7 @@ pub fn run_with_glasses<T>(
     let settings =
         crate::switches::read_settings(&paths.settings()).map_err(|e| format!("settings: {e}"));
     let found = match appid(env) {
-        Ok(id) => crate::catalog::find_recipe(&paths.recipe_dirs, id)
+        Ok(id) => recipes::find_recipe(&paths.recipe_dirs, &StoreKey::Steam(id))
             .map(|found| found.map(|(_, text)| (id, text))),
         Err(_) => Ok(None),
     };
@@ -466,10 +409,12 @@ pub fn run_with_glasses<T>(
         .map_err(|e| format!("recipe: {e}"));
     let mut route = |id: u32, recipe: &Recipe| -> Result<RouteEnv, String> {
         let not_installed = || format!("route: game {id} is not installed");
-        let game = steam::installed_games(&paths.home.join(steam::DEFAULT_STEAM_ROOT))
+        let target_key = StoreKey::Steam(id);
+        let game = STEAM_STORE
+            .installed_games(paths)
             .map_err(|_| not_installed())?
             .into_iter()
-            .find(|game| game.appid == id)
+            .find(|game| game.key == target_key)
             .ok_or_else(not_installed)?;
         let settings = recipes::route_settings(&recipe_text);
         recipes::check_route_settings(recipe.route_id.as_deref(), &settings)
@@ -488,8 +433,7 @@ pub fn run_with_glasses<T>(
     );
     if launch.record.mode == RunMode::Flat {
         if let Ok(id) = appid(env) {
-            let _ =
-                crate::undo::undo_route_changes(&paths.data, &crate::recipes::StoreKey::Steam(id));
+            let _ = crate::undo::undo_route_changes(&paths.data, &StoreKey::Steam(id));
         }
     }
     if let Err(error) = save_record(paths, pid, &record_text(&launch)) {
@@ -504,9 +448,6 @@ pub fn run_with_glasses<T>(
 }
 
 /// Pure policy gate deciding whether a launch engages its recipe's 3D route or runs flat.
-///
-/// Thin wrapper delegating directly to [`crate::launch_decision::decide`] so `flat3d-run` shares
-/// the exact same decision order and [`FlatReason`] taxonomy as `inject`, `rows`, and `collection`.
 pub fn plan(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -> Plan {
     launch_decision::decide(glasses, switch_on, recipe)
 }
