@@ -333,7 +333,7 @@ class Toml(unittest.TestCase):
         self.assertEqual(fill_map.emit_toml(d), text)
         self.assertEqual(d["meta"]["herovr_rev"], "82f3ffe4e4dc65d9f0df3b29918af2ccb7fc9859")
         targets = fill_map.load_targets(TARGETS)
-        self.assertEqual(len(d["item"]), 85)
+        self.assertEqual(len(d["item"]), 86)
         self.assertEqual([i["rem_rva"] for i in d["item"]], [hex(t[1]) for t in targets])
         self.assertLessEqual({i["status"] for i in d["item"]}, set(fill_map.STATUS))
         self.assertEqual([h["id"] for h in d["herovr"]], ["H%d" % n for n in range(1, 12)])

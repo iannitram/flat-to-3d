@@ -40,8 +40,9 @@ struct Config {
     uint32_t eye_height{1080};
     uint32_t render_ring_mb{1024};
     bool ray_tracing_eyes{false};
-    bool halton_taa{true};
+    bool halton_taa{false};
     bool suppress_eye_bloom{true};
+    bool eye_occlusion{false};
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;

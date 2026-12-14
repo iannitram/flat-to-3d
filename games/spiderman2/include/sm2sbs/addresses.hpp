@@ -79,9 +79,11 @@ inline constexpr uint32_t kRingCreateCallSite       = 0x2c857b8;
 inline constexpr uint32_t kRenderAllocRollover      = 0x2c6bf10;
 inline constexpr uint32_t kRolloverCallSite         = 0x2c77d24;
 inline constexpr uint32_t kRenderAllocGlobal        = 0xc15d780;
+inline constexpr uint32_t kOcclusionBuilder         = 0x2c9b8e0;
+inline constexpr uint32_t kOcclusionQueryPoolInit   = 0x2c8a810;
 
 /** @brief Exhaustive table of verified RVAs and exact `map.toml` masked byte signatures. */
-inline constexpr std::array<VerifiedEntry, 22> kVerifiedEntries = {{
+inline constexpr std::array<VerifiedEntry, 24> kVerifiedEntries = {{
     {"view_descriptor_submit", kViewDescriptorSubmit, EntryKind::Hook,
      "483bd10f84????????488bc141b808000000", kViewDescriptorSubmit},
     {"lens_ctor_12", kLensCtor12, EntryKind::Call,
@@ -126,6 +128,10 @@ inline constexpr std::array<VerifiedEntry, 22> kVerifiedEntries = {{
      "48895c2408574883ec3083791800", kRenderAllocRollover},
     {"rollover_call_site", kRolloverCallSite, EntryKind::Site,
      "e8????????488d0d????????e8????????488d0d????????e8????????c7433801000000", kRolloverCallSite},
+    {"occlusion_builder", kOcclusionBuilder, EntryKind::Call,
+     "48895c24104889742418574883ec40488bf94883b9001a000000", kOcclusionBuilder},
+    {"occlusion_query_pool_init", kOcclusionQueryPoolInit, EntryKind::Hook,
+     "405341564883ec5833c04c89411048894118488bd9488901", kOcclusionQueryPoolInit},
 }};
 
 /** @brief Resolved runtime virtual addresses for active Spider-Man 2 hooks, calls, and globals. */
@@ -148,6 +154,8 @@ struct ResolvedAddresses {
     uintptr_t render_alloc_ring_create{};
     uintptr_t render_alloc_rollover{};
     uintptr_t render_alloc_global{};
+    uintptr_t occlusion_builder{};
+    uintptr_t occlusion_query_pool_init{};
     uint32_t pattern_fallbacks_used{};
 };
 
@@ -346,6 +354,8 @@ inline bool resolve_verified_addresses(
         else if (entry.rva == kSubmitScene)              out.submit_scene = resolved;
         else if (entry.rva == kRenderAllocRingCreate)    out.render_alloc_ring_create = resolved;
         else if (entry.rva == kRenderAllocRollover)      out.render_alloc_rollover = resolved;
+        else if (entry.rva == kOcclusionBuilder)         out.occlusion_builder = resolved;
+        else if (entry.rva == kOcclusionQueryPoolInit)   out.occlusion_query_pool_init = resolved;
     }
 
     // Bind RenderAlloc global anchor (0xc15d780, paired with call sites 0x2c77d24 and 0x2c857b8).

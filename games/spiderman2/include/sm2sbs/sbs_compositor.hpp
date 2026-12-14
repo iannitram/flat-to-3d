@@ -43,6 +43,9 @@ public:
     /** @brief Marks that both left and right eye views were submitted for `frame_number`. */
     void notify_stereo_pair_submitted(uint64_t frame_number) noexcept;
 
+    /** @brief Switches between automatic 2D pass-through (videos/menus) and 3D SBS gameplay. */
+    void set_auto_2d(bool enabled) noexcept;
+
     /** @brief Restores subclassed `WNDPROC` and drains GPU fence work before shutdown. */
     void stop() noexcept;
 

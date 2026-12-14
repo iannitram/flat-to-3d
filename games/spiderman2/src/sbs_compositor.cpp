@@ -44,18 +44,455 @@ Config g_cfg{};
 uintptr_t g_game_base = 0;
 size_t g_game_size = 0;
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_auto_2d_mode{true};
+std::atomic<bool> g_force_2d{false};
+std::atomic<bool> g_prev_toggle_down{false};
 std::atomic<uint64_t> g_latest_pair_frame{0};
 std::atomic<uint64_t> g_composited_frames{0};
 
+struct Flat3dXInputState {
+    DWORD dwPacketNumber;
+    WORD wButtons;
+    BYTE bLeftTrigger;
+    BYTE bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, Flat3dXInputState*);
+
+XInputGetStateFn resolve_xinput_get_state() noexcept {
+    static std::atomic<bool> probed{false};
+    static XInputGetStateFn fn = nullptr;
+    if (!probed.exchange(true, std::memory_order_acq_rel)) {
+        static constexpr const wchar_t* kDlls[] = {
+            L"xinput1_4.dll",
+            L"xinput1_3.dll",
+            L"xinput9_1_0.dll",
+        };
+        for (const wchar_t* name : kDlls) {
+            if (HMODULE mod = LoadLibraryW(name)) {
+                if (auto p = reinterpret_cast<XInputGetStateFn>(GetProcAddress(mod, "XInputGetState"))) {
+                    fn = p;
+                    Logger::instance().write("[flat3d-sm2] xinput loaded for gamepad Back+LB toggle");
+                    break;
+                }
+            }
+        }
+    }
+    return fn;
+}
+
+bool is_gamepad_2d_combo_down() noexcept {
+    if (auto fn = resolve_xinput_get_state()) {
+        constexpr WORD kBackLb = 0x0020 | 0x0100; // XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_LEFT_SHOULDER
+        for (DWORD slot = 0; slot < 4; ++slot) {
+            Flat3dXInputState st{};
+            if (fn(slot, &st) == ERROR_SUCCESS && (st.wButtons & kBackLb) == kBackLb) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+ComPtr<ID3D12Resource> g_menu_copy_tex;
+uint32_t g_menu_copy_w = 0;
+uint32_t g_menu_copy_h = 0;
+DXGI_FORMAT g_menu_copy_fmt = DXGI_FORMAT_UNKNOWN;
+
+bool ensure_menu_copy_tex(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) noexcept {
+    if (g_menu_copy_tex && g_menu_copy_w == w && g_menu_copy_h == h && g_menu_copy_fmt == fmt) {
+        return true;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = fmt;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    g_menu_copy_tex.Reset();
+    if (FAILED(dev->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(&g_menu_copy_tex)))) {
+        return false;
+    }
+    g_menu_copy_w = w;
+    g_menu_copy_h = h;
+    g_menu_copy_fmt = fmt;
+    return true;
+}
+
+void copy_subrect(
+    ID3D12GraphicsCommandList* cl,
+    ID3D12Resource* dst,
+    UINT dst_x,
+    UINT dst_y,
+    ID3D12Resource* src,
+    UINT src_x,
+    UINT src_y,
+    UINT w,
+    UINT h) noexcept {
+    D3D12_TEXTURE_COPY_LOCATION d{}, s{};
+    d.pResource = dst;
+    d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    d.SubresourceIndex = 0;
+    s.pResource = src;
+    s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    s.SubresourceIndex = 0;
+    D3D12_BOX box{src_x, src_y, 0u, src_x + w, src_y + h, 1u};
+    cl->CopyTextureRegion(&d, dst_x, dst_y, 0, &s, &box);
+}
+
 SRWLOCK g_gpu_lock = SRWLOCK_INIT;
+std::atomic<bool> g_queue_captured{false};
 ID3D12Device* g_device = nullptr;
 ID3D12CommandQueue* g_direct_queue = nullptr;
-ID3D12Resource* g_eye_tex[2]{nullptr, nullptr};
+ComPtr<ID3D12Resource> g_eye_tex[2]{};
 D3D12_RESOURCE_STATES g_eye_state[2]{
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 };
 bool g_eye_state_known[2]{false, false};
+
+ComPtr<ID3D12Resource> g_ui_tex;
+D3D12_RESOURCE_STATES g_ui_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+uint64_t g_ui_last_touch_frame = 0;
+ComPtr<ID3D12Resource> g_mono_tex;
+D3D12_RESOURCE_STATES g_mono_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+std::atomic<ID3D12Resource*> g_eye_ptr[2]{nullptr, nullptr};
+std::atomic<D3D12_RESOURCE_STATES> g_eye_state_a[2]{
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+};
+std::atomic<bool> g_eye_state_known_a[2]{false, false};
+std::atomic<ID3D12Resource*> g_ui_ptr{nullptr};
+std::atomic<D3D12_RESOURCE_STATES> g_ui_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+std::atomic<uint64_t> g_ui_touch_a{0};
+std::atomic<ID3D12Resource*> g_mono_ptr{nullptr};
+std::atomic<D3D12_RESOURCE_STATES> g_mono_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+std::atomic<bool> g_all_tracked{false};
+
+struct ReacquireCand {
+    ComPtr<ID3D12Resource> res;
+    D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    uint32_t width{0};
+    uint32_t height{0};
+    DXGI_FORMAT fmt{DXGI_FORMAT_UNKNOWN};
+};
+bool g_reacquire_ui = false;
+uint64_t g_reacquire_start_frame = 0;
+ReacquireCand g_reacquire_cands[8]{};
+size_t g_reacquire_count = 0;
+
+inline void refresh_all_tracked() noexcept {
+    const bool ready =
+        g_eye_ptr[0].load(std::memory_order_relaxed) != nullptr &&
+        g_eye_ptr[1].load(std::memory_order_relaxed) != nullptr &&
+        g_ui_ptr.load(std::memory_order_relaxed) != nullptr &&
+        g_mono_ptr.load(std::memory_order_relaxed) != nullptr;
+    g_all_tracked.store(ready, std::memory_order_release);
+}
+
+DXGI_FORMAT unorm_view_format(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    default:
+        return fmt;
+    }
+}
+
+struct UiBlendPass {
+    ComPtr<ID3D12RootSignature> root_sig;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    ComPtr<ID3D12DescriptorHeap> srv_heap;
+    UINT rtv_inc{0};
+    UINT srv_inc{0};
+    ID3D12Resource* rtv_bb[4]{};
+    ID3D12Resource* cached_eye0{nullptr};
+    ID3D12Resource* cached_eye1{nullptr};
+    ID3D12Resource* cached_ui{nullptr};
+    DXGI_FORMAT rtv_fmt{DXGI_FORMAT_UNKNOWN};
+    bool ready{false};
+    bool failed{false};
+
+    void reset() noexcept {
+        pso.Reset();
+        root_sig.Reset();
+        rtv_heap.Reset();
+        srv_heap.Reset();
+        for (auto& p : rtv_bb) p = nullptr;
+        cached_eye0 = nullptr;
+        cached_eye1 = nullptr;
+        cached_ui = nullptr;
+        rtv_fmt = DXGI_FORMAT_UNKNOWN;
+        ready = false;
+        failed = false;
+    }
+
+    bool ensure(ID3D12Device* dev, DXGI_FORMAT bb_fmt) noexcept {
+        const DXGI_FORMAT target_fmt = unorm_view_format(bb_fmt);
+        if (ready && rtv_fmt == target_fmt) {
+            return true;
+        }
+        if (failed && rtv_fmt == target_fmt) {
+            return false;
+        }
+        reset();
+        rtv_fmt = target_fmt;
+
+        static constexpr const char kHlsl[] =
+            "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+            "VSOut vs_main(uint id : SV_VertexID) {\n"
+            "    VSOut o;\n"
+            "    float2 uv = float2((id << 1) & 2, id & 2);\n"
+            "    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+            "    o.uv = uv;\n"
+            "    return o;\n"
+            "}\n"
+            "Texture2D<float4> eye_tex : register(t0);\n"
+            "Texture2D<float4> ui_tex  : register(t1);\n"
+            "SamplerState samp_lin : register(s0);\n"
+            "SamplerState samp_pt  : register(s1);\n"
+            "float fxaa_luma(float3 rgb) { return dot(rgb, float3(0.299, 0.587, 0.114)); }\n"
+            "float3 fxaa311(float2 uv, float2 rcp) {\n"
+            "    float3 rgbM = eye_tex.SampleLevel(samp_lin, uv, 0).rgb;\n"
+            "    float lumaM = fxaa_luma(rgbM);\n"
+            "    float lumaN = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2(0.0, -rcp.y), 0).rgb);\n"
+            "    float lumaS = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2(0.0,  rcp.y), 0).rgb);\n"
+            "    float lumaW = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2(-rcp.x, 0.0), 0).rgb);\n"
+            "    float lumaE = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2( rcp.x, 0.0), 0).rgb);\n"
+            "    float rangeMax = max(max(lumaN, lumaS), max(max(lumaW, lumaE), lumaM));\n"
+            "    float rangeMin = min(min(lumaN, lumaS), min(min(lumaW, lumaE), lumaM));\n"
+            "    float range = rangeMax - rangeMin;\n"
+            "    if (range < max(0.0625, rangeMax * 0.125)) return rgbM;\n"
+            "    float lumaNW = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2(-rcp.x, -rcp.y), 0).rgb);\n"
+            "    float lumaNE = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2( rcp.x, -rcp.y), 0).rgb);\n"
+            "    float lumaSW = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2(-rcp.x,  rcp.y), 0).rgb);\n"
+            "    float lumaSE = fxaa_luma(eye_tex.SampleLevel(samp_lin, uv + float2( rcp.x,  rcp.y), 0).rgb);\n"
+            "    float lumaNS = lumaN + lumaS;\n"
+            "    float lumaWE = lumaW + lumaE;\n"
+            "    float subpixRcpRange = 1.0 / range;\n"
+            "    float subpixNSWE = lumaNS + lumaWE;\n"
+            "    float edgeHorz1 = (-2.0 * lumaM) + lumaNS;\n"
+            "    float edgeVert1 = (-2.0 * lumaM) + lumaWE;\n"
+            "    float lumaNESE = lumaNE + lumaSE;\n"
+            "    float lumaNWNE = lumaNW + lumaNE;\n"
+            "    float edgeHorz2 = (-2.0 * lumaE) + lumaNESE;\n"
+            "    float edgeVert2 = (-2.0 * lumaN) + lumaNWNE;\n"
+            "    float lumaNWSW = lumaNW + lumaSW;\n"
+            "    float lumaSWSE = lumaSW + lumaSE;\n"
+            "    float edgeHorz4 = (abs(edgeHorz1) * 2.0) + abs(edgeHorz2);\n"
+            "    float edgeVert4 = (abs(edgeVert1) * 2.0) + abs(edgeVert2);\n"
+            "    float edgeHorz3 = (-2.0 * lumaW) + lumaNWSW;\n"
+            "    float edgeVert3 = (-2.0 * lumaS) + lumaSWSE;\n"
+            "    float edgeHorz = abs(edgeHorz3) + edgeHorz4;\n"
+            "    float edgeVert = abs(edgeVert3) + edgeVert4;\n"
+            "    float subpixNWSWNESE = lumaNWSW + lumaNESE;\n"
+            "    float lengthSign = rcp.x;\n"
+            "    bool horzSpan = edgeHorz >= edgeVert;\n"
+            "    float subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;\n"
+            "    if (!horzSpan) lumaN = lumaW;\n"
+            "    if (!horzSpan) lumaS = lumaE;\n"
+            "    if (horzSpan) lengthSign = rcp.y;\n"
+            "    float subpixB = (subpixA * (1.0 / 12.0)) - lumaM;\n"
+            "    float gradientN = lumaN - lumaM;\n"
+            "    float gradientS = lumaS - lumaM;\n"
+            "    float lumaNN = lumaN + lumaM;\n"
+            "    float lumaSS = lumaS + lumaM;\n"
+            "    bool pairN = abs(gradientN) >= abs(gradientS);\n"
+            "    float gradient = max(abs(gradientN), abs(gradientS));\n"
+            "    if (pairN) lengthSign = -lengthSign;\n"
+            "    float subpixC = saturate(abs(subpixB) * subpixRcpRange);\n"
+            "    float2 posB = uv;\n"
+            "    float2 offNP = horzSpan ? float2(rcp.x, 0.0) : float2(0.0, rcp.y);\n"
+            "    if (!horzSpan) posB.x += lengthSign * 0.5;\n"
+            "    if ( horzSpan) posB.y += lengthSign * 0.5;\n"
+            "    float2 posN = posB - offNP;\n"
+            "    float2 posP = posB + offNP;\n"
+            "    float subpixD = ((-2.0) * subpixC) + 3.0;\n"
+            "    float lumaEndN = fxaa_luma(eye_tex.SampleLevel(samp_lin, posN, 0).rgb);\n"
+            "    float subpixE = subpixC * subpixC;\n"
+            "    float lumaEndP = fxaa_luma(eye_tex.SampleLevel(samp_lin, posP, 0).rgb);\n"
+            "    if (!pairN) lumaNN = lumaSS;\n"
+            "    float gradientScaled = gradient * 0.25;\n"
+            "    float lumaMM = lumaM - lumaNN * 0.5;\n"
+            "    float subpixF = subpixD * subpixE;\n"
+            "    bool lumaMLTZero = lumaMM < 0.0;\n"
+            "    lumaEndN -= lumaNN * 0.5;\n"
+            "    lumaEndP -= lumaNN * 0.5;\n"
+            "    bool doneN = abs(lumaEndN) >= gradientScaled;\n"
+            "    bool doneP = abs(lumaEndP) >= gradientScaled;\n"
+            "    if (!doneN) posN -= offNP * 1.5;\n"
+            "    bool doneNP = (!doneN) || (!doneP);\n"
+            "    if (!doneP) posP += offNP * 1.5;\n"
+            "    static const float kSteps[10] = { 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0 };\n"
+            "    [unroll] for (int s = 0; s < 10; ++s) {\n"
+            "        if (!doneNP) break;\n"
+            "        if (!doneN) lumaEndN = fxaa_luma(eye_tex.SampleLevel(samp_lin, posN, 0).rgb) - lumaNN * 0.5;\n"
+            "        if (!doneP) lumaEndP = fxaa_luma(eye_tex.SampleLevel(samp_lin, posP, 0).rgb) - lumaNN * 0.5;\n"
+            "        doneN = abs(lumaEndN) >= gradientScaled;\n"
+            "        doneP = abs(lumaEndP) >= gradientScaled;\n"
+            "        if (!doneN) posN -= offNP * kSteps[s];\n"
+            "        doneNP = (!doneN) || (!doneP);\n"
+            "        if (!doneP) posP += offNP * kSteps[s];\n"
+            "    }\n"
+            "    float dstN = horzSpan ? (uv.x - posN.x) : (uv.y - posN.y);\n"
+            "    float dstP = horzSpan ? (posP.x - uv.x) : (posP.y - uv.y);\n"
+            "    bool goodSpanN = (lumaEndN < 0.0) != lumaMLTZero;\n"
+            "    float spanLength = dstP + dstN;\n"
+            "    bool goodSpanP = (lumaEndP < 0.0) != lumaMLTZero;\n"
+            "    float spanLengthRcp = 1.0 / max(spanLength, 1e-6);\n"
+            "    bool directionN = dstN < dstP;\n"
+            "    float dst = min(dstN, dstP);\n"
+            "    bool goodSpan = directionN ? goodSpanN : goodSpanP;\n"
+            "    float subpixG = subpixF * subpixF;\n"
+            "    float pixelOffset = (dst * (-spanLengthRcp)) + 0.5;\n"
+            "    float subpixH = subpixG * 0.75;\n"
+            "    float pixelOffsetGood = goodSpan ? pixelOffset : 0.0;\n"
+            "    float pixelOffsetSubpix = max(pixelOffsetGood, subpixH);\n"
+            "    float2 posM = uv;\n"
+            "    if (!horzSpan) posM.x += pixelOffsetSubpix * lengthSign;\n"
+            "    if ( horzSpan) posM.y += pixelOffsetSubpix * lengthSign;\n"
+            "    return eye_tex.SampleLevel(samp_lin, posM, 0).rgb;\n"
+            "}\n"
+            "float4 ps_main(VSOut i) : SV_Target {\n"
+            "    uint w = 1, h = 1;\n"
+            "    eye_tex.GetDimensions(w, h);\n"
+            "    float3 aa_rgb = fxaa311(i.uv, float2(1.0 / max(w, 1u), 1.0 / max(h, 1u)));\n"
+            "    float4 u = ui_tex.SampleLevel(samp_pt, i.uv, 0);\n"
+            "    return float4(aa_rgb * (1.0 - u.a) + u.rgb, 1.0);\n"
+            "}\n";
+
+        ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
+        HRESULT hr = D3DCompile(kHlsl, sizeof(kHlsl) - 1, "ui_blend.hlsl", nullptr, nullptr,
+                                "vs_main", "vs_5_0", 0, 0, &vs_blob, &err_blob);
+        if (FAILED(hr)) {
+            Logger::instance().write("[flat3d-sm2] ui-blend: D3DCompile VS failed hr=0x%08x msg=%s",
+                                     static_cast<unsigned>(hr),
+                                     err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+            failed = true;
+            return false;
+        }
+        hr = D3DCompile(kHlsl, sizeof(kHlsl) - 1, "ui_blend.hlsl", nullptr, nullptr,
+                        "ps_main", "ps_5_0", 0, 0, &ps_blob, &err_blob);
+        if (FAILED(hr)) {
+            Logger::instance().write("[flat3d-sm2] ui-blend: D3DCompile PS failed hr=0x%08x msg=%s",
+                                     static_cast<unsigned>(hr),
+                                     err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+            failed = true;
+            return false;
+        }
+
+        D3D12_DESCRIPTOR_RANGE range{};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = 2;
+        range.BaseShaderRegister = 0;
+        range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER param{};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &range;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC samps[2]{};
+        samps[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        samps[0].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[0].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samps[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        samps[0].MaxLOD = D3D12_FLOAT32_MAX;
+        samps[0].ShaderRegister = 0;
+        samps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        samps[1] = samps[0];
+        samps[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        samps[1].ShaderRegister = 1;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters = 1;
+        rsd.pParameters = &param;
+        rsd.NumStaticSamplers = 2;
+        rsd.pStaticSamplers = samps;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        ComPtr<ID3DBlob> sig_blob, sig_err;
+        hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig_blob, &sig_err);
+        if (FAILED(hr)) {
+            Logger::instance().write("[flat3d-sm2] ui-blend: SerializeRootSignature failed hr=0x%08x",
+                                     static_cast<unsigned>(hr));
+            failed = true;
+            return false;
+        }
+        hr = dev->CreateRootSignature(0, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
+                                      IID_PPV_ARGS(&root_sig));
+        if (FAILED(hr)) {
+            Logger::instance().write("[flat3d-sm2] ui-blend: CreateRootSignature failed hr=0x%08x",
+                                     static_cast<unsigned>(hr));
+            failed = true;
+            return false;
+        }
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = root_sig.Get();
+        pd.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        pd.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = target_fmt;
+        pd.SampleDesc.Count = 1;
+
+        hr = dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+        if (FAILED(hr)) {
+            Logger::instance().write("[flat3d-sm2] ui-blend: CreateGraphicsPipelineState failed hr=0x%08x fmt=%u",
+                                     static_cast<unsigned>(hr), static_cast<unsigned>(target_fmt));
+            failed = true;
+            return false;
+        }
+
+        D3D12_DESCRIPTOR_HEAP_DESC rtv_hd{};
+        rtv_hd.NumDescriptors = 4;
+        rtv_hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        if (FAILED(dev->CreateDescriptorHeap(&rtv_hd, IID_PPV_ARGS(&rtv_heap)))) {
+            failed = true;
+            return false;
+        }
+        rtv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+        D3D12_DESCRIPTOR_HEAP_DESC srv_hd{};
+        srv_hd.NumDescriptors = 4;
+        srv_hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srv_hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(dev->CreateDescriptorHeap(&srv_hd, IID_PPV_ARGS(&srv_heap)))) {
+            failed = true;
+            return false;
+        }
+        srv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ready = true;
+        Logger::instance().write("[flat3d-sm2] ui-blend + FXAA 3.11 pipeline ready fmt=%u",
+                                 static_cast<unsigned>(target_fmt));
+        return true;
+    }
+} g_ui_blend;
 
 // 4-slot D3D12 command list ring (adapted from AndrewGaspar/threshold gpu.cpp, MIT).
 struct CommandRing {
@@ -310,14 +747,125 @@ void STDMETHODCALLTYPE hk_resource_barrier(
     UINT count,
     const D3D12_RESOURCE_BARRIER* barriers) noexcept {
     if (g_active.load(std::memory_order_relaxed) && barriers) {
-        if (TryAcquireSRWLockExclusive(&g_gpu_lock)) {
+        if (g_all_tracked.load(std::memory_order_acquire)) {
+            ID3D12Resource* const e0 = g_eye_ptr[0].load(std::memory_order_relaxed);
+            ID3D12Resource* const e1 = g_eye_ptr[1].load(std::memory_order_relaxed);
+            ID3D12Resource* const ui = g_ui_ptr.load(std::memory_order_relaxed);
+            ID3D12Resource* const mo = g_mono_ptr.load(std::memory_order_relaxed);
+            for (UINT i = 0; i < count; ++i) {
+                if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                    const auto& t = barriers[i].Transition;
+                    if (t.pResource == e0) {
+                        g_eye_state_a[0].store(t.StateAfter, std::memory_order_relaxed);
+                        g_eye_state_known_a[0].store(true, std::memory_order_relaxed);
+                    } else if (t.pResource == e1) {
+                        g_eye_state_a[1].store(t.StateAfter, std::memory_order_relaxed);
+                        g_eye_state_known_a[1].store(true, std::memory_order_relaxed);
+                    } else if (t.pResource == ui) {
+                        g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                        g_ui_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                    } else if (t.pResource == mo) {
+                        g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                    }
+                }
+            }
+        } else if (TryAcquireSRWLockExclusive(&g_gpu_lock)) {
             for (UINT i = 0; i < count; ++i) {
                 if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                     const auto& t = barriers[i].Transition;
                     for (unsigned eye = 0; eye < 2; ++eye) {
-                        if (g_eye_tex[eye] && t.pResource == g_eye_tex[eye]) {
+                        if (g_eye_tex[eye] && t.pResource == g_eye_tex[eye].Get()) {
                             g_eye_state[eye] = t.StateAfter;
                             g_eye_state_known[eye] = true;
+                            g_eye_state_a[eye].store(t.StateAfter, std::memory_order_relaxed);
+                            g_eye_state_known_a[eye].store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    if (t.pResource &&
+                        t.pResource != g_eye_tex[0].Get() &&
+                        t.pResource != g_eye_tex[1].Get()) {
+                        if (g_ui_tex && t.pResource == g_ui_tex.Get()) {
+                            g_ui_state = t.StateAfter;
+                            g_ui_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
+                            g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                            g_ui_touch_a.store(g_ui_last_touch_frame, std::memory_order_relaxed);
+                        } else if (g_mono_tex && t.pResource == g_mono_tex.Get()) {
+                            g_mono_state = t.StateAfter;
+                            g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                        } else if (g_reacquire_ui) {
+                            bool known = false;
+                            for (size_t k = 0; k < g_reacquire_count; ++k) {
+                                if (g_reacquire_cands[k].res.Get() == t.pResource) {
+                                    g_reacquire_cands[k].state = t.StateAfter;
+                                    known = true;
+                                    break;
+                                }
+                            }
+                            if (!known &&
+                                t.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                                (t.StateAfter & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ |
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE)) != 0) {
+                                const D3D12_RESOURCE_DESC d = t.pResource->GetDesc();
+                                const bool rgba_like =
+                                    d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                    d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                    d.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+                                if (rgba_like &&
+                                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                    d.Width == g_cfg.eye_width &&
+                                    d.Height == g_cfg.eye_height &&
+                                    g_reacquire_count < 8) {
+                                    g_reacquire_cands[g_reacquire_count].res = t.pResource;
+                                    g_reacquire_cands[g_reacquire_count].state = t.StateAfter;
+                                    g_reacquire_cands[g_reacquire_count].width = static_cast<uint32_t>(d.Width);
+                                    g_reacquire_cands[g_reacquire_count].height = static_cast<uint32_t>(d.Height);
+                                    g_reacquire_cands[g_reacquire_count].fmt = d.Format;
+                                    ++g_reacquire_count;
+                                }
+                            }
+                        } else if ((!g_ui_tex || !g_mono_tex) &&
+                                   t.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                                   (t.StateAfter & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ |
+                                                    D3D12_RESOURCE_STATE_COPY_SOURCE)) != 0) {
+                            const D3D12_RESOURCE_DESC d = t.pResource->GetDesc();
+                            const bool rgba_like =
+                                d.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                d.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+                            if (rgba_like &&
+                                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                d.Width == g_cfg.eye_width &&
+                                d.Height == g_cfg.eye_height) {
+                                if (!g_ui_tex) {
+                                    g_ui_tex = t.pResource;
+                                    g_ui_state = t.StateAfter;
+                                    g_ui_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
+                                    g_ui_ptr.store(t.pResource, std::memory_order_relaxed);
+                                    g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                                    g_ui_touch_a.store(g_ui_last_touch_frame, std::memory_order_relaxed);
+                                    refresh_all_tracked();
+                                    Logger::instance().write(
+                                        "[flat3d-sm2] registered Coherent UI overlay res=%p %llux%u fmt=%u",
+                                        t.pResource,
+                                        static_cast<unsigned long long>(d.Width),
+                                        static_cast<unsigned>(d.Height),
+                                        static_cast<unsigned>(d.Format));
+                                } else if (!g_mono_tex) {
+                                    g_mono_tex = t.pResource;
+                                    g_mono_state = t.StateAfter;
+                                    g_mono_ptr.store(t.pResource, std::memory_order_relaxed);
+                                    g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                                    refresh_all_tracked();
+                                    Logger::instance().write(
+                                        "[flat3d-sm2] registered 2D mono frame res=%p %llux%u fmt=%u",
+                                        t.pResource,
+                                        static_cast<unsigned long long>(d.Width),
+                                        static_cast<unsigned>(d.Height),
+                                        static_cast<unsigned>(d.Format));
+                                }
+                            }
                         }
                     }
                 }
@@ -332,7 +880,8 @@ void STDMETHODCALLTYPE hk_execute_command_lists(
     ID3D12CommandQueue* queue,
     UINT count,
     ID3D12CommandList* const* lists) noexcept {
-    if (g_active.load(std::memory_order_relaxed) && queue &&
+    if (!g_queue_captured.load(std::memory_order_acquire) &&
+        g_active.load(std::memory_order_relaxed) && queue &&
         queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         AcquireSRWLockExclusive(&g_gpu_lock);
         if (!g_direct_queue) {
@@ -353,6 +902,7 @@ void STDMETHODCALLTYPE hk_execute_command_lists(
                 if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&dev)))) {
                     g_device = dev.Get();
                 }
+                g_queue_captured.store(true, std::memory_order_release);
             }
         }
         ReleaseSRWLockExclusive(&g_gpu_lock);
@@ -361,30 +911,252 @@ void STDMETHODCALLTYPE hk_execute_command_lists(
 }
 
 HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, UINT flags) noexcept {
-    if (!g_active.load(std::memory_order_acquire) || !swap) {
+    static thread_local bool t_in_present = false;
+    if (t_in_present || !g_active.load(std::memory_order_acquire) || !swap) {
         return g_orig_present(swap, sync_interval, flags);
     }
+    struct PresentScope {
+        bool& flag;
+        ~PresentScope() noexcept { flag = false; }
+    } scope{(t_in_present = true, t_in_present)};
 
     attach_window_spoof(swap);
 
+    const bool toggle_down = (GetAsyncKeyState(VK_F8) < 0) || is_gamepad_2d_combo_down();
+    const bool prev_toggle = g_prev_toggle_down.exchange(toggle_down, std::memory_order_relaxed);
+    if (toggle_down && !prev_toggle) {
+        const bool next_force = !g_force_2d.load(std::memory_order_relaxed);
+        g_force_2d.store(next_force, std::memory_order_release);
+        Logger::instance().write("[flat3d-sm2] hotkey: F8/Back+LB -> %s",
+                                 next_force ? "force-2D" : "auto");
+    }
+
+    const bool menu_2d =
+        g_force_2d.load(std::memory_order_acquire) ||
+        g_auto_2d_mode.load(std::memory_order_acquire);
     ComPtr<IDXGISwapChain3> swap3;
     if (SUCCEEDED(swap->QueryInterface(IID_PPV_ARGS(&swap3))) &&
-        g_latest_pair_frame.load(std::memory_order_acquire) > 0) {
+        (menu_2d || g_latest_pair_frame.load(std::memory_order_acquire) > 0)) {
+        ID3D12CommandQueue* queue = nullptr;
+        ID3D12Device* dev = nullptr;
+        ComPtr<ID3D12Resource> eye0;
+        ComPtr<ID3D12Resource> eye1;
+        ComPtr<ID3D12Resource> ui_tex;
+        ComPtr<ID3D12Resource> mono_tex;
+        D3D12_RESOURCE_STATES st_l = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_STATES st_r = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_STATES st_ui = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_STATES st_mono = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
         AcquireSRWLockExclusive(&g_gpu_lock);
-        if (g_direct_queue && g_device && g_eye_tex[0] && g_eye_tex[1]) {
+        const uint64_t cur_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
+        const uint64_t last_touch = g_all_tracked.load(std::memory_order_relaxed)
+            ? g_ui_touch_a.load(std::memory_order_relaxed)
+            : g_ui_last_touch_frame;
+        if (g_ui_tex && cur_frame > last_touch + 30) {
+            g_ui_tex.Reset();
+            g_ui_last_touch_frame = 0;
+            g_ui_ptr.store(nullptr, std::memory_order_relaxed);
+            g_ui_touch_a.store(0, std::memory_order_relaxed);
+            g_reacquire_ui = true;
+            g_reacquire_start_frame = cur_frame;
+            g_reacquire_count = 0;
+            for (auto& c : g_reacquire_cands) c.res.Reset();
+            refresh_all_tracked();
+            Logger::instance().write("[flat3d-sm2] stale Coherent UI overlay reset; re-acquiring");
+        }
+        bool do_reacquire_scan = false;
+        ReacquireCand snap_cands[8]{};
+        size_t snap_count = 0;
+        if (g_reacquire_ui && cur_frame >= g_reacquire_start_frame + 5 && g_reacquire_count > 0) {
+            do_reacquire_scan = true;
+            snap_count = g_reacquire_count;
+            for (size_t k = 0; k < snap_count; ++k) {
+                snap_cands[k] = g_reacquire_cands[k];
+            }
+        }
+        queue = g_direct_queue;
+        dev = g_device;
+        eye0 = g_eye_tex[0];
+        eye1 = g_eye_tex[1];
+        ui_tex = g_ui_tex;
+        mono_tex = g_mono_tex;
+        if (g_all_tracked.load(std::memory_order_relaxed)) {
+            if (g_eye_state_known_a[0].load(std::memory_order_relaxed)) st_l = g_eye_state_a[0].load(std::memory_order_relaxed);
+            if (g_eye_state_known_a[1].load(std::memory_order_relaxed)) st_r = g_eye_state_a[1].load(std::memory_order_relaxed);
+            st_ui = g_ui_state_a.load(std::memory_order_relaxed);
+            st_mono = g_mono_state_a.load(std::memory_order_relaxed);
+        } else {
+            if (g_eye_state_known[0]) st_l = g_eye_state[0];
+            if (g_eye_state_known[1]) st_r = g_eye_state[1];
+            st_ui = g_ui_state;
+            st_mono = g_mono_state;
+        }
+        ReleaseSRWLockExclusive(&g_gpu_lock);
+
+        if (queue && dev && (menu_2d || (eye0 && eye1))) {
             ComPtr<ID3D12Device> swap_dev;
-            if (SUCCEEDED(swap3->GetDevice(IID_PPV_ARGS(&swap_dev))) && swap_dev.Get() == g_device) {
+            if (SUCCEEDED(swap3->GetDevice(IID_PPV_ARGS(&swap_dev))) && swap_dev.Get() == dev) {
                 if (!g_ring.ready) {
-                    g_ring.init(g_device);
+                    g_ring.init(dev);
+                }
+                if (g_ring.ready && do_reacquire_scan) {
+                    ID3D12Resource* winner = nullptr;
+                    D3D12_RESOURCE_STATES winner_st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    uint32_t win_a0 = 0, win_nb = 0;
+                    for (size_t k = 0; k < snap_count; ++k) {
+                        if (!snap_cands[k].res) continue;
+                        const D3D12_RESOURCE_DESC desc = snap_cands[k].res->GetDesc();
+                        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+                        UINT64 total_bytes = 0;
+                        dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total_bytes);
+                        if (total_bytes == 0) continue;
+                        D3D12_HEAP_PROPERTIES hp{};
+                        hp.Type = D3D12_HEAP_TYPE_READBACK;
+                        D3D12_RESOURCE_DESC rb_desc{};
+                        rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        rb_desc.Width = total_bytes;
+                        rb_desc.Height = 1;
+                        rb_desc.DepthOrArraySize = 1;
+                        rb_desc.MipLevels = 1;
+                        rb_desc.SampleDesc.Count = 1;
+                        rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        ComPtr<ID3D12Resource> rb;
+                        if (FAILED(dev->CreateCommittedResource(
+                                &hp, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) {
+                            continue;
+                        }
+                        if (auto* cl = g_ring.begin()) {
+                            emit_transition(cl, snap_cands[k].res.Get(), snap_cands[k].state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            D3D12_TEXTURE_COPY_LOCATION d{}, s{};
+                            d.pResource = rb.Get();
+                            d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                            d.PlacedFootprint = fp;
+                            s.pResource = snap_cands[k].res.Get();
+                            s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            s.SubresourceIndex = 0;
+                            cl->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+                            emit_transition(cl, snap_cands[k].res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, snap_cands[k].state);
+                            g_ring.submit(queue);
+                            g_ring.wait(g_ring.next_fence);
+                            void* mapped = nullptr;
+                            D3D12_RANGE rng{0, static_cast<SIZE_T>(total_bytes)};
+                            if (SUCCEEDED(rb->Map(0, &rng, &mapped)) && mapped) {
+                                const auto* px_base = static_cast<const uint8_t*>(mapped) + fp.Offset;
+                                uint32_t a0 = 0, nb = 0;
+                                for (uint32_t y = 0; y < snap_cands[k].height; y += 8) {
+                                    const auto* row = px_base + static_cast<size_t>(y) * fp.Footprint.RowPitch;
+                                    for (uint32_t x = 0; x < snap_cands[k].width; x += 8) {
+                                        const uint8_t r = row[x * 4 + 0];
+                                        const uint8_t g = row[x * 4 + 1];
+                                        const uint8_t b = row[x * 4 + 2];
+                                        const uint8_t a = row[x * 4 + 3];
+                                        if (a == 0) ++a0;
+                                        if (r || g || b) ++nb;
+                                    }
+                                }
+                                D3D12_RANGE written{0, 0};
+                                rb->Unmap(0, &written);
+                                if (a0 > 0 && nb > 10) {
+                                    winner = snap_cands[k].res.Get();
+                                    winner_st = snap_cands[k].state;
+                                    win_a0 = a0;
+                                    win_nb = nb;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    AcquireSRWLockExclusive(&g_gpu_lock);
+                    if (winner) {
+                        g_ui_tex = winner;
+                        g_ui_state = winner_st;
+                        g_ui_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
+                        g_ui_ptr.store(winner, std::memory_order_relaxed);
+                        g_ui_state_a.store(winner_st, std::memory_order_relaxed);
+                        g_ui_touch_a.store(g_ui_last_touch_frame, std::memory_order_relaxed);
+                        g_reacquire_ui = false;
+                        g_reacquire_count = 0;
+                        for (auto& c : g_reacquire_cands) c.res.Reset();
+                        refresh_all_tracked();
+                        ui_tex = g_ui_tex;
+                        st_ui = winner_st;
+                        Logger::instance().write(
+                            "[flat3d-sm2] re-acquired Coherent UI overlay res=%p (a0=%u nonblack=%u)",
+                            winner, win_a0, win_nb);
+                    } else {
+                        g_reacquire_start_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
+                        g_reacquire_count = 0;
+                        for (auto& c : g_reacquire_cands) c.res.Reset();
+                    }
+                    ReleaseSRWLockExclusive(&g_gpu_lock);
                 }
                 const UINT bb_idx = swap3->GetCurrentBackBufferIndex();
                 ComPtr<ID3D12Resource> backbuffer;
                 if (g_ring.ready && SUCCEEDED(swap3->GetBuffer(bb_idx, IID_PPV_ARGS(&backbuffer)))) {
                     const D3D12_RESOURCE_DESC bb_desc = backbuffer->GetDesc();
-                    const D3D12_RESOURCE_DESC l_desc = g_eye_tex[0]->GetDesc();
-                    const D3D12_RESOURCE_DESC r_desc = g_eye_tex[1]->GetDesc();
-
                     const UINT half_w = static_cast<UINT>(bb_desc.Width / 2);
+
+                    if (menu_2d && mono_tex && bb_desc.Width >= 2 * half_w && half_w > 0 && bb_desc.Height > 0) {
+                        const D3D12_RESOURCE_DESC m_desc = mono_tex->GetDesc();
+                        const UINT copy_w = std::min<UINT>(half_w, static_cast<UINT>(m_desc.Width));
+                        const UINT copy_h = std::min<UINT>(static_cast<UINT>(bb_desc.Height), m_desc.Height);
+                        if (copy_w > 0 && copy_h > 0) {
+                            if (auto* cl = g_ring.begin()) {
+                                emit_transition(cl, mono_tex.Get(), st_mono, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                                copy_region(cl, backbuffer.Get(), 0, 0, mono_tex.Get(), copy_w, copy_h);
+                                copy_region(cl, backbuffer.Get(), half_w, 0, mono_tex.Get(), copy_w, copy_h);
+                                emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                                emit_transition(cl, mono_tex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, st_mono);
+                                g_ring.submit(queue);
+                            }
+                        }
+                    } else if (menu_2d && bb_desc.Width >= 2 * half_w && half_w > 0 && bb_desc.Height > 0 &&
+                        ensure_menu_copy_tex(dev, half_w, static_cast<UINT>(bb_desc.Height), bb_desc.Format)) {
+                        static uint64_t g_last_menu_frame = UINT64_MAX;
+                        static UINT g_last_menu_bb_idx = UINT32_MAX;
+                        static uint32_t g_menu_dup_skips = 0;
+                        static uint32_t g_menu_blit_logs = 0;
+                        const uint64_t cur_frame = g_latest_pair_frame.load(std::memory_order_acquire);
+                        if (cur_frame > 0 && cur_frame == g_last_menu_frame && bb_idx == g_last_menu_bb_idx) {
+                            if (g_menu_dup_skips < 5) {
+                                ++g_menu_dup_skips;
+                                Logger::instance().write(
+                                    "[flat3d-sm2] menu_2d: skipped duplicate Present frame=%llu bb=%u",
+                                    static_cast<unsigned long long>(cur_frame),
+                                    bb_idx);
+                            }
+                        } else if (auto* cl = g_ring.begin()) {
+                            g_last_menu_frame = cur_frame;
+                            g_last_menu_bb_idx = bb_idx;
+                            const UINT src_x = (static_cast<UINT>(bb_desc.Width) - half_w) / 2;
+                            const UINT h = static_cast<UINT>(bb_desc.Height);
+                            if (g_menu_blit_logs < 5) {
+                                ++g_menu_blit_logs;
+                                Logger::instance().write(
+                                    "[flat3d-sm2] menu_2d: blit frame=%llu bb=%u src_x=%u swap=%p",
+                                    static_cast<unsigned long long>(cur_frame),
+                                    bb_idx,
+                                    src_x,
+                                    swap);
+                            }
+                            emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            copy_subrect(cl, g_menu_copy_tex.Get(), 0, 0, backbuffer.Get(), src_x, 0, half_w, h);
+                            emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                            emit_transition(cl, g_menu_copy_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            copy_region(cl, backbuffer.Get(), 0, 0, g_menu_copy_tex.Get(), half_w, h);
+                            copy_region(cl, backbuffer.Get(), half_w, 0, g_menu_copy_tex.Get(), half_w, h);
+                            emit_transition(cl, g_menu_copy_tex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                            emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                            g_ring.submit(queue);
+                            g_ring.wait(g_ring.next_fence);
+                        }
+                    } else if (!menu_2d && eye0 && eye1) {
+                    const D3D12_RESOURCE_DESC l_desc = eye0->GetDesc();
+                    const D3D12_RESOURCE_DESC r_desc = eye1->GetDesc();
+
                     const UINT copy_w = std::min<UINT>({
                         half_w,
                         static_cast<UINT>(l_desc.Width),
@@ -397,48 +1169,169 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                     });
 
                     if (copy_w > 0 && copy_h > 0 && bb_desc.Width >= 2 * copy_w) {
-                        if (auto* cl = g_ring.begin()) {
-                            const D3D12_RESOURCE_STATES st_l =
-                                g_eye_state_known[0] ? g_eye_state[0] : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                            const D3D12_RESOURCE_STATES st_r =
-                                g_eye_state_known[1] ? g_eye_state[1] : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                        if (ui_tex && g_ui_blend.ensure(dev, bb_desc.Format)) {
+                            if (auto* cl = g_ring.begin()) {
+                                const UINT rtv_slot = bb_idx % 4;
+                                D3D12_CPU_DESCRIPTOR_HANDLE rtv_cpu =
+                                    g_ui_blend.rtv_heap->GetCPUDescriptorHandleForHeapStart();
+                                rtv_cpu.ptr += static_cast<SIZE_T>(rtv_slot) * g_ui_blend.rtv_inc;
+                                if (g_ui_blend.rtv_bb[rtv_slot] != backbuffer.Get()) {
+                                    D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+                                    rtvd.Format = unorm_view_format(bb_desc.Format);
+                                    rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                                    dev->CreateRenderTargetView(backbuffer.Get(), &rtvd, rtv_cpu);
+                                    g_ui_blend.rtv_bb[rtv_slot] = backbuffer.Get();
+                                }
 
-                            emit_transition(cl, g_eye_tex[0], st_l, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                            emit_transition(cl, g_eye_tex[1], st_r, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                if (g_ui_blend.cached_eye0 != eye0.Get() ||
+                                    g_ui_blend.cached_eye1 != eye1.Get() ||
+                                    g_ui_blend.cached_ui != ui_tex.Get()) {
+                                    const D3D12_RESOURCE_DESC ui_desc = ui_tex->GetDesc();
+                                    auto make_srv = [&](UINT slot, ID3D12Resource* res, DXGI_FORMAT fmt) {
+                                        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+                                        srvd.Format = unorm_view_format(fmt);
+                                        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                                        srvd.Texture2D.MipLevels = 1;
+                                        D3D12_CPU_DESCRIPTOR_HANDLE h =
+                                            g_ui_blend.srv_heap->GetCPUDescriptorHandleForHeapStart();
+                                        h.ptr += static_cast<SIZE_T>(slot) * g_ui_blend.srv_inc;
+                                        dev->CreateShaderResourceView(res, &srvd, h);
+                                    };
+                                    make_srv(0, eye0.Get(), l_desc.Format);
+                                    make_srv(1, ui_tex.Get(), ui_desc.Format);
+                                    make_srv(2, eye1.Get(), r_desc.Format);
+                                    make_srv(3, ui_tex.Get(), ui_desc.Format);
+                                    g_ui_blend.cached_eye0 = eye0.Get();
+                                    g_ui_blend.cached_eye1 = eye1.Get();
+                                    g_ui_blend.cached_ui = ui_tex.Get();
+                                }
+
+                                emit_transition(cl, eye0.Get(), st_l, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                                emit_transition(cl, eye1.Get(), st_r, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                                emit_transition(cl, ui_tex.Get(), st_ui, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                                emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+                                ID3D12DescriptorHeap* heaps[] = {g_ui_blend.srv_heap.Get()};
+                                cl->SetDescriptorHeaps(1, heaps);
+                                cl->SetGraphicsRootSignature(g_ui_blend.root_sig.Get());
+                                cl->SetPipelineState(g_ui_blend.pso.Get());
+                                cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                cl->OMSetRenderTargets(1, &rtv_cpu, FALSE, nullptr);
+
+                                const D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu =
+                                    g_ui_blend.srv_heap->GetGPUDescriptorHandleForHeapStart();
+
+                                // Left eye [0..copy_w) with Coherent UI alpha-blended at 0 px disparity
+                                D3D12_VIEWPORT vp_l{0.0f, 0.0f, static_cast<float>(copy_w), static_cast<float>(copy_h), 0.0f, 1.0f};
+                                D3D12_RECT sc_l{0, 0, static_cast<LONG>(copy_w), static_cast<LONG>(copy_h)};
+                                cl->RSSetViewports(1, &vp_l);
+                                cl->RSSetScissorRects(1, &sc_l);
+                                cl->SetGraphicsRootDescriptorTable(0, srv_gpu);
+                                cl->DrawInstanced(3, 1, 0, 0);
+
+                                // Right eye [half_w..half_w+copy_w) with Coherent UI alpha-blended at 0 px disparity
+                                D3D12_VIEWPORT vp_r{static_cast<float>(half_w), 0.0f, static_cast<float>(copy_w), static_cast<float>(copy_h), 0.0f, 1.0f};
+                                D3D12_RECT sc_r{static_cast<LONG>(half_w), 0, static_cast<LONG>(half_w + copy_w), static_cast<LONG>(copy_h)};
+                                cl->RSSetViewports(1, &vp_r);
+                                cl->RSSetScissorRects(1, &sc_r);
+                                D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_r = srv_gpu;
+                                srv_gpu_r.ptr += static_cast<UINT64>(2) * g_ui_blend.srv_inc;
+                                cl->SetGraphicsRootDescriptorTable(0, srv_gpu_r);
+                                cl->DrawInstanced(3, 1, 0, 0);
+
+                                emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                                emit_transition(cl, ui_tex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, st_ui);
+                                emit_transition(cl, eye1.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, st_r);
+                                emit_transition(cl, eye0.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, st_l);
+
+                                g_ring.submit(queue);
+                                const uint64_t comp = g_composited_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+                                if (comp == 1) {
+                                    Logger::instance().write(
+                                        "[flat3d-sm2] compositor: first 3D+UI SBS frame composited bb=%llux%u copy=%ux%u half_w=%u",
+                                        static_cast<unsigned long long>(bb_desc.Width),
+                                        static_cast<unsigned>(bb_desc.Height),
+                                        copy_w,
+                                        copy_h,
+                                        half_w);
+                                }
+                                static LARGE_INTEGER perf_freq{};
+                                static LARGE_INTEGER last_qpc{};
+                                static uint64_t last_comp = 0;
+                                if (perf_freq.QuadPart == 0) {
+                                    QueryPerformanceFrequency(&perf_freq);
+                                    QueryPerformanceCounter(&last_qpc);
+                                } else {
+                                    LARGE_INTEGER now_qpc{};
+                                    QueryPerformanceCounter(&now_qpc);
+                                    const double dt = static_cast<double>(now_qpc.QuadPart - last_qpc.QuadPart) /
+                                                      static_cast<double>(perf_freq.QuadPart);
+                                    if (dt >= 5.0) {
+                                        const double fps = static_cast<double>(comp - last_comp) / dt;
+                                        Logger::instance().write(
+                                            "[flat3d-sm2] perf: fps=%.1f total_frames=%llu",
+                                            fps,
+                                            static_cast<unsigned long long>(comp));
+                                        last_qpc = now_qpc;
+                                        last_comp = comp;
+                                    }
+                                }
+                            }
+                        } else if (auto* cl = g_ring.begin()) {
+                            emit_transition(cl, eye0.Get(), st_l, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            emit_transition(cl, eye1.Get(), st_r, D3D12_RESOURCE_STATE_COPY_SOURCE);
                             emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
 
-                            if (g_cfg.halton_taa &&
-                                g_history.ensure(g_device, copy_w, copy_h, l_desc.Format)) {
-                                for (unsigned i = 0; i < 2; ++i) {
-                                    emit_transition(
-                                        cl, g_history.accum[i].Get(),
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                                    copy_region(cl, g_history.accum[i].Get(), 0, 0, g_eye_tex[i], copy_w, copy_h);
-                                    emit_transition(
-                                        cl, g_history.accum[i].Get(),
-                                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                                    g_history.seeded[i] = true;
-                                }
-                                // Place Left eye into x=[0..half_w) and Right eye into x=[half_w..2*half_w).
-                                copy_region(cl, backbuffer.Get(), 0, 0, g_history.accum[0].Get(), copy_w, copy_h);
-                                copy_region(cl, backbuffer.Get(), half_w, 0, g_history.accum[1].Get(), copy_w, copy_h);
-                            } else {
-                                copy_region(cl, backbuffer.Get(), 0, 0, g_eye_tex[0], copy_w, copy_h);
-                                copy_region(cl, backbuffer.Get(), half_w, 0, g_eye_tex[1], copy_w, copy_h);
-                            }
+                            // Place Left eye into x=[0..half_w) and Right eye into x=[half_w..2*half_w).
+                            copy_region(cl, backbuffer.Get(), 0, 0, eye0.Get(), copy_w, copy_h);
+                            copy_region(cl, backbuffer.Get(), half_w, 0, eye1.Get(), copy_w, copy_h);
 
                             emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-                            emit_transition(cl, g_eye_tex[1], D3D12_RESOURCE_STATE_COPY_SOURCE, st_r);
-                            emit_transition(cl, g_eye_tex[0], D3D12_RESOURCE_STATE_COPY_SOURCE, st_l);
+                            emit_transition(cl, eye1.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, st_r);
+                            emit_transition(cl, eye0.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, st_l);
 
-                            g_ring.submit(g_direct_queue);
-                            g_composited_frames.fetch_add(1, std::memory_order_relaxed);
+                            g_ring.submit(queue);
+                            // Wait for CopyTextureRegion to finish before vkd3d-proton Present so
+                            // Present never races ahead of the SBS blit and displays a flat frame.
+                            g_ring.wait(g_ring.next_fence);
+                            const uint64_t comp = g_composited_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (comp == 1) {
+                                Logger::instance().write(
+                                    "[flat3d-sm2] compositor: first SBS frame composited bb=%llux%u copy=%ux%u half_w=%u",
+                                    static_cast<unsigned long long>(bb_desc.Width),
+                                    static_cast<unsigned>(bb_desc.Height),
+                                    copy_w,
+                                    copy_h,
+                                    half_w);
+                            }
                         }
+                    } else {
+                        static std::atomic<bool> logged_dim{false};
+                        if (!logged_dim.exchange(true, std::memory_order_relaxed)) {
+                            Logger::instance().write(
+                                "[flat3d-sm2] compositor: skip bb=%llux%u l=%llux%u r=%llux%u copy=%ux%u",
+                                static_cast<unsigned long long>(bb_desc.Width),
+                                static_cast<unsigned>(bb_desc.Height),
+                                static_cast<unsigned long long>(l_desc.Width),
+                                static_cast<unsigned>(l_desc.Height),
+                                static_cast<unsigned long long>(r_desc.Width),
+                                static_cast<unsigned>(r_desc.Height),
+                                copy_w,
+                                copy_h);
+                        }
+                    }
                     }
                 }
             }
+        } else {
+            static std::atomic<bool> logged_missing{false};
+            if (!logged_missing.exchange(true, std::memory_order_relaxed)) {
+                Logger::instance().write(
+                    "[flat3d-sm2] compositor: waiting q=%p dev=%p eye0=%p eye1=%p",
+                    queue, dev, eye0.Get(), eye1.Get());
+            }
         }
-        ReleaseSRWLockExclusive(&g_gpu_lock);
     }
 
     return g_orig_present(swap, sync_interval, flags);
@@ -472,13 +1365,25 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ComPtr<ID3D12CommandQueue> probe_q;
-    if (FAILED(probe_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&probe_q)))) {
+    HRESULT hr = probe_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&probe_q));
+    if (FAILED(hr)) {
+        Logger::instance().write("[flat3d-sm2] compositor: CreateCommandQueue failed hr=0x%08x",
+                                 static_cast<unsigned>(hr));
         return false;
     }
     ComPtr<ID3D12CommandAllocator> probe_alloc;
     ComPtr<ID3D12GraphicsCommandList> probe_cl;
-    if (FAILED(probe_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&probe_alloc))) ||
-        FAILED(probe_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, probe_alloc.Get(), nullptr, IID_PPV_ARGS(&probe_cl)))) {
+    hr = probe_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&probe_alloc));
+    if (FAILED(hr)) {
+        Logger::instance().write("[flat3d-sm2] compositor: CreateCommandAllocator failed hr=0x%08x",
+                                 static_cast<unsigned>(hr));
+        return false;
+    }
+    hr = probe_dev->CreateCommandList(
+        0, D3D12_COMMAND_LIST_TYPE_DIRECT, probe_alloc.Get(), nullptr, IID_PPV_ARGS(&probe_cl));
+    if (FAILED(hr)) {
+        Logger::instance().write("[flat3d-sm2] compositor: CreateCommandList failed hr=0x%08x",
+                                 static_cast<unsigned>(hr));
         return false;
     }
     probe_cl->Close();
@@ -496,7 +1401,7 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
     // vkd3d-proton / DXVK DXGI has no composition swapchains; fall back to a hidden 16x16 HWND.
     ComPtr<IDXGISwapChain1> probe_swap;
     HWND dummy_hwnd = nullptr;
-    HRESULT hr = factory->CreateSwapChainForComposition(probe_q.Get(), &sd, nullptr, &probe_swap);
+    hr = factory->CreateSwapChainForComposition(probe_q.Get(), &sd, nullptr, &probe_swap);
     if (FAILED(hr)) {
         const HINSTANCE hinst = GetModuleHandleW(nullptr);
         WNDCLASSEXW wc{sizeof(wc)};
@@ -507,10 +1412,15 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
         dummy_hwnd = CreateWindowExW(
             0, wc.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 16, 16, nullptr, nullptr, hinst, nullptr);
         if (!dummy_hwnd) {
+            Logger::instance().write("[flat3d-sm2] compositor: CreateWindowExW failed err=%lu",
+                                     static_cast<unsigned long>(GetLastError()));
             return false;
         }
+        sd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
         hr = factory->CreateSwapChainForHwnd(probe_q.Get(), dummy_hwnd, &sd, nullptr, nullptr, &probe_swap);
         if (FAILED(hr)) {
+            Logger::instance().write("[flat3d-sm2] compositor: CreateSwapChainForHwnd failed hr=0x%08x",
+                                     static_cast<unsigned>(hr));
             DestroyWindow(dummy_hwnd);
             return false;
         }
@@ -550,16 +1460,23 @@ void SbsCompositor::register_eye_texture(unsigned eye_index, ID3D12Resource* res
         return;
     }
     AcquireSRWLockExclusive(&g_gpu_lock);
-    if (g_eye_tex[eye_index] != resource) {
+    if (g_eye_tex[eye_index].Get() != resource) {
         g_eye_tex[eye_index] = resource;
         g_eye_state_known[eye_index] = false;
+        g_eye_ptr[eye_index].store(resource, std::memory_order_relaxed);
+        g_eye_state_known_a[eye_index].store(false, std::memory_order_relaxed);
         Logger::instance().write("[flat3d-sm2] registered D3D12 eye[%u] resource=%p", eye_index, resource);
+        refresh_all_tracked();
     }
     ReleaseSRWLockExclusive(&g_gpu_lock);
 }
 
 void SbsCompositor::notify_stereo_pair_submitted(uint64_t frame_number) noexcept {
     g_latest_pair_frame.store(frame_number, std::memory_order_release);
+}
+
+void SbsCompositor::set_auto_2d(bool enabled) noexcept {
+    g_auto_2d_mode.store(enabled, std::memory_order_release);
 }
 
 void SbsCompositor::stop() noexcept {
@@ -570,8 +1487,13 @@ void SbsCompositor::stop() noexcept {
     }
     AcquireSRWLockExclusive(&g_gpu_lock);
     g_ring.drain();
-    g_eye_tex[0] = nullptr;
-    g_eye_tex[1] = nullptr;
+    g_ui_blend.reset();
+    g_menu_copy_tex.Reset();
+    g_ui_tex.Reset();
+    g_mono_tex.Reset();
+    for (auto& c : g_reacquire_cands) c.res.Reset();
+    g_eye_tex[0].Reset();
+    g_eye_tex[1].Reset();
     ReleaseSRWLockExclusive(&g_gpu_lock);
 }
 

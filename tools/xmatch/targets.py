@@ -102,6 +102,7 @@ T = [
     ('MoverStandard vtable', 0x4f70168, 'vtable', 3, ''),
     ('component registry', 0x7a44320, 'data', 3, ''),
     ('component registry 2', 0x7a44340, 'data', 3, ''),
+    ('occlusion query pool init', 0x0, 'hook', 2, '405341564883ec5833c04c89411048894118488bd9488901'),
 ]
 
 
