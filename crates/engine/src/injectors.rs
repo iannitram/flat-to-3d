@@ -3,7 +3,7 @@
 //!
 //! # Architectural Role
 //! `injectors` connects declarative per-game recipes (`recipes/*.recipe`) to self-contained engine
-//! route modules (`uevr`, `geo11`, `aw2`, and upcoming per-game routes) behind a single
+//! route modules (`uevr`, `geo11`, `sm2vr`, `aw2`, and upcoming per-game routes) behind a single
 //! [`RouteHandler`] trait, store-neutral [`InstalledGame`] targets, and unified per-game change
 //! journals ([`crate::undo::Journal`] and [`crate::epic_user_settings`]). Both CLI setup
 //! (`flat3d-inject inject <appid>`) and launch-time preparation (`flat3d-run` via
@@ -51,6 +51,8 @@ pub mod aw2;
 pub mod fetch;
 /// Geo-11 Direct3D 11 stereo wrapper (`d3d11.dll`, `d3dxdm.ini` Full-SBS, `d3dx.ini`, shader fixes).
 pub mod geo11;
+/// Marvel's Spider-Man 2 (`sm2vr-sbs`) OpenXR-free `version.dll` proxy and `sm2vr-sbs.ini` staging.
+pub mod sm2vr;
 /// UEVR Unreal Engine 4/5 injector staging (`config.txt`, `PROTON_REMOTE_DEBUG_CMD`, `Z:\` DLL paths).
 pub mod uevr;
 /// UEVR community profile archive reader (Kaon layout rules) and `config.txt` key merger.
@@ -114,8 +116,8 @@ pub trait RouteHandler: Sync {
     }
 }
 
-/// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`).
-pub const ROUTES: &[&dyn RouteHandler] = &[&uevr::ROUTE, &geo11::ROUTE, &aw2::ROUTE];
+/// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`).
+pub const ROUTES: &[&dyn RouteHandler] = &[&uevr::ROUTE, &geo11::ROUTE, &aw2::ROUTE, &sm2vr::ROUTE];
 
 /// Looks up a [`RouteHandler`] by exact `id` inside a caller-supplied `routes` slice.
 pub fn find_route_in<'a>(
