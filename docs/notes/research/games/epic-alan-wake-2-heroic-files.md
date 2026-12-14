@@ -1,5 +1,7 @@
 # Alan Wake 2: the Heroic files the engine would read
 
+> **Historical note (2026-12-06, ruling 76):** Heroic Games Launcher left the project when Epic released its official SteamOS launcher. Kept as historical context only; see [epic-steamos-launcher.md](../epic-steamos-launcher.md) for the active Epic SteamOS launcher research (#450).
+
 Research date: 2026-11-12. Issue #277 (from-peer, learn). This note feeds the open decision W1 (#292, [ROADMAP](../../../ROADMAP.md) Decisions item 6) and adds to [epic-alan-wake-2.md](epic-alan-wake-2.md), section "The launcher gap". No engine code follows from it until W1 is decided.
 
 Words used: **read from Kaon** means I read the peer's code at the commit below; **read from Heroic** means I read Heroic's own type declarations; **checked on the device** means I read the handheld's Heroic install on 2026-11-16, read-only; **unverified** means that part has not been checked on the handheld. Rows 1, 2 and 4 are checked on the device; row 3 is partly checked; row 5 is unverified.
