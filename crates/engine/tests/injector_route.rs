@@ -1,5 +1,5 @@
-//! Tests for exact route lookup (`find_route`) and `check_injectable` refusals (`#298`, `#433`,
-//! `#434`, `#441`, `#448`, rulings 74 & 77).
+//! Tests for exact route lookup (`find_route`) and `check_injectable` refusals (`#41`, `#298`,
+//! `#433`, `#434`, `#441`, `#448`, rulings 74 & 77).
 
 use flat3d_inject::injectors::{check_injectable, find_route, ROUTES};
 use flat3d_inject::recipes::Recipe;
@@ -24,9 +24,25 @@ fn recipe(route_id: Option<&str>, stereo_route: &str, status: &str, safe: &str) 
 fn registered_routes_resolve_by_exact_id_only() {
     assert_eq!(
         ROUTES.iter().map(|r| r.id()).collect::<Vec<_>>(),
-        vec!["uevr", "geo11", "aw2", "sm2vr-sbs", "decima", "glacier"]
+        vec![
+            "uevr",
+            "geo11",
+            "aw2",
+            "sm2vr-sbs",
+            "decima",
+            "glacier",
+            "ac7-sbs",
+        ]
     );
-    for id in ["uevr", "geo11", "aw2", "sm2vr-sbs", "decima", "glacier"] {
+    for id in [
+        "uevr",
+        "geo11",
+        "aw2",
+        "sm2vr-sbs",
+        "decima",
+        "glacier",
+        "ac7-sbs",
+    ] {
         assert_eq!(find_route(id).map(|r| r.id()), Some(id));
     }
     for bad in [
@@ -41,6 +57,8 @@ fn registered_routes_resolve_by_exact_id_only() {
         "build: decima camera hook, full sbs 3840x1080",
         "Glacier",
         "build: glacier dummy vr device stereo3d, full sbs 3840x1080",
+        "ac7",
+        "build: ue4 stereorenderingdevice hook, full sbs 3840x1080",
         "build: port spidy stereo screen",
         "port",
         "none",
@@ -52,7 +70,15 @@ fn registered_routes_resolve_by_exact_id_only() {
 
 #[test]
 fn a_safe_works_now_recipe_with_an_exact_route_is_injectable() {
-    for id in ["uevr", "geo11", "aw2", "sm2vr-sbs", "decima", "glacier"] {
+    for id in [
+        "uevr",
+        "geo11",
+        "aw2",
+        "sm2vr-sbs",
+        "decima",
+        "glacier",
+        "ac7-sbs",
+    ] {
         assert_eq!(
             check_injectable(&recipe(Some(id), "any description", "works-now", "yes")),
             Ok(()),
@@ -70,6 +96,7 @@ fn stereo_route_never_chooses_a_route_when_route_id_is_missing() {
         "sm2vr-sbs",
         "decima",
         "glacier",
+        "ac7-sbs",
         "build: port spidy stereo screen",
         "none",
     ] {

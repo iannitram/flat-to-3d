@@ -1,0 +1,53 @@
+schema = 1
+name = "a2-ac7-sbs"
+title = "A2 ACE COMBAT 7 Full-SBS"
+q = "Q13"
+issues = [41]
+spec = ["M20"]
+device = ["z13", "xreal"]
+after = ["a1-install"]
+done_when = "With the clean-room ac7-sbs version.dll plugin cross-built and staged next to Ace7Game.exe offline at 3840x1080 borderless, flat3d-ac7.log confirms post-SteamStub unique .text pattern matches and GEngine+0xac8 device installation, and both eyes render distinct 1920x1080 views on Xreal One Pro glasses with intact trueSKY clouds, readable HUD, and F8/F9 hotkeys."
+
+[[step]]
+id = "build-proxy"
+kind = "cmd"
+who = "you"
+section = "setup"
+text = "Cross-compile and install the clean-room ACE COMBAT 7 version.dll plugin into {data}/flat3d/bin/ac7-sbs/version.dll."
+run = ["bash", "{repo}/tools/build-win.sh", "--ac7", "--install"]
+
+[[step]]
+id = "proxy-installed"
+kind = "cmd"
+who = "script"
+section = "setup"
+text = "Confirm {data}/flat3d/bin/ac7-sbs/version.dll exists."
+run = ["test", "-f", "{data}/flat3d/bin/ac7-sbs/version.dll"]
+
+[[step]]
+id = "glasses-3d"
+kind = "cmd"
+who = "script"
+text = "Confirm Xreal One Pro glasses are connected in 3840x1080 Full-SBS 3D mode."
+run = ["flat3d-inject", "status", "--json"]
+expect_json = { "/data/glasses" = "3d" }
+
+[[step]]
+id = "fly-sbs"
+kind = "ask"
+who = "you"
+text = "Launch ACE COMBAT 7: SKIES UNKNOWN offline in 3840x1080 borderless mode (without lsfg-vk) with version.dll and flat3d-ac7.ini staged; fly in chase view and HUD-only view, press F8 to toggle stereo vs flat and F9 to cycle world_scale (1x/2x/4x/8x), and record trueSKY cloud parity and HUD depth."
+
+[[step]]
+id = "log-audit"
+kind = "ask"
+who = "you"
+text = "Inspect flat3d-ac7.log next to Ace7Game.exe and record the post-SteamStub verified pattern RVAs, GEngine+0xac8 installation line, and paired_sbs_frames counter."
+
+[[step]]
+id = "sbs-verified"
+kind = "check"
+who = "you"
+section = "check"
+text = "Left [0..1920) and right [1920..3840) eye views render distinct converged perspectives on the fixed Xreal One Pro screen with clear flight depth, identity rotation on head movement, intact trueSKY volumetric clouds, and readable HUD."
+gate = true
