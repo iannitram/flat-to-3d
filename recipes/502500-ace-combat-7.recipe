@@ -1,0 +1,45 @@
+# ACE COMBAT 7: SKIES UNKNOWN (Steam appid 502500, store key steam:502500)
+#
+# Target binary & runtime:
+#   - Executable: Ace7Game.exe at install root (pinned build v2.2.1.16, Steam build id 9855922,
+#     65,331,992 bytes, SHA-256 c7da97f5f8a807d4f1264adbb074146fcffe9bdc2ffa98791b822cd28e558f4f)
+#   - Engine / API: Unreal Engine 4.18 (project Nimbus), Direct3D 11 under Proton (DXVK)
+#   - Cloud / sky middleware: Simul trueSKY (TrueSkyPluginRender_MT.dll) + CRI video/audio
+#   - Safety (ruling 7, SPEC M20): single-player campaign and free flight run offline (A1, #40);
+#     Denuvo removed 2021-10-19, no anti-cheat; .text is encrypted on disk by SteamStub 3.1
+#
+# Initial 3D / Full SBS settings for Xreal One Pro glasses (rulings 56, 57, 66, 67, 70):
+#   - Display mode: Xreal One Pro switched to 3D mode (Full SBS, 3840x1080 @ 60.00 Hz,
+#     1920x1080 per eye); screen size, distance, and spatial anchor stay on the glasses
+#   - Window mode: borderless windowed at 3840x1080 (no external frame-generation wrapper over
+#     the side-by-side seam)
+#   - Camera view: chase view or HUD-only first-person view (zero pak mods required)
+#   - Baseline scale: ac7-world-scale defaults to 4.0 (hot-cyclable via F9 across 1x/2x/4x/8x)
+#     so aircraft fuselages, missiles, clouds, and terrain show clear stereo depth at flight scale
+#
+# Stereo hook architecture (rulings 8, 16, 52, 64, 67, 70; issues #286, #41, #42, #47):
+#   - Static disassembly in docs/hooks/502500-ace-combat-7.md (AR, #286) proved UE4's built-in
+#     FFakeStereoRendering (-emulatestereo) is absent from Ace7Game.exe, while native two-pass
+#     IStereoRendering calls through UEngine::StereoRenderingDevice (GEngine + 0xAC8) remain live
+#   - Clean-room GPL-3.0 Windows x64 version.dll plugin in games/ace-combat-7/, cross-compiled on
+#     Linux via `tools/build-win.sh --ac7 --install` with zero OpenXR, SteamVR, UEVR, or UU3D code
+#   - Background watcher waits for SteamStub 3.1 to unpack .text, verifies unique Ruling 52
+#     matches (0x118f45c, 0x183c2a1, 0x183c495, 0x183ca58), and atomically installs a 24-slot
+#     IStereoRendering device into GEngine + 0xAC8
+#
+# Route transition to works-now (A1 #40 -> AR #286 -> A2 #41 -> A3 #42 -> A4 #47, SPEC M20):
+#   - Declares `route: ac7-sbs` (ruling 74) while keeping `stereo-status: build` until A2/A3
+#     hardware verification passes on Strix Halo + Xreal One Pro (sessions/a2-ac7-sbs.toml,
+#     sessions/a3-sortie.toml), so flat3d-run launches flat until promoted to works-now in #47
+
+name: ACE COMBAT 7: SKIES UNKNOWN
+route: ac7-sbs
+stereo-status: build
+stereo-route: build: ue4 stereorenderingdevice hook, full sbs 3840x1080
+stereo-engine: unreal-4
+stereo-api: dx11
+stereo-mod: none
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-13
+ac7-world-scale: 4.0

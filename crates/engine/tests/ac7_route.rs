@@ -46,10 +46,8 @@ fn setup_scene(label: &str, install_proxy: bool) -> (PathBuf, EnginePaths, Game)
     fs::write(
         steamapps.join("libraryfolders.vdf"),
         format!(
-            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"{AC7_APPID}\t\t\"1000\"\n\t\t}}\n\t}}\n}}\n"
-                .replace("{AC7_APPID}\t\t", "{AC7_APPID}\"\t\t"),
-            home.join(".local/share/Steam").display(),
-            AC7_APPID = AC7_APPID
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"{AC7_APPID}\"\t\t\"1000\"\n\t\t}}\n\t}}\n}}\n",
+            home.join(".local/share/Steam").display()
         ),
     )
     .unwrap();

@@ -6,9 +6,9 @@ One file per game, with `name` plus the eight stereo keys and an optional exact 
 
 One file per game, named `<appid>-<slug>.recipe`: the Steam appid, a dash, then a short name, for example `2651280-spider-man-2.recipe`. Ruling 55 (2026-11-17) adds store keys (`steam:<appid>`, `epic:<app name>`) so a non-Steam game such as Alan Wake 2 can have a recipe: Steam recipes keep `<appid>-<slug>.recipe` (no `store-key` line needed; if one is present it must equal `steam:<appid>`), and a recipe from another store is named `<store>-<slug>.recipe` (e.g. `epic-alan-wake-2.recipe`) and must carry a `store-key: <store>:<id>` line whose store matches the file-name prefix. The loader reads every `.recipe` file in this folder and ignores other files, this README included.
 
-Each line is one `key: value` pair, split at the first `:`. A line starting with `#` is a comment, and blank lines are skipped. One pair of double quotes around a value is dropped, so `"yes"` and `yes` are the same.
+Each line is one `key: value` pair, split at the first `:`. A line starting with `#` is a comment, and blank lines are skipped. One pair double quotes around a value is dropped, so `"yes"` and `yes` are the same.
 
-Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. When an engine route exists for the game (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`, `decima`, `glacier`), the file also carries `route: <id>` naming that exact registered route id (ruling 74); `stereo-route` is human-facing description only and is never read to choose a route. A recipe with no `route` key loads cleanly and always runs flat; a recipe with an unknown `route` id fails at load. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, validated against the chosen route's `RouteHandler`.
+Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. When an engine route exists for the game (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`, `decima`, `glacier`, `ac7-sbs`), the file also carries `route: <id>` naming that exact registered route id (ruling 74); `stereo-route` is human-facing description only and is never read to choose a route. A recipe with no `route` key loads cleanly and always runs flat; a recipe with an unknown `route` id fails at load. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, validated against the chosen route's `RouteHandler`.
 
 A complete example:
 
@@ -55,6 +55,10 @@ A recipe's other keys are its route's settings, checked by `check_route_settings
 | glacier | `glacier-ipd-mm` | a number from `40.0` to `85.0` (optional, default `64.0`) |
 | glacier | `glacier-checked-build` | non-empty digits string (optional, e.g. `26430236`) |
 | glacier | `glacier-offline` | `yes` or `no` (optional, default `yes`, ruling 7) |
+| ac7-sbs | `ac7-ipd-mm` | a number from `40.0` to `85.0` (optional, default `64.0`) |
+| ac7-sbs | `ac7-convergence-m` | a number from `1.0` to `500.0` (optional, default `10.0`) |
+| ac7-sbs | `ac7-world-scale` | a number from `0.5` to `20.0` (optional, default `4.0`) |
+| ac7-sbs | `ac7-fov-deg` | a number from `60.0` to `120.0` (optional, default `90.0`) |
 
 The `aw2` route takes no route-specific keys.
 <!-- END GENERATED -->
