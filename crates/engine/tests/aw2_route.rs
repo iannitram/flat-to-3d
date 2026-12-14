@@ -1,8 +1,12 @@
-//! Alan Wake 2 (`aw2`) `renderer.ini` JSON patching, `version.dll` proxy staging, and
-//! `RouteHandler` registration tests (`#434`, `#435`).
+//! Alan Wake 2 (`aw2`) `renderer.ini` JSON patching, `version.dll` proxy staging, shipped
+//! `recipes/epic-alan-wake-2.recipe` schema, and `RouteHandler` registration tests (`#434`,
+//! `#435`, `#299`–`#301`).
 
 use flat3d_inject::injectors::{aw2, find_route, RouteHandler};
-use flat3d_inject::recipes::RouteSettings;
+use flat3d_inject::recipes::{
+    check_route_settings, find_recipe, load_recipes_keyed, route_settings, RouteSettings, StoreKey,
+    EPIC_EXE_KEY,
+};
 use flat3d_inject::undo::{self, Journal};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -162,4 +166,30 @@ fn aw2_route_is_registered_and_accepts_no_extra_route_settings() {
     assert!(flat3d_inject::recipes::check_route_settings(Some("aw2"), &Default::default()).is_ok());
     let extra: RouteSettings = [("aw2-fov".into(), "90".into())].into_iter().collect();
     assert!(flat3d_inject::recipes::check_route_settings(Some("aw2"), &extra).is_err());
+}
+
+#[test]
+fn shipped_epic_alan_wake_2_recipe_loads_at_build_status_with_aw2_route() {
+    let recipes_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let key = StoreKey::Epic("AlanWake2".into());
+    let keyed = load_recipes_keyed(&recipes_dir).expect("recipes/ loads cleanly");
+    let aw2_rec = keyed.get(&key).expect("epic:AlanWake2 recipe present");
+    assert_eq!(aw2_rec.appid, 0);
+    assert_eq!(aw2_rec.name, "Alan Wake 2");
+    assert_eq!(aw2_rec.route_id.as_deref(), Some("aw2"));
+    assert_eq!(aw2_rec.status, "build");
+    assert_eq!(aw2_rec.engine, "northlight");
+    assert_eq!(aw2_rec.api, "dx12");
+    assert_eq!(aw2_rec.free, "yes");
+    assert_eq!(aw2_rec.safe, "yes");
+
+    let (_, raw_text) = find_recipe(&[recipes_dir], &key)
+        .unwrap()
+        .expect("find_recipe locates epic-alan-wake-2.recipe");
+    let settings = route_settings(&raw_text);
+    assert_eq!(
+        settings.get(EPIC_EXE_KEY).map(String::as_str),
+        Some("AlanWake2.exe")
+    );
+    assert_eq!(check_route_settings(Some("aw2"), &settings), Ok(()));
 }
