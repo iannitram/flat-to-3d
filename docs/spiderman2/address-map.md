@@ -53,7 +53,7 @@ Every SM2 address below is an RVA in that file. A different SHA-256 means every 
 | Item | Kind | Remastered RVA | Spidy checks these bytes there | SM2 address | SM2 pattern | Confidence | How found | Status | Spidy bytes at SM2 address |
 |---|---|---|---|---|---|---|---|---|---|
 | view update (exposure copy) | hook | `0x189bd30` | `48895c240848897c2410` | pending | - | pending | - | pending | - |
-| occlusion builder | call | `0x189fed0` | `48895c24104889742418574883ec40488bf94883b9a01b000000` | pending | - | pending | - | pending | - |
+| occlusion builder | call | `0x189fed0` | `48895c24104889742418574883ec40488bf94883b9a01b000000` | `0x2c9b8e0` | `48895c24104889742418574883ec40488bf94883b9001a000000` | own analysis | verified unique in Spider-Man2.exe .text; creates per-view occlusion object at view+0x1a00 (2026-12-14) | verified | - |
 | texture wrapper vtable | vtable | `0x4e56c80` | - | pending | - | pending | - | pending | - |
 | copy view into render job | hook | `0x19223e0` | `48895c2420555657` | pending | - | pending | - | pending | - |
 | render job begin | hook | `0x189e310` | `48895c2408574883ec30` | pending | - | pending | - | pending | - |
@@ -75,6 +75,7 @@ Every SM2 address below is an RVA in that file. A different SHA-256 means every 
 | RenderAlloc allocator | data | `0x7938880` | - | `0xc15d780` | `48895c240848896c2410488974241857415641574883ec504c8bf2` | own analysis | tools/xmatch/probe.py (dis, callers, pattern): lea rcx before both RenderAlloc calls (0x2c77d1d, 0x2c857b1); pattern is the referencing function at 0x2c77a80 (2026-11-16) | verified | - |
 | TimeScaleSystem::Update | hook | `0x19bb430` | `488bc448895818555657415441554156` | `0x2db5e90` | `488bc44889581855565741544155415641574881ecd0000000c5f82970b8488db968050000` | own analysis | tools/xmatch/probe.py (dis, callers, pattern): the function that references the string TimeScaleSystem Update; not a TimeScaleSystem vtable slot (2026-11-16) | lead | agrees |
 | frame game time (pause gate) | data | `0x7a7fbd8` | - | pending | - | pending | - | pending | - |
+| occlusion query pool init | hook | `0x0` | `405341564883ec5833c04c89411048894118488bd9488901` | `0x2c8a810` | `405341564883ec5833c04c89411048894118488bd9488901` | own analysis | objdump + exact .text unique byte match (1 hit): initializes ViewContext+0x1c78 occlusion query pool; called from create_offscreen_view at 0x2c98a62 where kind==2 caps edx at 0x100 (2026-12-14) | verified | - |
 
 ### Priority 3. Step 6-7 and removable: HUD, game-time checks, shadows, diagnostics, gate extras
 

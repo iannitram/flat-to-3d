@@ -23,6 +23,8 @@
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <cstring>
 
 namespace sm2sbs {
 namespace {
@@ -38,8 +40,9 @@ using LensCtor12Fn      = void (*)(Descriptor*, float, float, float, float, floa
                                    float, float, float, float, bool, bool);
 using PoseSetterFn      = void (*)(Descriptor*, const float*, uint64_t);
 using ViewSubmitFn      = void (*)(void* view_ctx, const Descriptor*);
-using DisplaySetupFn    = void (*)(void* view_ctx, void* arg1, void* view_desc,
-                                   uint32_t flags, uint64_t arg4);
+using DisplaySetupFn          = void (*)(void* view_ctx, void* arg1, void* view_desc,
+                                         uint32_t flags, uint64_t arg4);
+using OcclusionQueryPoolInitFn = bool (*)(void* pool, int32_t max_queries, void* view_ctx);
 
 // Struct offsets inside Spider-Man 2's 0x1dbb0-byte ViewContext allocation.
 constexpr uintptr_t kViewRetireFlagsOffset  = 0x1dae4;
@@ -55,11 +58,19 @@ std::atomic<uint64_t> g_frame_counter{0};
 std::atomic<void*> g_eye_views[2]{nullptr, nullptr};
 std::atomic<ID3D12Resource*> g_eye_resources[2]{nullptr, nullptr};
 bool g_attempted_create = false;
+bool g_has_prev_pose = false;
+float g_prev_pose[16]{};
+uint32_t g_static_pose_frames = 0;
+bool g_ever_moved = false;
+bool g_last_auto_2d = true;
+bool g_logged_auto_2d_init = false;
 
-RingCreateFn      g_orig_ring_create      = nullptr;
-ViewMaintainFn    g_orig_view_maintenance = nullptr;
-RenderOffscreenFn g_orig_render_offscreen = nullptr;
-DisplaySetupFn    g_orig_display_setup    = nullptr;
+RingCreateFn             g_orig_ring_create        = nullptr;
+ViewMaintainFn           g_orig_view_maintenance   = nullptr;
+RenderOffscreenFn        g_orig_render_offscreen   = nullptr;
+DisplaySetupFn           g_orig_display_setup      = nullptr;
+OcclusionQueryPoolInitFn g_orig_occ_query_pool_init = nullptr;
+thread_local bool        g_creating_eye_view       = false;
 
 /** @brief SEH-safe pointer dereference helper (POD-only for `clang-cl` SEH compatibility). */
 uintptr_t read_ptr(uintptr_t addr) noexcept {
@@ -157,6 +168,22 @@ void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flag
 }
 
 /**
+ * @brief Raises the `kind == 2` off-screen view occlusion-query pool cap (`0x100` -> `2048`)
+ *        when creating our stereo eye views so dense city light/flare queries don't overflow.
+ */
+bool hk_occlusion_query_pool_init(void* pool, int32_t max_queries, void* view_ctx) noexcept {
+    if (g_creating_eye_view && max_queries > 0 && max_queries < 2048) {
+        Logger::instance().write(
+            "[flat3d-sm2] occlusion_query_pool_init: raised eye query cap %d -> %d (view=%p)",
+            max_queries,
+            2048,
+            view_ctx);
+        return g_orig_occ_query_pool_init(pool, 2048, view_ctx);
+    }
+    return g_orig_occ_query_pool_init(pool, max_queries, view_ctx);
+}
+
+/**
  * @brief Converged fixed-screen stereo placement (`placeEyes`), invoked every frame from
  *        `offscreen_render_setup` (`0x2d01600`, called by `frame_fn` `0x2afa730` at `0x2afb395`).
  *
@@ -175,6 +202,32 @@ void place_eyes() noexcept {
         return;
     }
 
+    const Mat4 cur_pose = main_desc.pose();
+    if (g_has_prev_pose && !g_ever_moved) {
+        for (size_t i = 0; i < 16; ++i) {
+            if (std::abs(cur_pose[i] - g_prev_pose[i]) >= 1.0e-3f) {
+                g_ever_moved = true;
+                break;
+            }
+        }
+    }
+    std::memcpy(g_prev_pose, cur_pose.data(), sizeof(g_prev_pose));
+    g_has_prev_pose = true;
+    const bool auto_2d = !g_ever_moved;
+    SbsCompositor::instance().set_auto_2d(auto_2d);
+    if (!g_logged_auto_2d_init || auto_2d != g_last_auto_2d) {
+        g_last_auto_2d = auto_2d;
+        g_logged_auto_2d_init = true;
+        Logger::instance().write(
+            "[flat3d-sm2] auto_2d=%d static_frames=%u ever_moved=%d pos=(%.2f,%.2f,%.2f)",
+            auto_2d ? 1 : 0,
+            g_static_pose_frames,
+            g_ever_moved ? 1 : 0,
+            static_cast<double>(cur_pose[12]),
+            static_cast<double>(cur_pose[13]),
+            static_cast<double>(cur_pose[14]));
+    }
+
     void* left_view = g_eye_views[0].load(std::memory_order_acquire);
     void* right_view = g_eye_views[1].load(std::memory_order_acquire);
     if (!left_view || !right_view ||
@@ -182,12 +235,22 @@ void place_eyes() noexcept {
         return;
     }
 
-    const FrustumBounds base_bounds{
+    FrustumBounds base_bounds{
         main_desc.left_tan(),
         main_desc.right_tan(),
         main_desc.top_tan(),
         main_desc.bottom_tan(),
     };
+    const float eye_h_tan = base_bounds.bottom - base_bounds.top;
+    const float eye_w_tan = base_bounds.right - base_bounds.left;
+    const float target_aspect =
+        (g_cfg.eye_height > 0) ? (static_cast<float>(g_cfg.eye_width) / static_cast<float>(g_cfg.eye_height)) : (16.0f / 9.0f);
+    if (eye_h_tan > 1e-6f && std::abs((eye_w_tan / eye_h_tan) - target_aspect) > 0.05f) {
+        const float mid_x = 0.5f * (base_bounds.left + base_bounds.right);
+        const float half_w = 0.5f * eye_h_tan * target_aspect;
+        base_bounds.left = mid_x - half_w;
+        base_bounds.right = mid_x + half_w;
+    }
     const StereoParams params{
         g_cfg.ipd_metres(),
         g_cfg.convergence_m,
@@ -212,8 +275,8 @@ void place_eyes() noexcept {
     for (unsigned idx = 0; idx < 2; ++idx) {
         Descriptor eye_desc = main_desc;
         const EyeFrustum& ef = stereo.eyes[idx];
-        const float jitter_x = g_cfg.halton_taa ? jx_tan : main_desc.jitter_x();
-        const float jitter_y = g_cfg.halton_taa ? jy_tan : main_desc.jitter_y();
+        const float jitter_x = g_cfg.halton_taa ? jx_tan : 0.0f;
+        const float jitter_y = g_cfg.halton_taa ? jy_tan : 0.0f;
 
         lens_ctor(
             &eye_desc,
@@ -231,10 +294,6 @@ void place_eyes() noexcept {
             false);
         set_pose(&eye_desc, ef.pose.data(), 0);
 
-        if (g_cfg.suppress_eye_bloom) {
-            bloom_gates::suppress_mono_lens_fx(&eye_desc, sizeof(eye_desc));
-        }
-
         if (valid_descriptor(eye_desc)) {
             submit(views[idx], &eye_desc);
             eye_ok[idx] = true;
@@ -244,13 +303,27 @@ void place_eyes() noexcept {
     if (eye_ok[0] && eye_ok[1]) {
         const uint64_t frame_num = g_frame_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
         SbsCompositor::instance().notify_stereo_pair_submitted(frame_num);
-        Logger::instance().write(
-            "[flat3d-sm2] frame=%llu left_eye=rendered right_eye=rendered ipd_mm=%.1f conv_m=%.2f sbs=%ux%u",
-            static_cast<unsigned long long>(frame_num),
-            static_cast<double>(g_cfg.ipd_mm),
-            static_cast<double>(g_cfg.convergence_m),
-            g_cfg.sbs_width,
-            g_cfg.sbs_height);
+        if (frame_num == 1) {
+            const float w_tan = base_bounds.right - base_bounds.left;
+            const float h_tan = base_bounds.bottom - base_bounds.top;
+            const float aspect = (h_tan > 1e-6f) ? (w_tan / h_tan) : 0.0f;
+            Logger::instance().write(
+                "[flat3d-sm2] main_desc frustum l=%.4f r=%.4f t=%.4f b=%.4f aspect=%.3f",
+                static_cast<double>(base_bounds.left),
+                static_cast<double>(base_bounds.right),
+                static_cast<double>(base_bounds.top),
+                static_cast<double>(base_bounds.bottom),
+                static_cast<double>(aspect));
+        }
+        if (frame_num <= 5 || (frame_num % 300) == 0) {
+            Logger::instance().write(
+                "[flat3d-sm2] frame=%llu left_eye=rendered right_eye=rendered ipd_mm=%.1f conv_m=%.2f sbs=%ux%u",
+                static_cast<unsigned long long>(frame_num),
+                static_cast<double>(g_cfg.ipd_mm),
+                static_cast<double>(g_cfg.convergence_m),
+                g_cfg.sbs_width,
+                g_cfg.sbs_height);
+        }
     }
 }
 
@@ -311,19 +384,27 @@ void hk_view_maintenance(void* manager) noexcept {
                     settings.kind     = 2;
                     settings.index    = -1;
 
+                    g_creating_eye_view = true;
                     void* created = create_view(manager, &settings);
+                    g_creating_eye_view = false;
                     if (created) {
+                        if (g_cfg.eye_occlusion && g_addrs.occlusion_builder) {
+                            reinterpret_cast<void (*)(void*)>(g_addrs.occlusion_builder)(created);
+                        }
                         InterlockedOr(
                             reinterpret_cast<volatile LONG*>(
                                 reinterpret_cast<uintptr_t>(created) + kViewProfileFlagsOffset),
                             kProfileActiveExposureFlags);
                         g_eye_views[i].store(created, std::memory_order_release);
                         Logger::instance().write(
-                            "[flat3d-sm2] created offscreen eye[%u] %ux%u kind=2 view=%p",
+                            "[flat3d-sm2] created offscreen eye[%u] %ux%u kind=%u view=%p occlusion=0x%llx",
                             i,
                             g_cfg.eye_width,
                             g_cfg.eye_height,
-                            created);
+                            settings.kind,
+                            created,
+                            static_cast<unsigned long long>(
+                                read_ptr(reinterpret_cast<uintptr_t>(created) + 0x1a00)));
                     } else {
                         Logger::instance().write(
                             "[flat3d-sm2] warning: create_offscreen_view returned null for eye[%u]",
@@ -409,6 +490,13 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
             reinterpret_cast<void**>(&g_orig_display_setup))) {
         Logger::instance().write("[flat3d-sm2] refused: could not detour display_setup");
         return false;
+    }
+    if (g_addrs.occlusion_query_pool_init &&
+        !detour::install_inline(
+            reinterpret_cast<void*>(g_addrs.occlusion_query_pool_init),
+            reinterpret_cast<void*>(&hk_occlusion_query_pool_init),
+            reinterpret_cast<void**>(&g_orig_occ_query_pool_init))) {
+        Logger::instance().write("[flat3d-sm2] warning: could not detour occlusion_query_pool_init");
     }
 
     g_running.store(true, std::memory_order_release);

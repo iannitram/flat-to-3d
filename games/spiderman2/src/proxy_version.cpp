@@ -76,15 +76,12 @@ FARPROC resolve_version_export(const char* name) noexcept {
     return proc;
 }
 
+uintptr_t g_module_base = 0;
+size_t g_image_size = 0;
+
 DWORD WINAPI deferred_d3d12_worker(LPVOID) noexcept {
-    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    sm2sbs::rva::ResolvedAddresses addrs{};
-    const char* failed = nullptr;
-    if (!sm2sbs::rva::resolve_verified_addresses(base, addrs, failed)) {
-        return 0;
-    }
     const sm2sbs::Config cfg = sm2sbs::load_config(g_game_dir);
-    sm2sbs::SbsCompositor::instance().start(cfg, addrs.module_base, addrs.image_size);
+    sm2sbs::SbsCompositor::instance().start(cfg, g_module_base, g_image_size);
     return 0;
 }
 
@@ -125,6 +122,9 @@ BOOL CALLBACK bootstrap_sm2_stereo_cb(PINIT_ONCE, PVOID, PVOID*) noexcept {
         sm2sbs::detour::shutdown();
         return TRUE;
     }
+
+    g_module_base = addrs.module_base;
+    g_image_size = addrs.image_size;
 
     // Bring up DXGI/D3D12 swapchain Present & queue hooks on a background worker thread so we
     // never block early CRT / Steam DRM ticket startup.
@@ -211,37 +211,37 @@ BOOL WINAPI GetFileVersionInfoW(LPCWSTR lptstrFilename, DWORD dwHandle, DWORD dw
 }
 
 DWORD WINAPI VerFindFileA(
-    DWORD uFlags, LPSTR szFileName, LPSTR szWinDir, LPSTR szAppDir,
+    DWORD uFlags, LPCSTR szFileName, LPCSTR szWinDir, LPCSTR szAppDir,
     LPSTR szCurDir, PUINT lpuCurDirLen, LPSTR szDestDir, PUINT lpuDestDirLen) {
     maybe_bootstrap();
-    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, LPSTR, LPSTR, LPSTR, PUINT, LPSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCSTR, LPCSTR, LPCSTR, LPSTR, PUINT, LPSTR, PUINT);
     return reinterpret_cast<Fn>(resolve_version_export("VerFindFileA"))(
         uFlags, szFileName, szWinDir, szAppDir, szCurDir, lpuCurDirLen, szDestDir, lpuDestDirLen);
 }
 
 DWORD WINAPI VerFindFileW(
-    DWORD uFlags, LPWSTR szFileName, LPWSTR szWinDir, LPWSTR szAppDir,
+    DWORD uFlags, LPCWSTR szFileName, LPCWSTR szWinDir, LPCWSTR szAppDir,
     LPWSTR szCurDir, PUINT lpuCurDirLen, LPWSTR szDestDir, PUINT lpuDestDirLen) {
     maybe_bootstrap();
-    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, LPWSTR, LPWSTR, LPWSTR, PUINT, LPWSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, PUINT, LPWSTR, PUINT);
     return reinterpret_cast<Fn>(resolve_version_export("VerFindFileW"))(
         uFlags, szFileName, szWinDir, szAppDir, szCurDir, lpuCurDirLen, szDestDir, lpuDestDirLen);
 }
 
 DWORD WINAPI VerInstallFileA(
-    DWORD uFlags, LPSTR szSrcFileName, LPSTR szDestFileName, LPSTR szSrcDir,
-    LPSTR szDestDir, LPSTR szCurDir, LPSTR szTmpFile, PUINT lpuTmpFileLen) {
+    DWORD uFlags, LPCSTR szSrcFileName, LPCSTR szDestFileName, LPCSTR szSrcDir,
+    LPCSTR szDestDir, LPCSTR szCurDir, LPSTR szTmpFile, PUINT lpuTmpFileLen) {
     maybe_bootstrap();
-    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, LPSTR, LPSTR, LPSTR, LPSTR, LPSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCSTR, LPCSTR, LPCSTR, LPCSTR, LPCSTR, LPSTR, PUINT);
     return reinterpret_cast<Fn>(resolve_version_export("VerInstallFileA"))(
         uFlags, szSrcFileName, szDestFileName, szSrcDir, szDestDir, szCurDir, szTmpFile, lpuTmpFileLen);
 }
 
 DWORD WINAPI VerInstallFileW(
-    DWORD uFlags, LPWSTR szSrcFileName, LPWSTR szDestFileName, LPWSTR szSrcDir,
-    LPWSTR szDestDir, LPWSTR szCurDir, LPWSTR szTmpFile, PUINT lpuTmpFileLen) {
+    DWORD uFlags, LPCWSTR szSrcFileName, LPCWSTR szDestFileName, LPCWSTR szSrcDir,
+    LPCWSTR szDestDir, LPCWSTR szCurDir, LPWSTR szTmpFile, PUINT lpuTmpFileLen) {
     maybe_bootstrap();
-    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, PUINT);
     return reinterpret_cast<Fn>(resolve_version_export("VerInstallFileW"))(
         uFlags, szSrcFileName, szDestFileName, szSrcDir, szDestDir, szCurDir, szTmpFile, lpuTmpFileLen);
 }

@@ -199,11 +199,13 @@ name = "occlusion builder"
 rem_rva = "0x189fed0"
 kind = "call"
 prio = 2
-sm2 = ""
-sig = ""
-conf = "pending"
-how = ""
-status = "pending"
+sm2 = "0x2c9b8e0"
+sig = "48895c24104889742418574883ec40488bf94883b9001a000000"
+conf = "own analysis"
+how = "verified unique in Spider-Man2.exe .text; creates per-view occlusion object at view+0x1a00"
+status = "verified"
+date = "2026-12-14"
+unique = true
 
 [[item]]
 name = "ViewContextManager global"
@@ -1023,6 +1025,19 @@ sig = ""
 conf = "pending"
 how = ""
 status = "pending"
+
+[[item]]
+name = "occlusion query pool init"
+rem_rva = "0x0"
+kind = "hook"
+prio = 2
+sm2 = "0x2c8a810"
+sig = "405341564883ec5833c04c89411048894118488bd9488901"
+conf = "own analysis"
+how = "objdump + exact .text unique byte match (1 hit): initializes ViewContext+0x1c78 occlusion query pool; called from create_offscreen_view at 0x2c98a62 where kind==2 caps edx at 0x100"
+status = "verified"
+date = "2026-12-14"
+unique = true
 
 [[herovr]]
 id = "H1"

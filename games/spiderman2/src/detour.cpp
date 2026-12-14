@@ -128,6 +128,43 @@ size_t decode_x64_insn_len(const uint8_t* p, bool& has_rel32, size_t& rel32_disp
 }
 #endif
 
+/** @brief Allocates `kSlabBytes` RWX within ±1.5 GB of the main exe so RIP-relative `rel32` fits. */
+uint8_t* alloc_slab_near_exe() noexcept {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (base != 0) {
+        constexpr uintptr_t kRange = 0x60000000ULL; // 1.5 GB
+        constexpr uintptr_t kAlign = 0x10000ULL;    // 64 KB
+        const uintptr_t lo = (base > kRange) ? ((base - kRange) & ~(kAlign - 1)) : kAlign;
+        const uintptr_t hi = base + kRange;
+        MEMORY_BASIC_INFORMATION mbi{};
+        for (uintptr_t addr = lo; addr < hi;) {
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) {
+                break;
+            }
+            if (mbi.State == MEM_FREE && mbi.RegionSize >= kSlabBytes) {
+                const uintptr_t aligned =
+                    (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + kAlign - 1) & ~(kAlign - 1);
+                const uintptr_t end =
+                    reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (aligned + kSlabBytes <= end && aligned >= lo && aligned < hi) {
+                    if (auto* p = static_cast<uint8_t*>(
+                            VirtualAlloc(reinterpret_cast<LPVOID>(aligned), kSlabBytes,
+                                         MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE))) {
+                        return p;
+                    }
+                }
+            }
+            const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (next <= addr) {
+                break;
+            }
+            addr = next;
+        }
+    }
+    return static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, kSlabBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+}
+
 } // namespace
 
 bool initialize() noexcept {
@@ -138,8 +175,7 @@ bool initialize() noexcept {
     ok = (st == MH_OK || st == MH_ERROR_ALREADY_INITIALIZED);
 #else
     if (!g_trampoline_slab) {
-        g_trampoline_slab = static_cast<uint8_t*>(
-            VirtualAlloc(nullptr, kSlabBytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        g_trampoline_slab = alloc_slab_near_exe();
         g_slab_used = 0;
         ok = (g_trampoline_slab != nullptr);
     }
@@ -193,7 +229,6 @@ bool install_inline(void* target, void* replacement, void** original_out) noexce
             write_abs_jmp14(tramp + dst_off + 2, branch_target);
             dst_off += 16;
         } else if (has_rel32) {
-            // Reject un-relocatable RIP-relative instruction outside supported Jcc.
             int32_t rel = 0;
             std::memcpy(&rel, src + src_off + disp_off, sizeof(rel));
             const uintptr_t abs_target =
@@ -202,13 +237,24 @@ bool install_inline(void* target, void* replacement, void** original_out) noexce
                 static_cast<intptr_t>(abs_target) -
                 static_cast<intptr_t>(reinterpret_cast<uintptr_t>(tramp + dst_off + len));
             if (new_rel < INT32_MIN || new_rel > INT32_MAX) {
-                ReleaseSRWLockExclusive(&g_lock);
-                return false;
+                // Fallback for `lea r64, [rip + disp32]`: rewrite as 10-byte `mov r64, imm64`.
+                if ((src[src_off] == 0x48u || src[src_off] == 0x4cu) &&
+                    src[src_off + 1] == 0x8du && (src[src_off + 2] & 0xc7u) == 0x05u) {
+                    const uint8_t reg = (src[src_off + 2] >> 3) & 7u;
+                    tramp[dst_off + 0] = (src[src_off] == 0x4cu) ? 0x49u : 0x48u;
+                    tramp[dst_off + 1] = static_cast<uint8_t>(0xb8u | reg);
+                    std::memcpy(tramp + dst_off + 2, &abs_target, sizeof(abs_target));
+                    dst_off += 10;
+                } else {
+                    ReleaseSRWLockExclusive(&g_lock);
+                    return false;
+                }
+            } else {
+                std::memcpy(tramp + dst_off, src + src_off, len);
+                const auto rel32 = static_cast<int32_t>(new_rel);
+                std::memcpy(tramp + dst_off + disp_off, &rel32, sizeof(rel32));
+                dst_off += len;
             }
-            std::memcpy(tramp + dst_off, src + src_off, len);
-            const auto rel32 = static_cast<int32_t>(new_rel);
-            std::memcpy(tramp + dst_off + disp_off, &rel32, sizeof(rel32));
-            dst_off += len;
         } else {
             std::memcpy(tramp + dst_off, src + src_off, len);
             dst_off += len;
