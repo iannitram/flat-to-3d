@@ -8,18 +8,42 @@ debug=false
 install_exe=false
 dry_run=false
 fetch_sdk=false
-for arg in "$@"; do
-  case "$arg" in
-    --debug) debug=true ;;
-    --install) install_exe=true ;;
-    --dry-run) dry_run=true ;;
-    --fetch-sdk) fetch_sdk=true ;;
+build_target=uevr
+
+while (($#)); do
+  case "$1" in
+    --debug) debug=true; shift ;;
+    --install) install_exe=true; shift ;;
+    --dry-run) dry_run=true; shift ;;
+    --fetch-sdk) fetch_sdk=true; shift ;;
+    --ds2) build_target=ds2; shift ;;
+    --sm2) build_target=sm2; shift ;;
+    --target)
+      if (($# < 2)); then
+        printf '%s\n' '--target requires a value (uevr, ds2, or sm2)' >&2
+        exit 2
+      fi
+      build_target="$2"
+      shift 2
+      ;;
+    --target=*)
+      build_target="${1#--target=}"
+      shift
+      ;;
     *)
-      printf 'unknown option: %s\n' "$arg" >&2
+      printf 'unknown option: %s\n' "$1" >&2
       exit 2
       ;;
   esac
 done
+
+case "$build_target" in
+  uevr|ds2|sm2) ;;
+  *)
+    printf 'unknown --target: %s (expected uevr, ds2, or sm2)\n' "$build_target" >&2
+    exit 2
+    ;;
+esac
 
 if [[ "$dry_run" == true && "$fetch_sdk" == true ]]; then
   printf '%s\n' '--dry-run cannot be combined with --fetch-sdk' >&2
@@ -36,12 +60,92 @@ if [[ "$fetch_sdk" == true ]]; then
   "$HOME/.local/share/flat-to-3d/tools/xwin" --accept-license splat --output "$XWIN"
 fi
 
-if [[ ! -d "$XWIN/crt/lib/x86_64" || ! -d "$XWIN/sdk/lib/um/x86_64" || ! -d "$XWIN/sdk/lib/ucrt/x86_64" || \
-      ! -f "$XWIN/crt/lib/x86_64/libcmt.lib" || ! -f "$XWIN/crt/lib/x86_64/libvcruntime.lib" || \
-      ! -f "$XWIN/sdk/lib/um/x86_64/kernel32.lib" || ! -f "$XWIN/sdk/lib/ucrt/x86_64/libucrt.lib" ]]; then
-  printf 'Windows MSVC SDK libraries are missing under %s; fix: %s\n' "$XWIN" "$fix" >&2
-  exit 3
+check_xwin_libs() {
+  if [[ ! -d "$XWIN/crt/lib/x86_64" || ! -d "$XWIN/sdk/lib/um/x86_64" || ! -d "$XWIN/sdk/lib/ucrt/x86_64" || \
+        ! -f "$XWIN/crt/lib/x86_64/libcmt.lib" || ! -f "$XWIN/crt/lib/x86_64/libvcruntime.lib" || \
+        ! -f "$XWIN/sdk/lib/um/x86_64/kernel32.lib" || ! -f "$XWIN/sdk/lib/ucrt/x86_64/libucrt.lib" ]]; then
+    printf 'Windows MSVC SDK libraries are missing under %s; fix: %s\n' "$XWIN" "$fix" >&2
+    exit 3
+  fi
+}
+
+verify_pe_and_hash() {
+  local artifact=$1
+  local magic
+  magic=$(od -An -N2 -tc "$artifact" | tr -d ' \n')
+  if [[ "$magic" != MZ ]]; then
+    printf 'built file does not have an MZ header: %s\n' "$artifact" >&2
+    exit 1
+  fi
+  sha256sum "$artifact"
+}
+
+if [[ "$build_target" == sm2 ]]; then
+  spidy_args=()
+  [[ "$debug" == true ]] && spidy_args+=(--debug)
+  [[ "$install_exe" == true ]] && spidy_args+=(--install)
+  [[ "$dry_run" == true ]] && spidy_args+=(--dry-run)
+  exec bash "$repo/tools/build-spidy.sh" "${spidy_args[@]}"
 fi
+
+if [[ "$build_target" == ds2 ]]; then
+  cmake_cfg=$([[ "$debug" == true ]] && printf Debug || printf Release)
+  ds2_build_dir="$CARGO_TARGET_DIR/ds2-cmake"
+  source_dll="$ds2_build_dir/version.dll"
+  dist_dir="$repo/dist/games/death-stranding-2"
+  dist_dll="$dist_dir/version.dll"
+  install_dll_path="${XDG_DATA_HOME:-$HOME/.local/share}/flat3d/bin/decima/version.dll"
+  cmake_cfg_cmd=(
+    cmake
+    -S "$repo/games/death-stranding-2"
+    -B "$ds2_build_dir"
+    -G Ninja
+    "-DCMAKE_TOOLCHAIN_FILE=$repo/cmake/clang-cl-xwin.cmake"
+    "-DXWIN_DIR=$XWIN"
+    "-DCMAKE_BUILD_TYPE=$cmake_cfg"
+  )
+  cmake_build_cmd=(cmake --build "$ds2_build_dir" -j "${JOBS:-6}")
+
+  if [[ "$dry_run" == true ]]; then
+    printf 'XWIN=%s\n' "$XWIN"
+    printf 'CMAKE_BUILD_DIR=%s\n' "$ds2_build_dir"
+    printf '%q' "${cmake_cfg_cmd[0]}"
+    printf ' %q' "${cmake_cfg_cmd[@]:1}"
+    printf '\n'
+    printf '%q' "${cmake_build_cmd[0]}"
+    printf ' %q' "${cmake_build_cmd[@]:1}"
+    printf '\n'
+    printf 'mkdir -p %q && cp %q %q\n' "$dist_dir" "$source_dll" "$dist_dll"
+    if [[ "$install_exe" == true ]]; then
+      printf 'install -Dm755 %q %q\n' "$dist_dll" "$install_dll_path"
+    fi
+    exit 0
+  fi
+
+  check_xwin_libs
+  if [[ ! -d "$XWIN/crt/include" ]]; then
+    printf 'Windows MSVC CRT headers are missing under %s/crt/include; fix: %s\n' "$XWIN" "$fix" >&2
+    exit 3
+  fi
+  for tool in cmake ninja clang-cl lld-link; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      printf 'required Windows C++ cross-build tool %s is missing; run inside $FLAT3D_BUILD_BOX\n' "$tool" >&2
+      exit 3
+    fi
+  done
+
+  "${cmake_cfg_cmd[@]}"
+  "${cmake_build_cmd[@]}"
+  mkdir -p "$dist_dir"
+  cp "$source_dll" "$dist_dll"
+  verify_pe_and_hash "$dist_dll"
+  if [[ "$install_exe" == true ]]; then
+    install -Dm755 "$dist_dll" "$install_dll_path"
+  fi
+  exit 0
+fi
+
+check_xwin_libs
 
 if ! rustup target list --installed | grep -Fxq "$target"; then
   printf 'Rust target %s is missing; fix: rustup target add %s\n' "$target" "$target" >&2
@@ -72,12 +176,7 @@ fi
 RUSTFLAGS="$RUSTFLAGS" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" "${build[@]}"
 mkdir -p "$repo/dist/tools"
 cp "$source_exe" "$dist_exe"
-magic=$(od -An -N2 -tc "$dist_exe" | tr -d ' \n')
-if [[ "$magic" != MZ ]]; then
-  printf 'built file does not have an MZ header: %s\n' "$dist_exe" >&2
-  exit 1
-fi
-sha256sum "$dist_exe"
+verify_pe_and_hash "$dist_exe"
 
 if [[ "$install_exe" == true ]]; then
   install -Dm755 "$dist_exe" "$install_exe_path"

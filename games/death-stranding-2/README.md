@@ -1,58 +1,96 @@
-# Death Stranding 2 (`steam:3280350`, Decima, DX12) — Peer Hook & RTTI Reference (`#444`, `#445`)
+# Death Stranding 2 (`steam:3280350`, Decima, DX12) — Pattern-Scanned `version.dll` Proxy (`#444`, `#445`, `#448`)
 
-Actionable Decima engine entry points, PE byte signatures, and exact runtime camera / frustum RTTI
-layouts gathered from three `GPL-3.0` peers to accelerate `DR` (`#444`, `M36`), `D2` (`#445`), and
-`D3` (`#446`). All raw peer sources are staged under
-[../../third_party/ds2-decima/README.md](../../third_party/ds2-decima/README.md).
+Self-contained C++20 Windows x64 `version.dll` stereo proxy for *DEATH STRANDING 2: ON THE BEACH*
+(`DS2.exe`, Decima Engine, Direct3D 12 under `vkd3d-proton`), cross-compiled on Linux via
+`cmake/clang-cl-xwin.cmake` (`clang-cl` + `lld-link` + `xwin`) and staged into the game folder by
+`crates/engine/src/injectors/decima.rs` (`route: decima`, `#448`).
 
-## Execution gate (`M36`, ruling 7)
+Peer provenance and upstream license audits (`GPL-3.0` and `MIT`) live under
+[../../third_party/ds2-decima/README.md](../../third_party/ds2-decima/README.md) and
+[../../third_party/threshold-sbs/README.md](../../third_party/threshold-sbs/README.md); the
+Ruling-52 hook-point map lives in
+[../../docs/hooks/3280350-death-stranding-2.md](../../docs/hooks/3280350-death-stranding-2.md) and
+the offline gate note lives in
+[../../docs/notes/research/games/3280350-death-stranding-2.md](../../docs/notes/research/games/3280350-death-stranding-2.md).
 
-Per `M36`, before injecting any proxy DLL into `DS2.exe`, device check `DR` (`#444`) must first
-verify unmodded offline launch on SteamOS (`flat3d-run` off, network off) and record the graphics
-API (`DX12` via `vkd3d-proton` + `dstorage.dll`) and any PlayStation overlay behavior.
+## Execution & Ruling-52 Safety Gates (`M36`, `M37`, rulings 7, 52, 71)
 
-## Verified `DS2.exe` hook & loader findings (`ahvonenj/ds2-arachnophobia-mod`)
+1. **Offline gate first (`D1`, `#443`):** Run
+   [../../sessions/ds2-d1-offline.toml](../../sessions/ds2-d1-offline.toml) on the Strix Halo
+   SteamOS computer to confirm unmodded offline gameplay (`flat3d-run` off, network off, no PSN
+   sign-in block) and record the installed `DS2.exe` SHA-256 before loading `version.dll`.
+2. **Zero hardcoded RVAs (Ruling 52):** Neither `include/ds2sbs/*.hpp` nor `src/*.cpp` contains any
+   hardcoded image-base address or fixed RVA jump (enforced in CI by
+   `tools/re/test_ds2_decima.py`). At runtime, `ds2sbs::pattern::FindUniqueInSpan` scans
+   `DS2.exe`'s `.text` section in full and requires **exact uniqueness (`count == 1`)** for both
+   `StreamingManager::StreamingManager` and the `gStreamingManager` RIP-relative store before
+   installing any hook. If a game update changes a signature (`count == 0` or `count > 1`), the
+   proxy logs a `ruling-52:` diagnostic line to `flat3d-ds2.log`, patches **zero** bytes, and lets
+   `DS2.exe` play unmodified flat.
+3. **Crash-reporter & loader-lock isolation:** `DllMain` checks `GetModuleFileNameW(nullptr)` for
+   `DS2.exe` (ignoring crash-reporter child executables in the game directory) and defers
+   `<SystemDirectory>\version.dll` `LoadLibraryW` and hook setup until the first post-attach
+   `version.dll` export call outside the NT PEB loader lock.
 
-- **Proxy DLL vector:** `DS2.exe` (verified on Steam build `1.10.89.0`) loads `version.dll` from the
-  executable folder under Windows/Proton without modifying game archives—the exact same proxy vector
-  already built in `games/alan-wake-2/proxy/` (`flat3d-aw2-proxy`). Crash-reporter child processes
-  also load `version.dll`, so `DllMain` must check `GetModuleFileNameW(nullptr)` for `DS2.exe`
-  before attaching hooks.
-- **Verified `.text` IDA byte patterns (`DS2.exe` v`1.10.89.0`):**
-  - `StreamingManager::StreamingManager`:
-    `48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 33 ED 48 8D 05`
-  - `StreamingManager` singleton store (`mov cs:gStreamingManager, rax`):
-    `48 89 05 ? ? ? ? E8 ? ? ? ? 33 D2 41 B8 F8 0A 00 00 48 8B C8 48 8B D8 E8`
-  - `IStreamingSystem*` lives at `*(StreamingManager + 0x578)`; calling
-    `system->AddEventListener(&listener)` delivers live `RTTIRefObject*` + `const RTTI*` pointers
-    for every streamed `CameraEntity` and `DSCameraParameter` instance.
-  - `tools/check_patterns.py` (`third_party/ds2-decima/check_patterns.py`) checks pattern uniqueness
-    offline against `DS2.exe`'s `.text` section before running on device.
+## Module Layout
 
-## Exact DS2 Decima camera & frustum RTTI layouts (`ShadelessFox/odradek`)
+| File | Role |
+|---|---|
+| `CMakeLists.txt` | C++20 CMake build producing `version.dll` via `cmake/clang-cl-xwin.cmake` (`kernel32`, `user32`, `dxgi`, `d3d12`) |
+| `version.def` | All 17 `version.dll` export ordinals (`@1`..`@17`) |
+| `include/ds2sbs/pattern_scan.hpp` | IDA-style (`?` and `??`) PE `.text` section scanner enforcing `count == 1` before RIP-relative target resolution |
+| `include/ds2sbs/decima_types.hpp` | `static_assert`-verified C++20 Decima math, `ViewFrustumInfo` (`0x60` B), `CameraState` (`+0x60`, `+0xd0`, `+0x110`, `+0x150`, `+0x1a0`), `CameraEntity`, `DSCameraParameter`, RTTI, and `IStreamingSystem` (`+0x578`) layouts matching `odradek_ds2_camera_types.json` |
+| `include/ds2sbs/stereo_camera.hpp` | Lateral `±0.5 * ipd_m` shift along `WorldTransform.Orientation.Col0` (camera right vector), asymmetric frustum convergence shear (`Left`/`Right` `+0x50`/`+0x54` and `CameraToProjected.m[2][0]`), per-eye `prev_world_to_projected[2]` history cache, and `F8`/`F9` state machine |
+| `src/proxy_version.cpp` | Loader-lock-safe 17-export `version.dll` forwarder, `DS2.exe` process filter, `flat3d-decima.ini` reader, and `flat3d-ds2.log` logger |
+| `src/camera_hook.cpp` | Pattern-scanned `StreamingManager` hook and `IStreamingSystem` (`+0x578`) RTTI listener tracking `DSCameraParameter` (`Around == 12`) and `CameraEntity` objects |
+| `src/sbs_present.cpp` | DXGI factory / `IDXGISwapChain::Present` wrapper, `3840x1080` `[0..1920)` / `[1920..3840)` Full-SBS viewport geometry, `vsync=0` override, and `VK_F8` / `VK_F9` polling |
 
-Extracted from `odradek-game-ds2` (`20,106` dumped DS2 RTTI types; full camera subset staged in
-`third_party/ds2-decima/odradek_ds2_camera_types.json`):
+## Cross-Compiling & Installing on Linux (`tools/build-win.sh --ds2`)
 
-| Decima RTTI Type | Base / Size | Key stereo fields & byte offsets |
-|---|---|---|
-| `ViewFrustumInfo` | `0x60` (`96` B) | `WorldTransform` (`+0`, `64` B: `Position` double-vec + `Orientation` `RotMatrix`), `Near` (`+64`, `f32`), `Far` (`+68`, `f32`), `Top` (`+72`, `f32`), `Bottom` (`+76`, `f32`), `Left` (`+80`, `f32`), `Right` (`+84`, `f32`), `ProjectionMode` (`+88`, `EProjectionMode`) |
-| `CameraState` | inherits `ViewFrustumInfo` (`+0`) | `BaseFrustum` (`+96`), `WorldToCamera` (`+208`, `Mat34`/`WorldTransform`), `CameraToProjected` (`+272`, `Mat44`), `ProjectedToCamera` (`+336`, `Mat44`), `WorldToProjected` (`+416`, `Mat44`) |
-| `CameraEntity` | inherits `Entity` (`+0`) | `Orientation` (`+232`, `WorldTransform`), `FOV` (`+980`, `f32`), `NearPlane` (`+1084`, `f32`), `FarPlane` (`+1088`, `f32`) |
-| `DSCameraParameter` | inherits `RTTIRefObject` (`+0`) | `Type` (`+40`, `Around == 12`), `BaseOffset` (`+48`), `Distance` (`+152`, `CameraParmFloat`, `.Val` at `+16`), `Offset` (`+208`), `FOV` (`+240`), `CenterShift` (`+304`), `DistanceAtRotXMin` (`+416`), `DistanceAtRotXMax` (`+440`), `NearPlane` (`+1232`) |
-| `EAAMode` | enum (`u8`/`u32`) | `0 = None`, `1 = FXAA`, `2 = SMAA_1X`, `3 = CustomJitter`, `4 = TAA`, `5 = PICO`, `6 = INTEL_TAA`, `7 = NX UPSCALER`, `8 = NX UPSCALER NATIVE` |
+Build and install into `${XDG_DATA_HOME:-$HOME/.local/share}/flat3d/bin/decima/version.dll` (and
+`dist/games/death-stranding-2/version.dll`):
 
-## Wiring plan for `D2` (`#445`) and `D3` (`#446`)
+```bash
+tools/build-win.sh --ds2 --install
+```
 
-1. **Rust proxy scaffold (`D2`, `#445`):** Clone `games/alan-wake-2/proxy` into a DS2 `version.dll`
-   proxy crate, drop in `third_party/ds2-decima/decima_rtti_sys.rs` + `pe_pattern_scan.rs` from
-   `cauldronloader/cauldron` (note Cauldron's own `cauldron_game_detection` stops at `ds.exe` DSDC
-   and does not detect `DS2.exe`, so our proxy owns `DS2.exe` initialization directly), and hook the
-   `CameraState` / `ViewFrustumInfo` update to log live `Position`, `FOV`, `Near`/`Far`, and
-   `CameraToProjected` matrices during gameplay and cutscenes.
-2. **Stereo render & `3840x1080` Full SBS (`D3`, `#446`):** Offset `CameraState.WorldTransform` by
-   `+/- IPD / 2` along the camera right basis vector and apply asymmetric `Left`/`Right` tangents
-   (`+80`, `+84`) or `CenterShift` (`+304`) before `CameraToProjected` (`+272`) and
-   `WorldToProjected` (`+416`) are consumed, outputting left (`0..1920`) and right (`1920..3840`)
-   into the `3840x1080` DX12 swapchain per `third_party/threshold-sbs/` (ruling 64; alternate-eye
-   fallback at 30+ real FPS/eye only if two-pass submission hits Decima job barriers under ruling 44).
+Preview the exact CMake / Ninja / install commands without running a compiler:
+
+```bash
+tools/build-win.sh --ds2 --install --dry-run
+```
+
+Or invoke CMake directly inside `$FLAT3D_BUILD_BOX`:
+
+```bash
+cmake -S games/death-stranding-2 -B "$HOME/.cache/flat-to-3d/build-ds2" -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/clang-cl-xwin.cmake" \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build "$HOME/.cache/flat-to-3d/build-ds2"
+```
+
+## `flat3d-decima.ini` Configuration & `D2` Hotkeys
+
+`crates/engine/src/injectors/decima.rs` writes `flat3d-decima.ini` beside `DS2.exe` from the
+recipe's optional `decima-ipd-mm` (`40.0..=85.0`, default `64.0`), `decima-convergence-m`
+(`0.5..=25.0`, default `3.0`), and `decima-stereo-mode` (`dual` or `aer`, default `dual`, rulings
+44 & 71) settings:
+
+```ini
+[decima]
+ipd_mm=64.0
+convergence_m=3.0
+stereo_mode=dual
+sbs_width=3840
+sbs_height=1080
+eye_width=1920
+eye_height=1080
+motion_blur=0
+chromatic_aberration=0
+vsync=0
+```
+
+| Hotkey | Action (`flat3d-ds2.log` records every transition) |
+|---|---|
+| `F8` (`VK_F8`) | Cycles single-view `D2` (`#445`) camera verification shifts: `left (-0.5*IPD)` -> `flat (center)` -> `right (+0.5*IPD)` ([../../sessions/ds2-d2-shift.toml](../../sessions/ds2-d2-shift.toml)) |
+| `F9` (`VK_F9`) | Toggles between `stereo-sbs (3840x1080)` (`dual` or `aer`) and `flat (center)` |

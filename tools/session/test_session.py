@@ -15,7 +15,7 @@ import session
 
 class SessionTests(unittest.TestCase):
     def test_repo_sessions_validate_and_render_without_private_paths(self):
-        files=sorted((ROOT/"sessions").glob("*.toml"));self.assertEqual(len(files),21)
+        files=sorted((ROOT/"sessions").glob("*.toml"));self.assertEqual(len(files),23)
         for p in files:
             d=session.load(p);self.assertEqual(session.validate(d,str(p)),[])
             out=session.render(d);self.assertIn(session.HEADER,out);self.assertNotIn("/home/",out);self.assertIn("{home}",out);self.assertIn("{state}",out);self.assertNotIn("{repo}",out)

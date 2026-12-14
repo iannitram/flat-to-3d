@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Flat to 3D — Death Stranding 2 (`steam:3280350`) loader-lock-safe `version.dll` proxy,
+// `DS2.exe` process filter, `flat3d-decima.ini` loader, and `flat3d-ds2.log` logger (#445, #448).
+//
+// Architectural credits:
+// - `games/alan-wake-2/proxy/src/lib.rs` (Flat to 3D, GPL-3.0-only): lazy `GetSystemDirectoryW` +
+//   `\version.dll` export resolution outside `DllMain` loader lock with exact x64 parameter lists.
+// - `ahvonenj/ds2-arachnophobia-mod` (`third_party/ds2-decima/ds2_camera_hooks.cpp`, GPL-3.0):
+//   `GetModuleFileNameW(nullptr)` `DS2.exe` guard so crash-reporter child processes in the game
+//   folder never activate hooks or clobber log files.
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include "ds2sbs/runtime.hpp"
+
+namespace ds2sbs {
+namespace {
+
+constexpr const wchar_t* kTargetExeName = L"DS2.exe";
+constexpr const wchar_t* kConfigFileName = L"flat3d-decima.ini";
+constexpr const wchar_t* kLogFileName = L"flat3d-ds2.log";
+
+std::mutex g_log_mutex;
+std::wstring g_game_dir;
+std::atomic<bool> g_is_ds2_process{false};
+std::once_flag g_real_version_once;
+HMODULE g_real_version_dll = nullptr;
+std::once_flag g_hooks_once;
+stereo::StereoCameraRig g_rig{};
+
+std::string TrimAscii(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
+                          s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+                          s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return std::string(s);
+}
+
+void LoadIniConfig() {
+    const std::wstring ini_path = g_game_dir + kConfigFileName;
+    FILE* f = _wfopen(ini_path.c_str(), L"rb");
+    if (!f) {
+        Log("config: %ls not found; using defaults (ipd_mm=64.0, convergence_m=3.0, stereo_mode=dual)",
+            kConfigFileName);
+        return;
+    }
+
+    stereo::StereoParams params = g_rig.Params();
+    char line_buf[512];
+    while (std::fgets(line_buf, sizeof(line_buf), f) != nullptr) {
+        const std::string line = TrimAscii(line_buf);
+        if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') {
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = TrimAscii(std::string_view(line).substr(0, eq));
+        const std::string val = TrimAscii(std::string_view(line).substr(eq + 1));
+
+        if (key == "ipd_mm") {
+            const float parsed = std::strtof(val.c_str(), nullptr);
+            if (parsed >= 40.0f && parsed <= 85.0f) {
+                params.ipd_mm = parsed;
+            }
+        } else if (key == "convergence_m") {
+            const float parsed = std::strtof(val.c_str(), nullptr);
+            if (parsed >= 0.5f && parsed <= 25.0f) {
+                params.convergence_m = parsed;
+            }
+        } else if (key == "stereo_mode") {
+            if (val == "aer") {
+                params.submission = stereo::SubmissionMode::Aer;
+            } else if (val == "dual") {
+                params.submission = stereo::SubmissionMode::Dual;
+            }
+        } else if (key == "sbs_width") {
+            const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
+            if (parsed >= 1280UL && parsed <= 16384UL) params.sbs_width = static_cast<std::uint32_t>(parsed);
+        } else if (key == "sbs_height") {
+            const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
+            if (parsed >= 720UL && parsed <= 8192UL) params.sbs_height = static_cast<std::uint32_t>(parsed);
+        } else if (key == "eye_width") {
+            const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
+            if (parsed >= 640UL && parsed <= 8192UL) params.eye_width = static_cast<std::uint32_t>(parsed);
+        } else if (key == "eye_height") {
+            const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
+            if (parsed >= 720UL && parsed <= 8192UL) params.eye_height = static_cast<std::uint32_t>(parsed);
+        } else if (key == "motion_blur") {
+            params.disable_motion_blur = (val == "0" || val == "false");
+        } else if (key == "chromatic_aberration") {
+            params.disable_chromatic_aberration = (val == "0" || val == "false");
+        } else if (key == "vsync") {
+            params.disable_vsync = (val == "0" || val == "false");
+        }
+    }
+    std::fclose(f);
+    g_rig.SetParams(params);
+    Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s sbs=%ux%u eye=%ux%u",
+        params.ipd_mm,
+        params.convergence_m,
+        params.submission == stereo::SubmissionMode::Aer ? "aer" : "dual",
+        params.sbs_width,
+        params.sbs_height,
+        params.eye_width,
+        params.eye_height);
+}
+
+HMODULE RealVersionModule() {
+    std::call_once(g_real_version_once, []() {
+        wchar_t sys_dir[MAX_PATH]{};
+        const UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+        if (n == 0 || n + 13 >= MAX_PATH) {
+            std::abort();
+        }
+        std::wstring full_path(sys_dir, n);
+        full_path += L"\\version.dll";
+        g_real_version_dll = LoadLibraryW(full_path.c_str());
+        if (g_real_version_dll == nullptr) {
+            std::abort();
+        }
+    });
+    return g_real_version_dll;
+}
+
+FARPROC ResolveVersionExport(const char* symbol) {
+    // Perform lazy one-time stereo hook initialization outside DllMain's loader lock on the first
+    // post-attach version.dll call inside `DS2.exe`.
+    if (g_is_ds2_process.load(std::memory_order_acquire)) {
+        std::call_once(g_hooks_once, []() {
+            LoadIniConfig();
+            const bool cam_ok = InstallDecimaCameraHooks();
+            if (cam_ok) {
+                InstallDxgiSbsHooks();
+            } else {
+                Log("ruling-52: camera pattern gate did not match uniquely; running unmodified flat");
+            }
+        });
+    }
+    FARPROC proc = GetProcAddress(RealVersionModule(), symbol);
+    if (proc == nullptr) {
+        std::abort();
+    }
+    return proc;
+}
+
+}  // namespace
+
+void Log(const char* fmt, ...) {
+    if (!g_is_ds2_process.load(std::memory_order_acquire) || g_game_dir.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    const std::wstring path = g_game_dir + kLogFileName;
+    FILE* f = _wfopen(path.c_str(), L"ab");
+    if (!f) return;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    std::fprintf(f, "[%02u:%02u:%02u.%03u] [pid:%lu] ",
+                 static_cast<unsigned>(st.wHour),
+                 static_cast<unsigned>(st.wMinute),
+                 static_cast<unsigned>(st.wSecond),
+                 static_cast<unsigned>(st.wMilliseconds),
+                 static_cast<unsigned long>(GetCurrentProcessId()));
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(f, fmt, args);
+    va_end(args);
+    std::fputc('\n', f);
+    std::fclose(f);
+}
+
+stereo::StereoCameraRig& GlobalRig() noexcept {
+    return g_rig;
+}
+
+}  // namespace ds2sbs
+
+// ---------------------------------------------------------------------------
+// 17 forwarded `version.dll` exports matching `version.def` (`@1`..`@17`)
+// ---------------------------------------------------------------------------
+
+extern "C" {
+
+BOOL WINAPI GetFileVersionInfoA(LPCSTR lptstrFilename, DWORD dwHandle, DWORD dwLen, LPVOID lpData) {
+    using Fn = BOOL(WINAPI*)(LPCSTR, DWORD, DWORD, LPVOID);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoA"))(
+        lptstrFilename, dwHandle, dwLen, lpData);
+}
+
+BOOL WINAPI GetFileVersionInfoByHandle(DWORD dwFlags, HANDLE hFile, LPVOID* lplpData, PDWORD pdwLen) {
+    using Fn = BOOL(WINAPI*)(DWORD, HANDLE, LPVOID*, PDWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoByHandle"))(
+        dwFlags, hFile, lplpData, pdwLen);
+}
+
+BOOL WINAPI GetFileVersionInfoExA(DWORD dwFlags, LPCSTR lpwstrFilename, DWORD dwHandle, DWORD dwLen,
+                                  LPVOID lpData) {
+    using Fn = BOOL(WINAPI*)(DWORD, LPCSTR, DWORD, DWORD, LPVOID);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoExA"))(
+        dwFlags, lpwstrFilename, dwHandle, dwLen, lpData);
+}
+
+BOOL WINAPI GetFileVersionInfoExW(DWORD dwFlags, LPCWSTR lpwstrFilename, DWORD dwHandle, DWORD dwLen,
+                                  LPVOID lpData) {
+    using Fn = BOOL(WINAPI*)(DWORD, LPCWSTR, DWORD, DWORD, LPVOID);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoExW"))(
+        dwFlags, lpwstrFilename, dwHandle, dwLen, lpData);
+}
+
+DWORD WINAPI GetFileVersionInfoSizeA(LPCSTR lptstrFilename, LPDWORD lpdwHandle) {
+    using Fn = DWORD(WINAPI*)(LPCSTR, LPDWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoSizeA"))(
+        lptstrFilename, lpdwHandle);
+}
+
+DWORD WINAPI GetFileVersionInfoSizeExA(DWORD dwFlags, LPCSTR lpwstrFilename, LPDWORD lpdwHandle) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPCSTR, LPDWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoSizeExA"))(
+        dwFlags, lpwstrFilename, lpdwHandle);
+}
+
+DWORD WINAPI GetFileVersionInfoSizeExW(DWORD dwFlags, LPCWSTR lpwstrFilename, LPDWORD lpdwHandle) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPCWSTR, LPDWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoSizeExW"))(
+        dwFlags, lpwstrFilename, lpdwHandle);
+}
+
+DWORD WINAPI GetFileVersionInfoSizeW(LPCWSTR lptstrFilename, LPDWORD lpdwHandle) {
+    using Fn = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoSizeW"))(
+        lptstrFilename, lpdwHandle);
+}
+
+BOOL WINAPI GetFileVersionInfoW(LPCWSTR lptstrFilename, DWORD dwHandle, DWORD dwLen, LPVOID lpData) {
+    using Fn = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("GetFileVersionInfoW"))(
+        lptstrFilename, dwHandle, dwLen, lpData);
+}
+
+DWORD WINAPI VerFindFileA(DWORD uFlags, LPSTR szFileName, LPSTR szWinDir, LPSTR szAppDir,
+                          LPSTR szCurDir, PUINT lpuCurDirLen, LPSTR szDestDir, PUINT lpuDestDirLen) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, LPSTR, LPSTR, LPSTR, PUINT, LPSTR, PUINT);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerFindFileA"))(
+        uFlags, szFileName, szWinDir, szAppDir, szCurDir, lpuCurDirLen, szDestDir, lpuDestDirLen);
+}
+
+DWORD WINAPI VerFindFileW(DWORD uFlags, LPWSTR szFileName, LPWSTR szWinDir, LPWSTR szAppDir,
+                          LPWSTR szCurDir, PUINT lpuCurDirLen, LPWSTR szDestDir,
+                          PUINT lpuDestDirLen) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, LPWSTR, LPWSTR, LPWSTR, PUINT, LPWSTR, PUINT);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerFindFileW"))(
+        uFlags, szFileName, szWinDir, szAppDir, szCurDir, lpuCurDirLen, szDestDir, lpuDestDirLen);
+}
+
+DWORD WINAPI VerInstallFileA(DWORD uFlags, LPSTR szSrcFileName, LPSTR szDestFileName,
+                             LPSTR szSrcDir, LPSTR szDestDir, LPSTR szCurDir, LPSTR szTmpFile,
+                             PUINT lpuTmpFileLen) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, LPSTR, LPSTR, LPSTR, LPSTR, LPSTR, PUINT);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerInstallFileA"))(
+        uFlags, szSrcFileName, szDestFileName, szSrcDir, szDestDir, szCurDir, szTmpFile,
+        lpuTmpFileLen);
+}
+
+DWORD WINAPI VerInstallFileW(DWORD uFlags, LPWSTR szSrcFileName, LPWSTR szDestFileName,
+                             LPWSTR szSrcDir, LPWSTR szDestDir, LPWSTR szCurDir, LPWSTR szTmpFile,
+                             PUINT lpuTmpFileLen) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, PUINT);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerInstallFileW"))(
+        uFlags, szSrcFileName, szDestFileName, szSrcDir, szDestDir, szCurDir, szTmpFile,
+        lpuTmpFileLen);
+}
+
+DWORD WINAPI VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, DWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerLanguageNameA"))(
+        wLang, szLang, cchLang);
+}
+
+DWORD WINAPI VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang) {
+    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, DWORD);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerLanguageNameW"))(
+        wLang, szLang, cchLang);
+}
+
+BOOL WINAPI VerQueryValueA(LPCVOID pBlock, LPCSTR lpSubBlock, LPVOID* lplpBuffer, PUINT puLen) {
+    using Fn = BOOL(WINAPI*)(LPCVOID, LPCSTR, LPVOID*, PUINT);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerQueryValueA"))(
+        pBlock, lpSubBlock, lplpBuffer, puLen);
+}
+
+BOOL WINAPI VerQueryValueW(LPCVOID pBlock, LPCWSTR lpSubBlock, LPVOID* lplpBuffer, PUINT puLen) {
+    using Fn = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerQueryValueW"))(
+        pBlock, lpSubBlock, lplpBuffer, puLen);
+}
+
+}  // extern "C"
+
+BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(instance);
+
+        wchar_t exe_path[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            return TRUE;
+        }
+        const wchar_t* slash_back = std::wcsrchr(exe_path, L'\\');
+        const wchar_t* slash_fwd = std::wcsrchr(exe_path, L'/');
+        const wchar_t* sep = slash_back;
+        if (slash_fwd != nullptr && (sep == nullptr || slash_fwd > sep)) {
+            sep = slash_fwd;
+        }
+        const wchar_t* basename = sep != nullptr ? (sep + 1) : exe_path;
+        if (_wcsicmp(basename, ds2sbs::kTargetExeName) != 0) {
+            // Child helper executable (such as the crash reporter): leave untouched and silent.
+            return TRUE;
+        }
+
+        if (sep != nullptr) {
+            ds2sbs::g_game_dir.assign(exe_path, static_cast<std::size_t>((sep + 1) - exe_path));
+        }
+        ds2sbs::g_is_ds2_process.store(true, std::memory_order_release);
+        DeleteFileW((ds2sbs::g_game_dir + ds2sbs::kLogFileName).c_str());
+        ds2sbs::Log("flat3d-ds2-proxy: attached to DS2.exe (loader-lock safe; hooks arm on first version.dll call)");
+    }
+    return TRUE;
+}

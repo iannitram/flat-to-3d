@@ -24,7 +24,7 @@
 #     produce verified RVAs and unique .text byte patterns in
 #     docs/hooks/3280350-death-stranding-2.md; zero hardcoded addresses in runtime code
 #   - Custom Windows x64 proxy DLL in games/death-stranding-2/, cross-compiled on Linux
-#     with clang-cl + lld-link + xwin (or rustc --target x86_64-pc-windows-msvc)
+#     with clang-cl + lld-link + xwin via `tools/build-win.sh --ds2 --install`
 #   - Camera & projection shift (D2, #445): hooks Decima's view-projection matrix / camera
 #     constant buffer to apply symmetric lateral IPD offset and frustum convergence shift
 #   - Full SBS frame output (D3, #446): preserves per-eye previous view-projection state
@@ -35,17 +35,18 @@
 #
 # Route transition to works-now (D1 #443 -> DR #444 -> D2-D4 #445-#447 -> D6 #448 -> D5 #449):
 #   - Stays stereo-status: build during D1-D6 development so flat3d-run launches flat
-#   - D6 (#448) adds crates/engine/src/injectors/decima.rs behind A2's route seam (#434)
-#     with A3 change-journal apply/undo (#435) and adds explicit `route: decima` (#433)
+#   - D6 (#448) wires crates/engine/src/injectors/decima.rs behind A2's route seam (#434)
+#     with A3 change-journal apply/undo (#435) and explicit `route: decima` (#433)
 #   - D5 (#449) promotes stereo-status to works-now only after a full session (delivery,
 #     fight, cutscene, pause) passes on Xreal One Pro glasses at the ruling 66 bar (M38)
 
 name: DEATH STRANDING 2: ON THE BEACH
 stereo-status: build
+route: decima
 stereo-route: build: decima camera hook, full sbs 3840x1080
 stereo-engine: decima
 stereo-api: dx12
 stereo-mod: none
 stereo-free: yes
 stereo-safe: yes
-stereo-checked: 2026-12-11
+stereo-checked: 2026-12-13

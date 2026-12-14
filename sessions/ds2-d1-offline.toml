@@ -1,0 +1,52 @@
+schema = 1
+name = "ds2-d1-offline"
+title = "DS2 D1 Offline"
+q = "Q13"
+issues = [443]
+spec = ["M36"]
+device = ["z13"]
+done_when = "Before any proxy DLL is injected into DEATH STRANDING 2: ON THE BEACH (steam:3280350), DS2.exe SHA-256 and pattern uniqueness are recorded and unmodded single-player gameplay is reached with the network off, with Direct3D 12 (vkd3d-proton) and PlayStation PC SDK offline behavior documented."
+
+[[step]]
+id = "exe"
+kind = "ask"
+who = "you"
+section = "setup"
+text = "Enter the full path to the installed DS2.exe on the SteamOS Z13."
+
+[[step]]
+id = "hash"
+kind = "cmd"
+who = "script"
+section = "setup"
+text = "Record installed DS2.exe SHA-256 digest for docs/hooks/3280350-death-stranding-2.md."
+run = ["sha256sum", "{ans:exe}"]
+
+[[step]]
+id = "patterns"
+kind = "cmd"
+who = "script"
+section = "setup"
+text = "Check Decima StreamingManager .text byte-pattern uniqueness (count == 1) read-only."
+run = ["python3", "{repo}/third_party/ds2-decima/check_patterns.py", "{ans:exe}"]
+optional = true
+
+[[step]]
+id = "network-off"
+kind = "ask"
+who = "you"
+text = "Disable Wi-Fi and Ethernet on SteamOS and confirm 3280350-death-stranding-2.recipe is still stereo-status: build (unmodded flat launch)."
+
+[[step]]
+id = "api-overlay"
+kind = "ask"
+who = "you"
+text = "Launch DEATH STRANDING 2: ON THE BEACH from Steam offline and record the active graphics API (DX12 / vkd3d-proton + dstorage.dll) and any PlayStation PC SDK overlay or PSN prompt behavior."
+
+[[step]]
+id = "offline-gameplay"
+kind = "check"
+who = "you"
+section = "check"
+text = "Active single-player gameplay is reached with the network off and no PSN sign-in block."
+gate = true

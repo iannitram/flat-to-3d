@@ -1,0 +1,53 @@
+schema = 1
+name = "ds2-d2-shift"
+title = "DS2 D2 Camera Shift"
+q = "Q13"
+issues = [445]
+spec = ["M37"]
+device = ["z13", "xreal"]
+after = ["ds2-d1-offline"]
+done_when = "With the pattern-scanned Decima version.dll proxy cross-built and staged next to DS2.exe offline, flat3d-ds2.log confirms unique .text pattern matches (count == 1) and pressing F8 shifts the live Decima camera cleanly across -0.5*IPD (left), 0 (flat center), and +0.5*IPD (right) without crashes."
+
+[[step]]
+id = "build-proxy"
+kind = "cmd"
+who = "you"
+section = "setup"
+text = "Cross-compile and install the Death Stranding 2 Decima version.dll proxy into {data}/flat3d/bin/decima/version.dll."
+run = ["bash", "{repo}/tools/build-win.sh", "--ds2", "--install"]
+
+[[step]]
+id = "proxy-installed"
+kind = "cmd"
+who = "script"
+section = "setup"
+text = "Confirm {data}/flat3d/bin/decima/version.dll exists."
+run = ["test", "-f", "{data}/flat3d/bin/decima/version.dll"]
+
+[[step]]
+id = "glasses-3d"
+kind = "cmd"
+who = "script"
+text = "Confirm Xreal One Pro glasses are connected in 3840x1080 Full-SBS 3D mode."
+run = ["flat3d-inject", "status", "--json"]
+expect_json = { "/data/glasses" = "3d" }
+
+[[step]]
+id = "cycle-f8"
+kind = "ask"
+who = "you"
+text = "Launch DEATH STRANDING 2: ON THE BEACH offline in 3840x1080 borderless mode with version.dll and flat3d-decima.ini staged, then press F8 in gameplay and a cutscene to cycle -0.5*IPD, 0 (flat), and +0.5*IPD."
+
+[[step]]
+id = "log-audit"
+kind = "ask"
+who = "you"
+text = "Inspect flat3d-ds2.log next to DS2.exe and record the logged StreamingManager unique match RVA, IStreamingSystem listener status, and live camera right-vector shift entries."
+
+[[step]]
+id = "shift-verified"
+kind = "check"
+who = "you"
+section = "check"
+text = "F8 shifts the Decima camera laterally left (-0.5*IPD), center (0), and right (+0.5*IPD) with asymmetric frustum convergence and zero crashes, or aborts cleanly to flat if a pattern count != 1."
+gate = true
