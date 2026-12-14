@@ -1,0 +1,96 @@
+schema = 1
+name = "g1b-control-threshold"
+title = "G1b Control Threshold DX12 Evaluation"
+q = "Q9"
+issues = [451]
+spec = ["M21", "M22"]
+device = ["z13", "xreal"]
+after = ["q0"]
+done_when = "games/control cross-compiles to a Quiver-free Windows x64 version.dll, loads into Control_DX12.exe (Steam build 21225456) under Proton with Xreal One Pro in 3840x1080 Full-SBS 3D mode, logs per-frame 1920x1080/eye stereo composition and per-eye history swaps, and yields SBS disparity + MangoHud real-fps measurements back-to-back against sessions/g1-geo11.toml so the owner can rule on #451."
+
+[[step]]
+id = "build-proxy"
+section = "setup"
+kind = "cmd"
+who = "you"
+text = "Cross-compile and install the Quiver-free Control threshold DX12 version.dll harness into {data}/flat3d/bin/control-sbs/version.dll."
+run = ["bash", "{repo}/tools/build-win.sh", "--control", "--install"]
+
+[[step]]
+id = "proxy-installed"
+section = "setup"
+kind = "cmd"
+who = "script"
+text = "Confirm {data}/flat3d/bin/control-sbs/version.dll is installed."
+run = ["test", "-f", "{data}/flat3d/bin/control-sbs/version.dll"]
+
+[[step]]
+id = "glasses-3d"
+section = "each-run"
+kind = "cmd"
+who = "script"
+text = "Confirm Xreal One Pro glasses are connected in 3840x1080 Full-SBS 3D mode."
+run = ["flat3d-inject", "status", "--json"]
+expect_json = { "/data/glasses" = "3d" }
+
+[[step]]
+id = "prep-state"
+section = "each-run"
+kind = "cmd"
+who = "script"
+text = "Ensure {state}/captures and {state}/mangohud output folders exist."
+run = ["mkdir", "-p", "{state}/captures", "{state}/mangohud"]
+
+[[step]]
+id = "proton-run"
+section = "each-run"
+kind = "ask"
+who = "you"
+text = "Copy {data}/flat3d/bin/control-sbs/version.dll next to Control_DX12.exe, launch Control Ultimate Edition (Steam 870780, build 21225456) under Proton with WINEDLLOVERRIDES=version=n,b and -dx12 in borderless mode, test F8 stereo toggle and mouse menu navigation in the first office area, save an SBS screenshot to {state}/captures/control-threshold-1.png and a MangoHud log to {state}/mangohud/, copy flat3d-control-threshold.log to {state}/control-threshold.log, then remove version.dll and flat3d-control-threshold.log from the game folder."
+
+[[step]]
+id = "telemetry-log"
+section = "check"
+kind = "cmd"
+who = "script"
+text = "Verify per-frame Full-SBS telemetry and per-eye history swap lines in {state}/control-threshold.log."
+run = ["grep", "-E", "telemetry: frame=", "{state}/control-threshold.log"]
+expect = "telemetry: frame="
+
+[[step]]
+id = "disparity"
+section = "check"
+kind = "measure"
+who = "you"
+text = "Measure stereo pixel disparity from the 3840x1080 DX12 Full-SBS capture."
+tool = "disparity"
+input = "{state}/captures/control-threshold-*.png"
+args = ["--layout", "sbs"]
+optional = false
+
+[[step]]
+id = "fps-30"
+section = "check"
+kind = "measure"
+who = "you"
+text = "Verify 30+ real fps at 1920x1080 per eye (ruling 66)."
+tool = "fps"
+input = "{state}/mangohud/*.csv"
+args = ["--min", "30"]
+optional = false
+
+[[step]]
+id = "ab-verdict"
+section = "check"
+kind = "check"
+who = "you"
+text = "Compare DX12 threshold Full-SBS back-to-back against sessions/g1-geo11.toml: March 2025 shadows/reflections render without the 35/41 DX11 shader-rot defects, CoherentUIGT HUD sits at ~0 px screen depth without 32:9 stretch, mouse x mod 1920 works across both halves, and removing version.dll leaves Control clean."
+gate = true
+
+[[trouble]]
+symptom = "glasses not in 3D mode"
+cause = "Hold the Mode button on the Xreal One Pro glasses for 2 seconds until 3840x1080 @ 60 Hz Full-SBS activates."
+
+[[trouble]]
+symptom = "window stays 1920x1080 instead of widening to 3840x1080"
+cause = "Switch Control from exclusive fullscreen to borderless windowed in renderer.ini and verify the active display mode is 3840x1080."
