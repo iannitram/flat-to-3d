@@ -1,0 +1,43 @@
+# 007 First Light (Steam appid 3768760, store key steam:3768760)
+#
+# Target binary & runtime (`docs/hooks/3768760-007-first-light.md`, FR #288):
+#   - Executable: `Retail/007FirstLight.exe` v1.3.2.0 (Steam build `26430236`,
+#     size `65,055,112` bytes, SHA-256
+#     `f92c0e8600aa3b692a437f2c0795068f509db1a73a4794b619e6d60bd5d35c43`)
+#   - Engine / API: IO Interactive Glacier Engine (project code name KNT), Direct3D 12
+#     under Proton (`vkd3d-proton`)
+#   - Safety (ruling 7, #290): single-player only, no anti-cheat, Denuvo removed
+#     2026-07-24; `glacier-offline: yes` refuses non-loopback WinSock outbound
+#     connections so the game runs in its verified `"Continue in offline mode"` state
+#     and a modified client never talks to IOI online servers
+#
+# Stereo hook architecture (`games/007-first-light/`, SPEC M31, rulings 52, 64, 67, 70):
+#   - Cross-compiled Windows x64 `Retail/dinput8.dll` proxy built on Linux via
+#     `tools/build-win.sh --007 --install` (`clang-cl` + `lld-link` + `xwin`)
+#   - Verifies all 11 required Glacier signatures against FR (#288)'s 17 verified rows
+#     (RVA-first with unique `.text` masked byte-pattern fallback; refuses to flat on
+#     mismatch)
+#   - Activates Glacier's built-in `ZRenderVRDeviceDummy` (`[ZRenderDevice + 0x17cc0]`)
+#     in `stereo3d` mode (`+0x780 = 1`, `SetMode(1)`, `Activate()`, `view_count == 2`),
+#     locks virtual HMD pose to identity so Bond's camera and aiming remain 100%
+#     gamepad-driven (ruling 67), and composites `1920x1080` left/right eye views into
+#     the `3840x1080` DX12 swapchain backbuffer (`1920x1080` borderless aspect spoof)
+#
+# Readiness gate (F2 #291 -> F3 #294 -> F4 #295 -> F5 #296 -> F7 #298 -> F6):
+#   - Stays `stereo-status: build` until on-device F2-F6 sessions pass on Strix Halo +
+#     Xreal One Pro glasses at >= 30 real fps (ruling 66)
+
+name: 007 First Light
+stereo-status: build
+route: glacier
+stereo-route: build: glacier dummy vr device stereo3d, full sbs 3840x1080
+stereo-engine: glacier
+stereo-api: dx12
+stereo-mod: https://github.com/OrfeasZ/ZKntSDK
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-13
+glacier-exe-dir: Retail
+glacier-ipd-mm: 64.0
+glacier-checked-build: 26430236
+glacier-offline: yes

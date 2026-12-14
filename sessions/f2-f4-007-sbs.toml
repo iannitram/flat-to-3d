@@ -1,0 +1,89 @@
+schema = 1
+name = "f2-f4-007-sbs"
+title = "007 First Light F2-F5 Glacier stereo3d & 3840x1080 Full-SBS under Proton"
+q = "Q13"
+issues = [291, 294, 295, 296]
+spec = ["M31"]
+device = ["z13", "xreal"]
+done_when = "games/007-first-light cross-builds to Retail/dinput8.dll, loads into 007FirstLight.exe (v1.3.2.0, Steam build 26430236) under Proton in offline mode, verifies all 11 FR #288 Glacier signatures, activates ZRenderVRDeviceDummy in stereo3d mode (+0x2ae == 1, view_count == 2) with identity gamepad-locked HMD pose, and presents both 1920x1080 eyes side by side across the 3840x1080 Xreal One Pro display."
+
+[[step]]
+id = "build-plugin"
+section = "setup"
+kind = "cmd"
+who = "you"
+text = "Cross-compile games/007-first-light inside {build_box} and install into {data}/flat3d/bin/glacier/dinput8.dll."
+run = ["bash", "{repo}/tools/build-win.sh", "--007", "--install"]
+
+[[step]]
+id = "plugin-installed"
+section = "setup"
+kind = "cmd"
+who = "script"
+text = "Confirm {data}/flat3d/bin/glacier/dinput8.dll exists."
+run = ["test", "-f", "{data}/flat3d/bin/glacier/dinput8.dll"]
+
+[[step]]
+id = "exe"
+section = "setup"
+kind = "ask"
+who = "you"
+text = "Path to installed Retail/007FirstLight.exe (v1.3.2.0, Steam build 26430236)."
+
+[[step]]
+id = "exe-sha256"
+section = "setup"
+kind = "cmd"
+who = "script"
+text = "Verify 007FirstLight.exe SHA-256 matches FR #288 verified build 26430236."
+run = ["sha256sum", "{ans:exe}"]
+expect = "f92c0e8600aa3b692a437f2c0795068f509db1a73a4794b619e6d60bd5d35c43"
+
+[[step]]
+id = "glasses-3d"
+section = "each-run"
+kind = "cmd"
+who = "script"
+text = "Confirm Xreal One Pro glasses are connected in 3840x1080 Full-SBS 3D mode."
+run = ["flat3d-inject", "status", "--json"]
+expect_json = { "/data/glasses" = "3d" }
+
+[[step]]
+id = "prep-state"
+section = "each-run"
+kind = "cmd"
+who = "script"
+text = "Ensure {state} session capture directory exists."
+run = ["mkdir", "-p", "{state}"]
+
+[[step]]
+id = "proton-run"
+section = "each-run"
+kind = "ask"
+who = "you"
+text = "Stage Retail/dinput8.dll and Retail/flat3d-glacier.ini (offline=1, ipd_mm=64.0), launch 007 First Light under Proton with WINEDLLOVERRIDES=dinput8=n,b and frame generation off, choose Continue in offline mode, load a mission save, test VK_F8 stereo3d/cinema toggle and gamepad camera aiming, copy Retail/flat3d-glacier.log to {state}/flat3d-glacier.log, and exit cleanly."
+
+[[step]]
+id = "verify-dummy-active"
+section = "check"
+kind = "cmd"
+who = "script"
+text = "Verify ZRenderVRDeviceDummy stereo3d activation (+0x2ae=1, view_count=2) in {state}/flat3d-glacier.log."
+run = ["grep", "-F", "active(+0x2ae)=1 view_count(slot14/+0x1e0)=2", "{state}/flat3d-glacier.log"]
+expect = "view_count"
+
+[[step]]
+id = "owner-gate"
+section = "check"
+kind = "check"
+who = "you"
+text = "007 First Light runs offline in true 3840x1080 Full-SBS stereo on the Xreal One Pro glasses with gamepad-locked camera/aiming (zero head-steering), VK_F8 toggles stereo3d <-> flat cleanly, and HUD/menus remain readable without crashes."
+gate = true
+
+[[trouble]]
+symptom = "plugin-installed fails with file missing"
+cause = "Run tools/build-win.sh --007 --install inside {build_box} after unpacking the xwin Windows SDK."
+
+[[trouble]]
+symptom = "flat3d-glacier.log logs ruling-52 REFUSED"
+cause = "Steam updated 007FirstLight.exe past build 26430236; verify exe-sha256 and re-run FR hook verification."
