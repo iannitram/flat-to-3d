@@ -1,10 +1,10 @@
 //! Per-route [`RouteHandler`] trait seam, pin fetching orchestration, journal-only reuse, and
-//! transactional staging (`#298`, `#433`, `#434`, `#435`, `#437`, `#441`, `#448`, rulings 74, 75
-//! & 77).
+//! transactional staging (`#41`, `#298`, `#433`, `#434`, `#435`, `#437`, `#441`, `#448`, rulings
+//! 74, 75 & 77).
 //!
 //! # Architectural Role
 //! `injectors` connects declarative per-game recipes (`recipes/*.recipe`) to self-contained engine
-//! route modules (`uevr`, `geo11`, `sm2vr`, `decima`, `glacier`, `aw2`, and upcoming per-game
+//! route modules (`uevr`, `geo11`, `sm2vr`, `decima`, `glacier`, `ac7`, `aw2`, and upcoming per-game
 //! routes) behind a single [`RouteHandler`] trait, store-neutral [`InstalledGame`] targets, and
 //! unified per-game change journals ([`crate::undo::Journal`] and [`crate::epic_user_settings`]).
 //! Both CLI setup (`flat3d-inject inject <appid>`) and launch-time preparation (`flat3d-run` via
@@ -46,6 +46,8 @@ use crate::undo::{self, Journal};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// ACE COMBAT 7: SKIES UNKNOWN (`ac7-sbs`) clean-room UE 4.18 `IStereoRendering` `version.dll` proxy.
+pub mod ac7;
 /// Alan Wake 2 (Northlight engine) `renderer.ini` JSON patcher and `version.dll` proxy staging.
 pub mod aw2;
 /// DEATH STRANDING 2: ON THE BEACH (Decima engine) `version.dll` proxy and `flat3d-decima.ini` staging.
@@ -122,7 +124,7 @@ pub trait RouteHandler: Sync {
 }
 
 /// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`,
-/// `decima`, `glacier`).
+/// `decima`, `glacier`, `ac7-sbs`).
 pub const ROUTES: &[&dyn RouteHandler] = &[
     &uevr::ROUTE,
     &geo11::ROUTE,
@@ -130,6 +132,7 @@ pub const ROUTES: &[&dyn RouteHandler] = &[
     &sm2vr::ROUTE,
     &decima::ROUTE,
     &glacier::ROUTE,
+    &ac7::ROUTE,
 ];
 
 /// Looks up a [`RouteHandler`] by exact `id` inside a caller-supplied `routes` slice.
