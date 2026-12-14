@@ -20,9 +20,10 @@ while (($#)); do
     --sm2) build_target=sm2; shift ;;
     --007) build_target=007; shift ;;
     --ac7) build_target=ac7; shift ;;
+    --control) build_target=control; shift ;;
     --target)
       if (($# < 2)); then
-        printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, or ac7)' >&2
+        printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, ac7, or control)' >&2
         exit 2
       fi
       build_target="$2"
@@ -40,9 +41,9 @@ while (($#)); do
 done
 
 case "$build_target" in
-  uevr|ds2|sm2|007|ac7) ;;
+  uevr|ds2|sm2|007|ac7|control) ;;
   *)
-    printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, or ac7)\n' "$build_target" >&2
+    printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, ac7, or control)\n' "$build_target" >&2
     exit 2
     ;;
 esac
@@ -164,6 +165,10 @@ fi
 
 if [[ "$build_target" == ac7 ]]; then
   build_cmake_dll_target "ace-combat-7" "ac7-cmake" "version.dll" "ace-combat-7" "ac7-sbs"
+fi
+
+if [[ "$build_target" == control ]]; then
+  build_cmake_dll_target "control" "control-cmake" "version.dll" "control" "control-sbs"
 fi
 
 check_xwin_libs

@@ -1,0 +1,43 @@
+# Control Ultimate Edition (Steam appid 870780, store key steam:870780)
+#
+# Target binary & runtime (`docs/hooks/870780-control.md`, GR #287; `docs/notes/research/games/870780-control.md`):
+#   - Store / install: Steam appid 870780, Steam build id 21225456 (March 2025 update series)
+#   - Engine / API: Remedy Northlight (`0.0.518.2177`), Direct3D 11 (`Control_DX11.exe`,
+#     SHA-256 `0b0d1023d13ccf532d58374f320ea67ee9517465e7015cf4e5e29156afd03160`,
+#     `d3d_rmdwin7_f.dll` SHA-256 `8811716b71ec719c666142a371f8205bb20fc42f2349e4f076437824053ced90`)
+#   - Safety (ruling 7): single-player offline Steamworks title, zero anti-cheat, no DRM wrapper
+#
+# Shipped 1.0 baseline route (`SPEC M21`, `SPEC M22`, rulings 43, 56, 57, 64, 66, 67, 74, 75):
+#   - Route: `route: geo11` (`crates/engine/src/injectors/geo11.rs`) staging Geo-11 `0.7.12`
+#     (`d3d11.dll`, `nvapi64.dll`, `d3dxdm.ini` with `direct_mode=sbs`, `dm_separation=40`,
+#     `dm_convergence=2.0`) over Losti & Masterotaku's Control 3D fix `1.01` (`geo11-fix: control-fix`)
+#   - Proxy conflict cleanup (`geo11-remove-first: dxgi.dll`): moves any pre-existing DX12 scaler
+#     `dxgi.dll` to `dxgi.dll.flat3d-backup` inside the unified change journal (`M40`, ruling 75) so
+#     `flat3d-inject undo 870780` (or flat fallback launches) restores the game directory byte-for-byte
+#   - Stays `stereo-status: build` while `geo11` and `control-fix` pins remain `TBD-at-pin` and
+#     hardware verification (`sessions/g1-geo11.toml`, `sessions/g4-control.toml`) is pending
+#
+# Peer DX12 evaluation (`#451`, `AndrewGaspar/threshold` MIT):
+#   - `GR` `#287` proved 35 of 41 shader hashes in the 2019 `1.01` DX11 fix no longer load on Steam
+#     build `21225456`
+#   - `games/control/` (`tools/build-win.sh --control`) builds a Quiver-free `version.dll` DX12
+#     `3840x1080` Full-SBS harness around `third_party/threshold-sbs/` (`sessions/g1b-control-threshold.toml`);
+#     switching this recipe from `route: geo11` to a DX12 `threshold` route awaits back-to-back
+#     Strix Halo + Xreal One Pro A/B measurements and an explicit owner ruling amending `M21`/`M22`
+
+name: Control Ultimate Edition
+route: geo11
+stereo-status: build
+stereo-route: geo-11 + full sbs 3840x1080 (control_dx11.exe; threshold dx12 evaluated in #451)
+stereo-engine: northlight
+stereo-api: dx11
+stereo-mod: https://helixmod.blogspot.com/2019/10/control-3d-vision-ready-fix-losti-v100.html
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-13
+geo11-fix: control-fix
+geo11-exe: Control_DX11.exe
+geo11-layout: sbs
+geo11-separation: 40
+geo11-convergence: 2.0
+geo11-remove-first: dxgi.dll
