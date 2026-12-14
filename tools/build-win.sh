@@ -132,7 +132,7 @@ build_cmake_dll_target() {
   fi
   for tool in cmake ninja clang-cl lld-link; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-      printf 'required Windows C++ cross-build tool %s is missing; run inside $FLAT3D_BUILD_BOX\n' "$tool" >&2
+      printf "required Windows C++ cross-build tool %s is missing; run inside \$FLAT3D_BUILD_BOX\n" "$tool" >&2
       exit 3
     fi
   done

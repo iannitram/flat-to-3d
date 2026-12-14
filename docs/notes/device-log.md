@@ -27,3 +27,20 @@ Append-only. One entry per device test or change: the time, what changed, the st
 **Not done (still owed on #427):** Game Mode. Whether gamescope picks 3840x1080 by itself, what it does during the 1.87 s drop, and the same test picture there.
 
 **Undo:** nothing to undo. The glasses return to normal mode from their own menu or after a restart.
+
+## 2026-12-14: X0/X5 host, packaging, install, and 3D-mode detection (#427, #315, #129, #134)
+
+**State:** SteamOS Desktop Mode (KDE on Wayland), Xreal One Pro on USB-C (`card0-DP-1`).
+
+| What | Result |
+|---|---|
+| `packaging/build-appimage.sh` | exit 0 (`dist/Flat_to_3D-x86_64.AppImage`, `8.7M`) |
+| `packaging/build-decky.sh` | exit 0 (`dist/flat-to-3d.zip`, `1.4M`) |
+| `flat3d-inject install` | exit 0; installed `flat3d-inject`, `flat3d-run`, `recipes/*.recipe`, `displays/xreal-one-pro.display`, `systems/steamos-strix-halo.system` into `$HOME/.local/{bin,share/flat3d}` |
+| `flat3d-inject doctor --json` | exit 0 (`"ok": true`); all checks green (`glasses`, `displays`: `1 display profile (Xreal One Pro)`, `wrapper`, `steam`, `pins`, `injector`, `system`: `SteamOS on Strix Halo`) |
+| `flat3d-inject status --json` (normal mode) | exit 0 (`"glasses": "normal"`, `Xreal One Pro connected on card0-DP-1 in normal mode (1920x1080)`) |
+| `flat3d-inject status --json` (Full SBS 3D mode) | exit 0 (`"glasses": "3d"`, `Xreal One Pro connected on card0-DP-1 in 3D mode (3840x1080 @ 60 Hz)`) |
+
+**Not done (deferred):** Game Mode `gamescope` 3840x1080 hotplug check (#427) and Decky QAM UI load in Game Mode (#134).
+
+**Undo:** `flat3d-inject uninstall` removes `$HOME/.local/bin/{flat3d-inject,flat3d-run}` and the manifest-tracked files under `$HOME/.local/share/flat3d`.

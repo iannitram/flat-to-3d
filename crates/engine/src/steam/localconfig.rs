@@ -298,10 +298,10 @@ fn locate_app_in_localconfig(text: &str, appid: u32) -> Result<Option<AppLocatio
                     if key.eq_ignore_ascii_case("apps") {
                         match inspect_apps(tokens, pos + 1, close, appid) {
                             Some(found @ AppLocation::Options(_, _)) => return Some(found),
-                            Some(found @ AppLocation::AppClose(_)) => {
-                                if !matches!(fallback, Some(AppLocation::AppClose(_))) {
-                                    *fallback = Some(found);
-                                }
+                            Some(found @ AppLocation::AppClose(_))
+                                if !matches!(fallback, Some(AppLocation::AppClose(_))) =>
+                            {
+                                *fallback = Some(found);
                             }
                             Some(found @ AppLocation::AppsClose(_)) if fallback.is_none() => {
                                 *fallback = Some(found);
