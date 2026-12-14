@@ -5,16 +5,16 @@
 //! Windows PE executables and middleware DLLs can import `version.dll` functions either **by
 //! name** (e.g. `GetFileVersionInfoSizeW`) or **by ordinal** (`@1` through `@17`). Rust's
 //! `#[no_mangle] pub extern "system" fn` exports symbols by name, but without a module-definition
-//! (`.def`) file the MSVC linker (`lld-link` under `clang-cl` + `xwin`) assigns arbitrary ordinals
+//! (`.def`) file the MSVC linker (`lld-link` / `rust-lld` under `xwin`) assigns arbitrary ordinals
 //! and sets the internal PE library header from the crate target.
 //!
 //! Passing `/DEF:<manifest>/version.def` exclusively when `CARGO_CFG_TARGET_OS == "windows"` and
 //! `CARGO_CFG_TARGET_ENV == "msvc"`:
-//! 1. Pins all 17 `version.dll` exports to their exact Windows `System32\version.dll` ordinals
-//!    (`@1`..`@17`) and `LIBRARY version` header.
-//! 2. Leaves Linux host builds (`cargo check --workspace` / `cargo clippy --workspace`, where
-//!    `src/lib.rs` is gated out by `#![cfg(windows)]`) untouched without passing unknown `/DEF:`
-//!    flags to GNU `ld`.
+//! 1. Pins all 17 `version.dll` exports in `src/win_proxy.rs` to their exact Windows
+//!    `System32\version.dll` ordinals (`@1`..`@17`) and `LIBRARY version` header.
+//! 2. Leaves Linux host builds (`cargo test --locked --workspace` and `cargo clippy --workspace`,
+//!    which compile and unit-test the cross-platform `config`, `patterns`, and `view_stereo`
+//!    modules) untouched without passing `/DEF:` flags to GNU `ld`.
 
 fn main() {
     println!("cargo:rerun-if-changed=version.def");

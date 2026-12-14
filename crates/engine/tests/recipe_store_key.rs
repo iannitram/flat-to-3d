@@ -59,13 +59,18 @@ fn every_shipped_steam_recipe_loads_unchanged() {
         manifest_dir().join("tests/fixtures/recipe-seeds"),
         repo_root().join("recipes"),
     ];
-    // recipes/ may hold no recipe yet; the seed fixtures always do, so the total is never 0.
+    // recipes/ may hold both Steam and Epic recipes; every Steam entry in load_recipes_keyed
+    // must match load_recipes 1-to-1.
     let mut checked = 0;
     for dir in roots {
         let steam_loaded = load_recipes(&dir).unwrap();
         let keyed_loaded = load_recipes_keyed(&dir).unwrap();
+        let keyed_steam_count = keyed_loaded
+            .keys()
+            .filter(|k| matches!(k, StoreKey::Steam(_)))
+            .count();
         checked += steam_loaded.len();
-        assert_eq!(steam_loaded.len(), keyed_loaded.len());
+        assert_eq!(steam_loaded.len(), keyed_steam_count);
         for (appid, steam_recipe) in &steam_loaded {
             let key = StoreKey::Steam(*appid);
             let keyed_recipe = keyed_loaded.get(&key).unwrap_or_else(|| {

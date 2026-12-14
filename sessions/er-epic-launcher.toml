@@ -1,0 +1,56 @@
+schema = 1
+name = "er-epic-launcher"
+title = "ER Epic SteamOS Launcher Recon"
+q = "Q13"
+issues = [450]
+spec = ["M32"]
+device = ["z13"]
+done_when = "All five #450 questions on Epic's official SteamOS launcher are recorded read-only on the Strix Halo machine (Game Mode launch path, installed-game manifests and AppName, AlanWake2.exe Proton prefix and renderer.ini location, per-game wrapper/args vs Proton user_settings.py, and disposition of crates/engine/src/epic_user_settings.rs) with zero files modified."
+
+[[step]]
+id = "launcher-install"
+kind = "ask"
+who = "you"
+section = "setup"
+text = "Record how Epic's official SteamOS launcher is installed and launched in Game Mode (Steam Non-Steam shortcut entry, Flatpak, or native package) without modifying any files."
+
+[[step]]
+id = "scan-epic-manifests"
+kind = "cmd"
+who = "script"
+text = "Locate Epic installed-game manifests (.item and LauncherInstalled.dat) under {home}/.local/share/Steam/steamapps/compatdata and {home}/.config read-only and print sanitized AppName / InstallLocation / LaunchExecutable fields."
+run = ["python3", "-c", "import json, os, pathlib, sys; roots = [pathlib.Path(sys.argv[1]) / '.local/share/Steam/steamapps/compatdata', pathlib.Path(sys.argv[1]) / '.config']; found = [pathlib.Path(dp) / fn for r in roots if r.is_dir() for dp, _, fns in os.walk(r) for fn in sorted(fns) if fn == 'LauncherInstalled.dat' or fn.endswith('.item')]; print('manifests_found=', len(found)); [print(p) for p in found[:20]]; [print(p.name, dict((k, data.get(k)) for k in ('AppName', 'DisplayName', 'InstallLocation', 'LaunchExecutable', 'AppVersionString', 'bIsIncompleteInstall') if isinstance(data, dict) and k in data)) for p in found[:10] if p.suffix == '.item' for data in [json.loads(p.read_text(encoding='utf-8', errors='replace'))]]", "{home}"]
+
+[[step]]
+id = "scan-renderer-ini"
+kind = "cmd"
+who = "script"
+text = "Locate Remedy AlanWake2/renderer.ini inside SteamOS Proton prefixes read-only to confirm whether AlanWake2.exe shares the launcher prefix or uses its own compatdata folder."
+run = ["python3", "-c", "import os, pathlib, sys; base = pathlib.Path(sys.argv[1]) / '.local/share/Steam/steamapps/compatdata'; hits = [pathlib.Path(dp) / fn for dp, _, fns in (os.walk(base) if base.is_dir() else []) for fn in sorted(fns) if fn == 'renderer.ini' and pathlib.Path(dp).name == 'AlanWake2']; print('renderer_ini_count=', len(hits)); [print(h) for h in hits]", "{home}"]
+
+[[step]]
+id = "aw2-exe"
+kind = "ask"
+who = "you"
+text = "Enter the full host path to AlanWake2.exe inside Epic's SteamOS launcher install directory."
+
+[[step]]
+id = "aw2-exe-sha256"
+kind = "cmd"
+who = "script"
+text = "Record AlanWake2.exe SHA-256 digest (WR #289 Epic 1.2.11 reference: 09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163)."
+run = ["sha256sum", "{ans:aw2-exe}"]
+
+[[step]]
+id = "wrapper-and-user-settings"
+kind = "ask"
+who = "you"
+text = "Inspect Epic's SteamOS launcher per-game settings for Alan Wake 2 (launch arguments, wrapper command, or environment options) and record whether its Proton runtime loads user_settings.py (and from which path), determining whether crates/engine/src/epic_user_settings.rs stays or is replaced."
+
+[[step]]
+id = "five-questions-answered"
+kind = "check"
+who = "you"
+section = "check"
+text = "All five #450 research questions are answered with exact paths and key names for docs/notes/research/epic-steamos-launcher.md, and zero launcher or game files were modified."
+gate = true

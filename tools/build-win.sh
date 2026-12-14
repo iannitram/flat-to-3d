@@ -21,9 +21,10 @@ while (($#)); do
     --007) build_target=007; shift ;;
     --ac7) build_target=ac7; shift ;;
     --control) build_target=control; shift ;;
+    --aw2) build_target=aw2; shift ;;
     --target)
       if (($# < 2)); then
-        printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, ac7, or control)' >&2
+        printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, ac7, control, or aw2)' >&2
         exit 2
       fi
       build_target="$2"
@@ -41,9 +42,9 @@ while (($#)); do
 done
 
 case "$build_target" in
-  uevr|ds2|sm2|007|ac7|control) ;;
+  uevr|ds2|sm2|007|ac7|control|aw2) ;;
   *)
-    printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, ac7, or control)\n' "$build_target" >&2
+    printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, ac7, control, or aw2)\n' "$build_target" >&2
     exit 2
     ;;
 esac
@@ -169,6 +170,45 @@ fi
 
 if [[ "$build_target" == control ]]; then
   build_cmake_dll_target "control" "control-cmake" "version.dll" "control" "control-sbs"
+fi
+
+if [[ "$build_target" == aw2 ]]; then
+  build=(cargo build --locked)
+  [[ "$debug" == false ]] && build+=(--release)
+  build+=(-p flat3d-aw2-proxy --target "$target")
+  source_dll="$CARGO_TARGET_DIR/$target/$([[ "$debug" == true ]] && printf debug || printf release)/version.dll"
+  dist_dir="$repo/dist/games/alan-wake-2"
+  dist_dll="$dist_dir/version.dll"
+  install_dll_path="${XDG_DATA_HOME:-$HOME/.local/share}/flat3d/bin/aw2/version.dll"
+
+  if [[ "$dry_run" == true ]]; then
+    printf 'XWIN=%s\n' "$XWIN"
+    printf 'RUSTFLAGS=%s\n' "$RUSTFLAGS"
+    printf 'CARGO_TARGET_DIR=%s\n' "$CARGO_TARGET_DIR"
+    printf 'RUSTFLAGS=%q CARGO_TARGET_DIR=%q' "$RUSTFLAGS" "$CARGO_TARGET_DIR"
+    printf ' %q' "${build[@]}"
+    printf '\n'
+    printf 'mkdir -p %q && cp %q %q\n' "$dist_dir" "$source_dll" "$dist_dll"
+    if [[ "$install_exe" == true ]]; then
+      printf 'install -Dm755 %q %q\n' "$dist_dll" "$install_dll_path"
+    fi
+    exit 0
+  fi
+
+  check_xwin_libs
+  if ! rustup target list --installed | grep -Fxq "$target"; then
+    printf 'Rust target %s is missing; fix: rustup target add %s\n' "$target" "$target" >&2
+    exit 3
+  fi
+
+  RUSTFLAGS="$RUSTFLAGS" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" "${build[@]}"
+  mkdir -p "$dist_dir"
+  cp "$source_dll" "$dist_dll"
+  verify_pe_and_hash "$dist_dll"
+  if [[ "$install_exe" == true ]]; then
+    install -Dm755 "$dist_dll" "$install_dll_path"
+  fi
+  exit 0
 fi
 
 check_xwin_libs

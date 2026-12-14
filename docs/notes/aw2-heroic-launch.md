@@ -1,5 +1,7 @@
 # Alan Wake 2 outside Steam: the options for a recipe key and the launch wrapper
 
+> **Historical note (2026-12-06, ruling 76):** Heroic Games Launcher left the project when Epic released its official SteamOS launcher. Kept as historical context only; see [epic-steamos-launcher.md](research/epic-steamos-launcher.md) for the active Epic SteamOS launcher research (#450).
+
 Date: 2026-11-12. Issue #277 (design note). This note feeds the open decision W1 (#292, the NEW-AW2 decision; [ROADMAP](../ROADMAP.md), Decisions for you, item 6; [SPEC](../../SPEC.md) M32). It is docs only: no code, and it changes no ruling. The decision is the owner's and is left open at the end.
 
 Words used: **read in the code** means I read it in this repo at the base of this branch; **observed** means the [Alan Wake 2 research note](research/games/epic-alan-wake-2.md) saw it on the handheld; **read from Heroic or Kaon** means the [Heroic files note](research/games/epic-alan-wake-2-heroic-files.md) took it from their source; **unchecked** means nobody has looked yet. Nothing here has been checked on the handheld's Heroic install. Every Heroic path, key name and behaviour below is unchecked until the device rows in section 6 are done.
