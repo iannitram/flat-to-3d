@@ -265,3 +265,37 @@ Proposed issues (titles only):
 4. May the 3D launch drop the frame-generation layer and the 90 fps cap that the game's launch options use today?
 5. The #47 locked test and the seed recipe disagree on three values (engine, route and mod strings). Which set is right? The test would need the Project Manager to change it.
 6. Which gamepad will be used in the headset session? Steam's note about external controllers makes this worth settling before the sortie.
+
+## 8. SteamVR-free route selection & clean-room IStereoRendering design (2026-12-13, #41)
+
+Following the post-X1 glasses architecture (rulings 56, 57, 64, 67, 70) and the static hook research in [`docs/hooks/502500-ace-combat-7.md`](../../../hooks/502500-ace-combat-7.md) (AR, `#286`), the 1.0 stereo route for *ACE COMBAT 7: SKIES UNKNOWN* (`steam:502500`, SPEC M20) is our clean-room GPL-3.0 Unreal Engine 4.18 `IStereoRendering` device plugin (`games/ace-combat-7/`, `route: ac7-sbs`), staged as `version.dll` alongside `Ace7Game.exe`.
+
+### Why `-emulatestereo` / `FFakeStereoRendering` is ruled out
+
+- Static disassembly of the decrypted `Ace7Game.exe` v2.2.1.16 image (build `9855922`, SHA-256 `c7da97f5f8a807d4f1264adbb074146fcffe9bdc2ffa98791b822cd28e558f4f`) in [`docs/hooks/502500-ace-combat-7.md`](../../../hooks/502500-ace-combat-7.md) proved that Unreal 4's built-in `FFakeStereoRendering` class is stripped from this shipping binary: the constructor strings `r.StereoEmulationHeight` and `r.StereoEmulationFOV` and the `0.151976421` projection constant are absent, and neither `L"emulatestereo"` nor `L"r.EnableStereoEmulation"` has any code reference in `.text` (**observed**).
+- Passing `-emulatestereo` on the command line therefore cannot instantiate a stereo device in `Ace7Game.exe`.
+
+### Why `praydog/UEVR` and `oneup03/UU3D` cannot be forked or bundled
+
+- Under ruling 70, SteamVR and OpenVR bridges (`VRto3D`) are never used on SteamOS, and under ruling 64 no external OpenXR viewer sidecar sits between the game and the Xreal One Pro glasses; every stereo route renders `3840x1080` Full-SBS directly inside the game's own frame (`[0..1920)` left eye, `[1920..3840)` right eye).
+- As recorded in [`PEERS.md`](../../../../PEERS.md) (`learn only`, rulings 8 and 16), `praydog/UEVR` reserves all rights (`"All rights reserved"`) and `oneup03/UU3D` layers non-commercial terms on top of UEVR, so zero source code or binary components from UEVR or UU3D may be copied, forked, or redistributed in this GPL-3.0-only repository.
+- Generic DX11 Geo-11 injection without a community shader fix remains ruled out because Unreal 4.18's deferred lighting, shadow projection, and Simul trueSKY volumetric cloud passes break without per-shader stereo constant-buffer fixes.
+
+### Clean-room GPL-3.0 `UEngine::StereoRenderingDevice` (`GEngine + 0xAC8`) plugin (`route: ac7-sbs`)
+
+- **Verified engine seam (`AR`, `#286`):** Although `FFakeStereoRendering` is absent, `Ace7Game.exe`'s scene-view builder (`0x183c010`) and `vr.bEnableStereo` console handler (`0x118f3f0`) retain full native two-pass `IStereoRendering` dispatch through `UEngine::StereoRenderingDevice` (`TSharedPtr<IStereoRendering>` at `GEngine + 0xAC8`, where `GEngine` at `0x3cbbc28` is resolved dynamically from the unique RIP-relative pattern at `0x118f45c`).
+- **SteamStub 3.1 post-unpack pattern gate (ruling 52):** Because `Ace7Game.exe`'s `.text` section is encrypted on disk by SteamStub 3.1, [`games/ace-combat-7/`](../../../../games/ace-combat-7/README.md) attaches as a loader-lock-safe `version.dll` proxy (`WINEDLLOVERRIDES="version=n,b"`, `XR_RUNTIME_JSON` unset) and spawns a background watcher thread outside `DllMain`. The watcher waits until SteamStub decrypts `.text`, verifies unique (`count == 1`) pattern matches for `GEngine + 0xAC8` (`0x118f45c`) and the three stereo vtable call sites (`0x183c2a1`, `0x183c495`, `0x183ca58`), waits until `*GEngine != nullptr` and `*(GEngine + 0xAC8) == nullptr`, and atomically publishes a clean-room 24-slot `IStereoRendering` device plus an immortal `FReferenceControllerBase` into `GEngine + 0xAC8` (falling back cleanly to flat rendering if any signature fails).
+- **Direct `3840x1080` Full-SBS in UE 4.18's DX11 backbuffer:**
+  - Slot 0 (`vtbl + 0x00`, `IsStereoEnabled`), slot 1 (`vtbl + 0x08`, `IsStereoEnabledOnNextFrame`), and slot 2 (`vtbl + 0x10`, `EnableStereo`) report and toggle active stereo state (`VK_F8` hot-toggles stereo vs flat in-flight).
+  - Slot 3 (`vtbl + 0x18`, `AdjustViewRect`, called at `0x183c2c2`) halves a `3840x1080` borderless viewport into `[X = 0, SizeX = 1920, SizeY = 1080]` for `eSSP_LEFT_EYE` (`1`) and `[X = 1920, SizeX = 1920, SizeY = 1080]` for `eSSP_RIGHT_EYE` (`2`).
+  - Slot 5 (`vtbl + 0x28`, `CalculateStereoViewOffset`, called at `0x183c4af` with `WorldToMeters` from world settings `+0x470`) computes UE 4.18's exact local camera right unit vector `EAxis::Y` from `FRotator(Pitch, Yaw, Roll)` and shifts `ViewLocation` laterally by `±0.5 * ipd_m * WorldToMeters * world_scale` while keeping `ViewRotation` untouched (identity head pose / decoupled pitch off, ruling 67). Default `ac7-world-scale` is `4.0` (`VK_F9` cycles `1x / 2x / 4x / 8x`) so aircraft fuselages, missiles, terrain, and close passes have clear 3D relief at flight distances.
+  - Slot 7 (`vtbl + 0x38`, `GetStereoProjectionMatrix`, called at `0x183ca62`) writes UE 4.18's reversed-Z (`NearZ` at `M[3][2]`, `M[2][2] == 0.0f`, infinite far `0.0`) `16:9` projection matrix with asymmetric horizontal convergence shear `M[2][0] = ∓(0.5 * ipd_m * world_scale / convergence_m) * M[0][0]` (`ac7-convergence-m` default `10.0 m`).
+  - Slot 13 (`vtbl + 0x68`, `GetRenderTargetManager`) and slot 14 (`vtbl + 0x70`) return `nullptr` so UE 4.18 renders both eye views directly into the game's swapchain backbuffer with zero HMD render-target manager and zero OpenXR/SteamVR dependency.
+- **Engine route & recipe readiness (rulings 74, 75, 77, M40):** `crates/engine/src/injectors/ac7.rs` registers `route: ac7-sbs`, stages `<data>/bin/ac7-sbs/version.dll`, `flat3d-ac7.ini`, and `.flat3d-ac7` transactionally through `undo::Journal`, and pairs with [`recipes/502500-ace-combat-7.recipe`](../../../../recipes/502500-ace-combat-7.recipe) at `stereo-status: build` until hardware verification passes.
+
+### Remaining on-device verification on Strix Halo + Xreal One Pro (`sessions/a2-ac7-sbs.toml`)
+
+1. **SteamStub unpack & dual-pass confirmation ([`sessions/a2-ac7-sbs.toml`](../../../../sessions/a2-ac7-sbs.toml)):** Confirm `flat3d-ac7.log` records unique post-unpack `.text` pattern matches, installs the `IStereoRendering` device into `GEngine + 0xAC8`, and increments paired left/right eye pass counters at `3840x1080` borderless.
+2. **Simul trueSKY volumetric clouds (`TrueSkyPluginRender_MT.dll`):** Verify cloud lighting, horizon blending, and skybox parity between the left `[0..1920)` and right `[1920..3840)` halves during level flight and 90-degree banking rolls.
+3. **HUD & radar placement (`ANimbusHUD` / UMG):** Confirm whether UE 4.18's `UCanvas` / Slate HUD draws cleanly per eye at screen depth (~0 px disparity) in chase and HUD-only first-person views or spans the `3840x1080` window requiring a viewport rect clamp.
+4. **Full sortie soak (`sessions/a3-sortie.toml`, `#42` & `#47`):** Complete a campaign or free-flight sortie holding >= 30 real fps (ruling 66) with comfortable `ac7-world-scale` tuning before promoting `recipes/502500-ace-combat-7.recipe` from `stereo-status: build` to `works-now`.
