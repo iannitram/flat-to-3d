@@ -1,0 +1,627 @@
+/**
+ * @file sbs_present.cpp
+ * @brief Loader-side `dxgi.dll` `CreateDXGIFactory` / `CreateDXGIFactory1` swapchain interception
+ *        (zero exe RVA, matching Row 15 of `docs/hooks/3768760-007-first-light.md`), Direct3D 12
+ *        `3840x1080` `[0..1920)` / `[1920..3840)` Full-SBS backbuffer composition, and
+ *        `1920x1080` borderless client-rect aspect spoofing (`#295` F4, SPEC M31, rulings 56, 57,
+ *        64, 66, 70).
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * Architectural Credits:
+ * - `OrfeasZ/ZKntSDK` (GPL-3.0-or-later): Loader-side `dxgi.dll` `CreateDXGIFactory*` swapchain
+ *   wrapping without fragile executable RVAs (`docs/hooks/3768760-007-first-light.md`, Row 15).
+ * - `AndrewGaspar/threshold` (`third_party/threshold-sbs/gpu.h`, `window.h`, MIT License,
+ *   Copyright (c) 2026 Andrew Gaspar): Direct3D 12 4-slot command-list ring, `CopyTextureRegion`
+ *   left/right half placement (`x = [0..1920)` and `x = [1920..3840)`), and borderless
+ *   `3840x1080` -> `1920x1080` `WM_SIZE` / mouse-X aspect spoofing.
+ */
+
+#include <windows.h>
+#include <windowsx.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+
+#include "glaciersbs/detour.hpp"
+#include "glaciersbs/runtime.hpp"
+
+namespace glaciersbs {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// Standard COM vtable slot indices (`dxgi1_4.h` / `d3d12.h`).
+constexpr std::size_t kIdxgiFactoryCreateSwapChain = 10;
+constexpr std::size_t kIdxgiFactory2CreateSwapChainForHwnd = 15;
+constexpr std::size_t kIdxgiSwapChainPresent = 8;
+constexpr std::size_t kId3d12QueueExecuteCommandLists = 10;
+
+using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+using CreateDXGIFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*,
+                                                      IUnknown*,
+                                                      DXGI_SWAP_CHAIN_DESC*,
+                                                      IDXGISwapChain**);
+using CreateSwapChainForHwndFn =
+    HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*,
+                                IUnknown*,
+                                HWND,
+                                const DXGI_SWAP_CHAIN_DESC1*,
+                                const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
+                                IDXGIOutput*,
+                                IDXGISwapChain1**);
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using ExecuteCommandListsFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,
+                                                       UINT,
+                                                       ID3D12CommandList* const*);
+
+CreateDXGIFactoryFn g_orig_create_factory = nullptr;
+CreateDXGIFactory1Fn g_orig_create_factory1 = nullptr;
+CreateSwapChainFn g_orig_create_swapchain = nullptr;
+CreateSwapChainForHwndFn g_orig_create_swapchain_hwnd = nullptr;
+PresentFn g_orig_present = nullptr;
+ExecuteCommandListsFn g_orig_execute_lists = nullptr;
+
+std::mutex g_dxgi_mutex;
+SRWLOCK g_sbs_lock = SRWLOCK_INIT;
+
+std::atomic<bool> g_present_hooked{false};
+std::atomic<std::uint64_t> g_present_count{0};
+std::atomic<std::uint64_t> g_composited_count{0};
+
+ID3D12Device* g_d3d12_device = nullptr;
+ID3D12CommandQueue* g_direct_queue = nullptr;
+
+ID3D12Resource* g_eye_surface[2]{nullptr, nullptr};
+D3D12_RESOURCE_STATES g_eye_state[2]{
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+};
+
+HWND g_game_hwnd = nullptr;
+WNDPROC g_orig_wndproc = nullptr;
+
+/**
+ * @brief 4-slot Direct3D 12 command-allocator/list ring for `Present`-time `CopyTextureRegion`
+ *        composition (`AndrewGaspar/threshold` `gpu.cpp`, MIT).
+ */
+struct SbsCommandRing {
+    static constexpr std::size_t kSlots = 4;
+    ComPtr<ID3D12CommandAllocator> alloc[kSlots];
+    ComPtr<ID3D12GraphicsCommandList> list[kSlots];
+    std::uint64_t fence_val[kSlots]{};
+    ComPtr<ID3D12Fence> fence;
+    HANDLE event = nullptr;
+    std::uint64_t next_fence = 0;
+    std::size_t cursor = 0;
+    std::size_t active_slot = 0;
+    bool ready = false;
+
+    bool Init(ID3D12Device* dev) noexcept {
+        if (ready) {
+            return true;
+        }
+        if (dev == nullptr ||
+            FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            return false;
+        }
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (event == nullptr) {
+            return false;
+        }
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                   IID_PPV_ARGS(&alloc[i]))) ||
+                FAILED(dev->CreateCommandList(0,
+                                              D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                              alloc[i].Get(),
+                                              nullptr,
+                                              IID_PPV_ARGS(&list[i])))) {
+                return false;
+            }
+            list[i]->Close();
+        }
+        ready = true;
+        return true;
+    }
+
+    void Wait(std::uint64_t val) noexcept {
+        if (!ready || val == 0 || fence->GetCompletedValue() >= val) {
+            return;
+        }
+        if (SUCCEEDED(fence->SetEventOnCompletion(val, event))) {
+            WaitForSingleObject(event, 1000);
+        }
+    }
+
+    ID3D12GraphicsCommandList* Begin() noexcept {
+        active_slot = cursor;
+        cursor = (cursor + 1) % kSlots;
+        Wait(fence_val[active_slot]);
+        if (FAILED(alloc[active_slot]->Reset()) ||
+            FAILED(list[active_slot]->Reset(alloc[active_slot].Get(), nullptr))) {
+            return nullptr;
+        }
+        return list[active_slot].Get();
+    }
+
+    void Submit(ID3D12CommandQueue* queue) noexcept {
+        auto* cl = list[active_slot].Get();
+        if (FAILED(cl->Close())) {
+            return;
+        }
+        ID3D12CommandList* raw = cl;
+        if (g_orig_execute_lists != nullptr) {
+            g_orig_execute_lists(queue, 1, &raw);
+        } else {
+            queue->ExecuteCommandLists(1, &raw);
+        }
+        const std::uint64_t sig = ++next_fence;
+        queue->Signal(fence.Get(), sig);
+        fence_val[active_slot] = sig;
+    }
+} g_ring;
+
+void TransitionResource(ID3D12GraphicsCommandList* cl,
+                        ID3D12Resource* res,
+                        D3D12_RESOURCE_STATES before,
+                        D3D12_RESOURCE_STATES after) noexcept {
+    if (cl == nullptr || res == nullptr || before == after) {
+        return;
+    }
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = res;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = after;
+    cl->ResourceBarrier(1, &barrier);
+}
+
+void CopyEyeHalf(ID3D12GraphicsCommandList* cl,
+                 ID3D12Resource* dst_backbuffer,
+                 UINT dst_x,
+                 ID3D12Resource* src_eye,
+                 UINT width,
+                 UINT height) noexcept {
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = dst_backbuffer;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = src_eye;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+
+    const D3D12_BOX box{0U, 0U, 0U, width, height, 1U};
+    cl->CopyTextureRegion(&dst, dst_x, 0U, 0U, &src, &box);
+}
+
+// ---------------------------------------------------------------------------
+// `threshold`-style Borderless `3840x1080` -> `1920x1080` Window Aspect Spoof
+// ---------------------------------------------------------------------------
+
+LRESULT CALLBACK SbsSpoofWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    const GlacierConfig& cfg = ActiveConfig();
+    if (IsStereo3DActive()) {
+        if (msg == WM_SIZE) {
+            const UINT w = LOWORD(lparam);
+            const UINT h = HIWORD(lparam);
+            if (w == cfg.sbs_width && h == cfg.sbs_height) {
+                // Report single-eye `1920x1080` client geometry to Glacier so 16:9 UI & camera
+                // aspect ratios never stretch to 32:9 (`threshold` `window.cpp`).
+                lparam = MAKELPARAM(cfg.eye_width, cfg.eye_height);
+            }
+        } else if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+                   msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
+            const int x = GET_X_LPARAM(lparam);
+            const int y = GET_Y_LPARAM(lparam);
+            if (x >= static_cast<int>(cfg.eye_width) && cfg.eye_width > 0U) {
+                lparam = MAKELPARAM(x % static_cast<int>(cfg.eye_width), y);
+            }
+        }
+    }
+    return CallWindowProcW(g_orig_wndproc, hwnd, msg, wparam, lparam);
+}
+
+void EnsureBorderlessSbsWindow(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+
+    if (g_game_hwnd != hwnd) {
+        g_game_hwnd = hwnd;
+        const LONG_PTR prev =
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SbsSpoofWndProc));
+        if (prev != 0) {
+            g_orig_wndproc = reinterpret_cast<WNDPROC>(prev);
+            Log("window: subclassed HWND=%p for 1920x1080 aspect spoofing on 3840x1080 Full-SBS",
+                hwnd);
+        }
+    }
+
+    if (!IsStereo3DActive()) {
+        return;
+    }
+
+    const GlacierConfig& cfg = ActiveConfig();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        return;
+    }
+    const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+    const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (mon_w < static_cast<int>(cfg.sbs_width) || mon_h < static_cast<int>(cfg.sbs_height)) {
+        return;
+    }
+
+    RECT cr{};
+    if (!GetClientRect(hwnd, &cr)) {
+        return;
+    }
+    if ((cr.right - cr.left) == static_cast<LONG>(cfg.sbs_width) &&
+        (cr.bottom - cr.top) == static_cast<LONG>(cfg.sbs_height)) {
+        return;
+    }
+
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    style &= ~(static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME));
+    style |= static_cast<LONG_PTR>(WS_POPUP);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    SetWindowPos(hwnd,
+                 nullptr,
+                 mi.rcMonitor.left,
+                 mi.rcMonitor.top,
+                 static_cast<int>(cfg.sbs_width),
+                 static_cast<int>(cfg.sbs_height),
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// ---------------------------------------------------------------------------
+// Direct3D 12 `IDXGISwapChain::Present` `3840x1080` Full-SBS Compositor
+// ---------------------------------------------------------------------------
+
+void CompositeEyesIntoBackbuffer(IDXGISwapChain* swap_chain) noexcept {
+    if (!IsStereo3DActive()) {
+        return;
+    }
+
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) {
+        return;
+    }
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(sc3->GetDesc(&desc))) {
+        return;
+    }
+    EnsureBorderlessSbsWindow(desc.OutputWindow);
+
+    const GlacierConfig& cfg = ActiveConfig();
+    if (desc.BufferDesc.Width < cfg.sbs_width || desc.BufferDesc.Height < cfg.eye_height) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_sbs_lock);
+    ID3D12Resource* left_eye = g_eye_surface[0];
+    ID3D12Resource* right_eye = g_eye_surface[1];
+    const D3D12_RESOURCE_STATES left_state = g_eye_state[0];
+    const D3D12_RESOURCE_STATES right_state = g_eye_state[1];
+
+    if (left_eye == nullptr || right_eye == nullptr || g_direct_queue == nullptr) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+
+    if (g_d3d12_device == nullptr) {
+        ID3D12Device* dev = nullptr;
+        if (SUCCEEDED(sc3->GetDevice(IID_PPV_ARGS(&dev)))) {
+            g_d3d12_device = dev;
+        }
+    }
+    if (g_d3d12_device == nullptr || !g_ring.Init(g_d3d12_device)) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+
+    const UINT back_idx = sc3->GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> backbuffer;
+    if (FAILED(sc3->GetBuffer(back_idx, IID_PPV_ARGS(&backbuffer))) || !backbuffer) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+
+    const D3D12_RESOURCE_DESC left_desc = left_eye->GetDesc();
+    const D3D12_RESOURCE_DESC right_desc = right_eye->GetDesc();
+    const UINT copy_w =
+        static_cast<UINT>(left_desc.Width < cfg.eye_width ? left_desc.Width : cfg.eye_width);
+    const UINT copy_h =
+        static_cast<UINT>(left_desc.Height < cfg.eye_height ? left_desc.Height : cfg.eye_height);
+    if (right_desc.Width < copy_w || right_desc.Height < copy_h ||
+        left_desc.Format != desc.BufferDesc.Format ||
+        right_desc.Format != desc.BufferDesc.Format) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+
+    ID3D12GraphicsCommandList* cl = g_ring.Begin();
+    if (cl == nullptr) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+
+    TransitionResource(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+    TransitionResource(cl, left_eye, left_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (right_eye != left_eye) {
+        TransitionResource(cl, right_eye, right_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
+
+    // Place left eye in `x = [0..1920)` and right eye in `x = [1920..3840)`.
+    CopyEyeHalf(cl, backbuffer.Get(), 0U, left_eye, copy_w, copy_h);
+    CopyEyeHalf(cl, backbuffer.Get(), cfg.eye_width, right_eye, copy_w, copy_h);
+
+    if (right_eye != left_eye) {
+        TransitionResource(cl, right_eye, D3D12_RESOURCE_STATE_COPY_SOURCE, right_state);
+    }
+    TransitionResource(cl, left_eye, D3D12_RESOURCE_STATE_COPY_SOURCE, left_state);
+    TransitionResource(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_PRESENT);
+
+    g_ring.Submit(g_direct_queue);
+    g_composited_count.fetch_add(1, std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&g_sbs_lock);
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
+                                        UINT sync_interval,
+                                        UINT flags) {
+    PollGlacierHotkeys();
+    CompositeEyesIntoBackbuffer(swap_chain);
+
+    const std::uint64_t n = g_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1ULL) {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (SUCCEEDED(swap_chain->GetDesc(&desc))) {
+            EnsureBorderlessSbsWindow(desc.OutputWindow);
+            const GlacierConfig& cfg = ActiveConfig();
+            Log("dxgi: first IDXGISwapChain::Present backbuffer=%ux%u fmt=%u hwnd=%p "
+                "target_sbs=%ux%u (L=[0..%u) R=[%u..%u))",
+                desc.BufferDesc.Width,
+                desc.BufferDesc.Height,
+                static_cast<unsigned>(desc.BufferDesc.Format),
+                desc.OutputWindow,
+                cfg.sbs_width,
+                cfg.sbs_height,
+                cfg.eye_width,
+                cfg.eye_width,
+                cfg.sbs_width);
+        }
+    }
+
+    return g_orig_present(swap_chain, sync_interval, flags);
+}
+
+void STDMETHODCALLTYPE HookedExecuteCommandLists(ID3D12CommandQueue* queue,
+                                                 UINT num_lists,
+                                                 ID3D12CommandList* const* lists) {
+    if (g_direct_queue == nullptr && queue != nullptr) {
+        const D3D12_COMMAND_QUEUE_DESC qdesc = queue->GetDesc();
+        if (qdesc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            AcquireSRWLockExclusive(&g_sbs_lock);
+            if (g_direct_queue == nullptr) {
+                g_direct_queue = queue;
+            }
+            ReleaseSRWLockExclusive(&g_sbs_lock);
+        }
+    }
+    g_orig_execute_lists(queue, num_lists, lists);
+}
+
+void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
+    if (device_or_queue == nullptr) {
+        return;
+    }
+    ComPtr<ID3D12CommandQueue> queue;
+    if (SUCCEEDED(device_or_queue->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
+        const D3D12_COMMAND_QUEUE_DESC qdesc = queue->GetDesc();
+        if (qdesc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            AcquireSRWLockExclusive(&g_sbs_lock);
+            g_direct_queue = queue.Get();
+            if (g_d3d12_device == nullptr) {
+                ID3D12Device* dev = nullptr;
+                if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&dev)))) {
+                    g_d3d12_device = dev;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_sbs_lock);
+
+            (void)detour::SwapVtableSlot(queue.Get(),
+                                         kId3d12QueueExecuteCommandLists,
+                                         reinterpret_cast<void*>(&HookedExecuteCommandLists),
+                                         reinterpret_cast<void**>(&g_orig_execute_lists));
+        }
+    }
+}
+
+void HookSwapChainInstance(IDXGISwapChain* swap_chain,
+                           IUnknown* queue_or_device,
+                           const char* label) noexcept {
+    CaptureDirectQueue(queue_or_device);
+    if (swap_chain == nullptr || g_present_hooked.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_dxgi_mutex);
+    if (g_present_hooked.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (detour::SwapVtableSlot(swap_chain,
+                               kIdxgiSwapChainPresent,
+                               reinterpret_cast<void*>(&HookedPresent),
+                               reinterpret_cast<void**>(&g_orig_present))) {
+        g_present_hooked.store(true, std::memory_order_release);
+        Log("dxgi: hooked IDXGISwapChain::Present via %s (zero exe RVA, Row 15)", label);
+    }
+}
+
+HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(IDXGIFactory* factory,
+                                                IUnknown* device,
+                                                DXGI_SWAP_CHAIN_DESC* desc,
+                                                IDXGISwapChain** out_swap_chain) {
+    DXGI_SWAP_CHAIN_DESC patched{};
+    DXGI_SWAP_CHAIN_DESC* effective = desc;
+    if (desc != nullptr && IsStereo3DActive()) {
+        patched = *desc;
+        const GlacierConfig& cfg = ActiveConfig();
+        if (patched.BufferDesc.Width == cfg.eye_width &&
+            patched.BufferDesc.Height == cfg.eye_height) {
+            patched.BufferDesc.Width = cfg.sbs_width;
+            patched.BufferDesc.Height = cfg.sbs_height;
+            patched.Windowed = TRUE;
+            effective = &patched;
+        }
+    }
+    const HRESULT hr = g_orig_create_swapchain(factory, device, effective, out_swap_chain);
+    if (SUCCEEDED(hr) && out_swap_chain != nullptr && *out_swap_chain != nullptr) {
+        HookSwapChainInstance(*out_swap_chain, device, "IDXGIFactory::CreateSwapChain");
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
+    IDXGIFactory2* factory,
+    IUnknown* device,
+    HWND hwnd,
+    const DXGI_SWAP_CHAIN_DESC1* desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc,
+    IDXGIOutput* restrict_output,
+    IDXGISwapChain1** out_swap_chain) {
+    DXGI_SWAP_CHAIN_DESC1 patched{};
+    const DXGI_SWAP_CHAIN_DESC1* effective = desc;
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* effective_fs = fullscreen_desc;
+    if (desc != nullptr && IsStereo3DActive()) {
+        const GlacierConfig& cfg = ActiveConfig();
+        if (desc->Width == cfg.eye_width && desc->Height == cfg.eye_height) {
+            patched = *desc;
+            patched.Width = cfg.sbs_width;
+            patched.Height = cfg.sbs_height;
+            effective = &patched;
+            effective_fs = nullptr;  // Force borderless windowed swapchain under vkd3d-proton.
+        }
+    }
+    const HRESULT hr = g_orig_create_swapchain_hwnd(
+        factory, device, hwnd, effective, effective_fs, restrict_output, out_swap_chain);
+    if (SUCCEEDED(hr) && out_swap_chain != nullptr && *out_swap_chain != nullptr) {
+        HookSwapChainInstance(*out_swap_chain, device, "IDXGIFactory2::CreateSwapChainForHwnd");
+    }
+    return hr;
+}
+
+void HookFactoryVtable(void* factory_obj) noexcept {
+    if (factory_obj == nullptr) {
+        return;
+    }
+    auto* unk = static_cast<IUnknown*>(factory_obj);
+    ComPtr<IDXGIFactory> fac1;
+    if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&fac1))) && fac1) {
+        (void)detour::SwapVtableSlot(fac1.Get(),
+                                     kIdxgiFactoryCreateSwapChain,
+                                     reinterpret_cast<void*>(&HookedCreateSwapChain),
+                                     reinterpret_cast<void**>(&g_orig_create_swapchain));
+    }
+    ComPtr<IDXGIFactory2> fac2;
+    if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&fac2))) && fac2) {
+        (void)detour::SwapVtableSlot(fac2.Get(),
+                                     kIdxgiFactory2CreateSwapChainForHwnd,
+                                     reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd),
+                                     reinterpret_cast<void**>(&g_orig_create_swapchain_hwnd));
+    }
+}
+
+HRESULT WINAPI HookedCreateDXGIFactory(REFIID riid, void** ppFactory) {
+    const HRESULT hr = g_orig_create_factory(riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory != nullptr && *ppFactory != nullptr) {
+        HookFactoryVtable(*ppFactory);
+    }
+    return hr;
+}
+
+HRESULT WINAPI HookedCreateDXGIFactory1(REFIID riid, void** ppFactory) {
+    const HRESULT hr = g_orig_create_factory1(riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory != nullptr && *ppFactory != nullptr) {
+        HookFactoryVtable(*ppFactory);
+    }
+    return hr;
+}
+
+}  // namespace
+
+void RegisterEyeRenderTarget(std::uint32_t eye_index,
+                             ID3D12Resource* resource,
+                             D3D12_RESOURCE_STATES state) noexcept {
+    if (eye_index >= 2U || resource == nullptr) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_sbs_lock);
+    if (g_eye_surface[eye_index] != resource) {
+        if (g_eye_surface[eye_index] != nullptr) {
+            g_eye_surface[eye_index]->Release();
+        }
+        resource->AddRef();
+        g_eye_surface[eye_index] = resource;
+    }
+    g_eye_state[eye_index] = state;
+    ReleaseSRWLockExclusive(&g_sbs_lock);
+}
+
+bool InstallDxgiSbsHooks() noexcept {
+    HMODULE exe_mod = GetModuleHandleW(nullptr);
+    bool iat_fac0 = false;
+    bool iat_fac1 = false;
+    if (exe_mod != nullptr) {
+        iat_fac0 = detour::HookModuleIat(exe_mod,
+                                         "dxgi.dll",
+                                         "CreateDXGIFactory",
+                                         reinterpret_cast<void*>(&HookedCreateDXGIFactory),
+                                         reinterpret_cast<void**>(&g_orig_create_factory));
+        iat_fac1 = detour::HookModuleIat(exe_mod,
+                                         "dxgi.dll",
+                                         "CreateDXGIFactory1",
+                                         reinterpret_cast<void*>(&HookedCreateDXGIFactory1),
+                                         reinterpret_cast<void**>(&g_orig_create_factory1));
+    }
+
+    HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+    if (dxgi_mod == nullptr) {
+        dxgi_mod = LoadLibraryW(L"dxgi.dll");
+    }
+    bool vtbl_hooked = false;
+    if (dxgi_mod != nullptr) {
+        const auto create_fac1 = reinterpret_cast<CreateDXGIFactory1Fn>(
+            GetProcAddress(dxgi_mod, "CreateDXGIFactory1"));
+        if (create_fac1 != nullptr) {
+            ComPtr<IDXGIFactory2> fac2;
+            if (SUCCEEDED(create_fac1(IID_PPV_ARGS(&fac2))) && fac2) {
+                HookFactoryVtable(fac2.Get());
+                vtbl_hooked = (g_orig_create_swapchain != nullptr ||
+                               g_orig_create_swapchain_hwnd != nullptr);
+            }
+        }
+    }
+
+    Log("dxgi: loader-side factory hooks armed (IAT CreateDXGIFactory=%d CreateDXGIFactory1=%d, "
+        "IDXGIFactory2 vtable=%d)",
+        iat_fac0 ? 1 : 0,
+        iat_fac1 ? 1 : 0,
+        vtbl_hooked ? 1 : 0);
+    return iat_fac0 || iat_fac1 || vtbl_hooked;
+}
+
+}  // namespace glaciersbs
