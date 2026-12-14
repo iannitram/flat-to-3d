@@ -1,0 +1,50 @@
+# Alan Wake 2 (Epic Games Store via Epic's SteamOS launcher, store key epic:AlanWake2)
+#
+# Target binary & runtime (WR #289, ER #450, SPEC M32):
+#   - Store / launcher: Epic Games Store on SteamOS (ruling 76 retires Heroic; ER #450
+#     records installed-game manifest paths, Proton prefix, and wrapper attachment on the
+#     Strix Halo SteamOS machine via sessions/er-epic-launcher.toml)
+#   - Engine / API: Remedy Northlight Engine, Direct3D 12 only under Proton (vkd3d-proton)
+#   - Verified binary (docs/hooks/epic-alan-wake-2.md): AlanWake2.exe, Epic 1.2.11,
+#     file version 0.564.904.9, 61,416,960 bytes,
+#     SHA-256 09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163
+#   - Safety (ruling 7): single-player only, zero anti-cheat, offline play supported
+#
+# Full-SBS settings for Xreal One Pro glasses (rulings 44, 56, 57, 64, 66, 67):
+#   - Display mode: Xreal One Pro in 3D mode (Full SBS, 3840x1080 @ 60.00 Hz, 1920x1080
+#     per eye); screen size, distance, and anchoring remain on the glasses
+#   - Frame-rate & alternate-eye rule (rulings 44, 66): no two-real-views route fits the
+#     handheld GPU budget in Northlight DX12, so alternate-eye rendering (AER) counts at
+#     >= 30 real frames per second per eye (60+ real fps total across left/right)
+#   - Northlight renderer.ini overrides (applied/restored atomically by injectors/aw2.rs):
+#     m_eVSync = 0, m_eMotionBlur = 0, m_bFilmGrain = false, m_bLensDistortion = false,
+#     m_eFSRFGMode = 0, m_eDLSSFGMode = 0
+#
+# Northlight stereo proxy architecture (games/alan-wake-2/proxy/, rulings 52, 64):
+#   - Cross-compiled on Linux via `tools/build-win.sh --aw2 --install` -> version.dll
+#   - Refuses cleanly to flat if AlanWake2.exe SHA-256 or any of the 8 verified WR #289
+#     hook prologues differs from Epic 1.2.11
+#   - W3 (#299): rend::View lateral eye translation + converged horizontal frustum shear
+#     with synchronized f64 (+0x10..+0x150) and f32 (+0x4b0..+0x7c0) constant refresh
+#   - W4 (#300): even/odd frame eye alternation with isolated per-eye previous-frame
+#     rend::View snapshots for renderWorldInternal (r8) and [0..1920) / [1920..3840)
+#     3840x1080 Full-SBS retention below sl.interposer.dll Present
+#   - W5 (#301): thread-local renderWorldInternal scope gate keeping 2D Coherent Gameface
+#     HUD, Mind Place case board, and live-action Bink 2 video at ~0 px screen depth
+#
+# Route promotion gate (ER #450 -> W2 #293 -> W3-W5 #299-#301 -> W6 #302 -> W7 #303):
+#   - Stays stereo-status: build until #450 + sessions/aw2-w3-w4-sbs.toml + W6/W7 pass on
+#     the Strix Halo machine with Xreal One Pro glasses at >= 30 real fps per eye (M32)
+
+store-key: epic:AlanWake2
+name: Alan Wake 2
+route: aw2
+stereo-status: build
+stereo-route: build: northlight rend::view alternate-eye hook, full sbs 3840x1080
+stereo-engine: northlight
+stereo-api: dx12
+stereo-mod: none
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-13
+exe: AlanWake2.exe
