@@ -39,5 +39,5 @@ stereo-safe: yes
 stereo-checked: 2026-12-13
 glacier-exe-dir: Retail
 glacier-ipd-mm: 64.0
-glacier-checked-build: 26430236
+glacier-checked-build: 27297822
 glacier-offline: yes
