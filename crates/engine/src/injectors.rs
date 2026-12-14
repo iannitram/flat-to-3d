@@ -1,12 +1,13 @@
 //! Per-route [`RouteHandler`] trait seam, pin fetching orchestration, journal-only reuse, and
-//! transactional staging (`#433`, `#434`, `#435`, `#437`, `#441`, `#448`, rulings 74, 75 & 77).
+//! transactional staging (`#298`, `#433`, `#434`, `#435`, `#437`, `#441`, `#448`, rulings 74, 75
+//! & 77).
 //!
 //! # Architectural Role
 //! `injectors` connects declarative per-game recipes (`recipes/*.recipe`) to self-contained engine
-//! route modules (`uevr`, `geo11`, `sm2vr`, `decima`, `aw2`, and upcoming per-game routes) behind a single
-//! [`RouteHandler`] trait, store-neutral [`InstalledGame`] targets, and unified per-game change
-//! journals ([`crate::undo::Journal`] and [`crate::epic_user_settings`]). Both CLI setup
-//! (`flat3d-inject inject <appid>`) and launch-time preparation (`flat3d-run` via
+//! route modules (`uevr`, `geo11`, `sm2vr`, `decima`, `glacier`, `aw2`, and upcoming per-game
+//! routes) behind a single [`RouteHandler`] trait, store-neutral [`InstalledGame`] targets, and
+//! unified per-game change journals ([`crate::undo::Journal`] and [`crate::epic_user_settings`]).
+//! Both CLI setup (`flat3d-inject inject <appid>`) and launch-time preparation (`flat3d-run` via
 //! [`crate::wrapper`]) funnel through [`ensure_applied`].
 //!
 //! # Step-by-Step Lifecycle ([`ensure_applied_with_routes`])
@@ -53,6 +54,8 @@ pub mod decima;
 pub mod fetch;
 /// Geo-11 Direct3D 11 stereo wrapper (`d3d11.dll`, `d3dxdm.ini` Full-SBS, `d3dx.ini`, shader fixes).
 pub mod geo11;
+/// 007 First Light (Glacier engine) `Retail/dinput8.dll` stereo3d plugin and `flat3d-glacier.ini` staging.
+pub mod glacier;
 /// Marvel's Spider-Man 2 (`sm2vr-sbs`) OpenXR-free `version.dll` proxy and `sm2vr-sbs.ini` staging.
 pub mod sm2vr;
 /// UEVR Unreal Engine 4/5 injector staging (`config.txt`, `PROTON_REMOTE_DEBUG_CMD`, `Z:\` DLL paths).
@@ -118,13 +121,15 @@ pub trait RouteHandler: Sync {
     }
 }
 
-/// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`, `decima`).
+/// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`,
+/// `decima`, `glacier`).
 pub const ROUTES: &[&dyn RouteHandler] = &[
     &uevr::ROUTE,
     &geo11::ROUTE,
     &aw2::ROUTE,
     &sm2vr::ROUTE,
     &decima::ROUTE,
+    &glacier::ROUTE,
 ];
 
 /// Looks up a [`RouteHandler`] by exact `id` inside a caller-supplied `routes` slice.

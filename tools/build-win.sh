@@ -18,9 +18,10 @@ while (($#)); do
     --fetch-sdk) fetch_sdk=true; shift ;;
     --ds2) build_target=ds2; shift ;;
     --sm2) build_target=sm2; shift ;;
+    --007) build_target=007; shift ;;
     --target)
       if (($# < 2)); then
-        printf '%s\n' '--target requires a value (uevr, ds2, or sm2)' >&2
+        printf '%s\n' '--target requires a value (uevr, ds2, sm2, or 007)' >&2
         exit 2
       fi
       build_target="$2"
@@ -38,9 +39,9 @@ while (($#)); do
 done
 
 case "$build_target" in
-  uevr|ds2|sm2) ;;
+  uevr|ds2|sm2|007) ;;
   *)
-    printf 'unknown --target: %s (expected uevr, ds2, or sm2)\n' "$build_target" >&2
+    printf 'unknown --target: %s (expected uevr, ds2, sm2, or 007)\n' "$build_target" >&2
     exit 2
     ;;
 esac
@@ -80,35 +81,34 @@ verify_pe_and_hash() {
   sha256sum "$artifact"
 }
 
-if [[ "$build_target" == sm2 ]]; then
-  spidy_args=()
-  [[ "$debug" == true ]] && spidy_args+=(--debug)
-  [[ "$install_exe" == true ]] && spidy_args+=(--install)
-  [[ "$dry_run" == true ]] && spidy_args+=(--dry-run)
-  exec bash "$repo/tools/build-spidy.sh" "${spidy_args[@]}"
-fi
+build_cmake_dll_target() {
+  local src_subdir=$1
+  local build_subdir=$2
+  local dll_name=$3
+  local dist_subdir=$4
+  local install_rel=$5
 
-if [[ "$build_target" == ds2 ]]; then
+  local cmake_cfg
   cmake_cfg=$([[ "$debug" == true ]] && printf Debug || printf Release)
-  ds2_build_dir="$CARGO_TARGET_DIR/ds2-cmake"
-  source_dll="$ds2_build_dir/version.dll"
-  dist_dir="$repo/dist/games/death-stranding-2"
-  dist_dll="$dist_dir/version.dll"
-  install_dll_path="${XDG_DATA_HOME:-$HOME/.local/share}/flat3d/bin/decima/version.dll"
-  cmake_cfg_cmd=(
+  local cmake_build_dir="$CARGO_TARGET_DIR/$build_subdir"
+  local source_dll="$cmake_build_dir/$dll_name"
+  local dist_dir="$repo/dist/games/$dist_subdir"
+  local dist_dll="$dist_dir/$dll_name"
+  local install_dll_path="${XDG_DATA_HOME:-$HOME/.local/share}/flat3d/bin/$install_rel/$dll_name"
+  local cmake_cfg_cmd=(
     cmake
-    -S "$repo/games/death-stranding-2"
-    -B "$ds2_build_dir"
+    -S "$repo/games/$src_subdir"
+    -B "$cmake_build_dir"
     -G Ninja
     "-DCMAKE_TOOLCHAIN_FILE=$repo/cmake/clang-cl-xwin.cmake"
     "-DXWIN_DIR=$XWIN"
     "-DCMAKE_BUILD_TYPE=$cmake_cfg"
   )
-  cmake_build_cmd=(cmake --build "$ds2_build_dir" -j "${JOBS:-6}")
+  local cmake_build_cmd=(cmake --build "$cmake_build_dir" -j "${JOBS:-6}")
 
   if [[ "$dry_run" == true ]]; then
     printf 'XWIN=%s\n' "$XWIN"
-    printf 'CMAKE_BUILD_DIR=%s\n' "$ds2_build_dir"
+    printf 'CMAKE_BUILD_DIR=%s\n' "$cmake_build_dir"
     printf '%q' "${cmake_cfg_cmd[0]}"
     printf ' %q' "${cmake_cfg_cmd[@]:1}"
     printf '\n'
@@ -143,6 +143,22 @@ if [[ "$build_target" == ds2 ]]; then
     install -Dm755 "$dist_dll" "$install_dll_path"
   fi
   exit 0
+}
+
+if [[ "$build_target" == sm2 ]]; then
+  spidy_args=()
+  [[ "$debug" == true ]] && spidy_args+=(--debug)
+  [[ "$install_exe" == true ]] && spidy_args+=(--install)
+  [[ "$dry_run" == true ]] && spidy_args+=(--dry-run)
+  exec bash "$repo/tools/build-spidy.sh" "${spidy_args[@]}"
+fi
+
+if [[ "$build_target" == ds2 ]]; then
+  build_cmake_dll_target "death-stranding-2" "ds2-cmake" "version.dll" "death-stranding-2" "decima"
+fi
+
+if [[ "$build_target" == 007 ]]; then
+  build_cmake_dll_target "007-first-light" "007-cmake" "dinput8.dll" "007-first-light" "glacier"
 fi
 
 check_xwin_libs

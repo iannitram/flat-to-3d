@@ -1,0 +1,77 @@
+# 007 First Light — Glacier `stereo3d` & `3840x1080` Full-SBS Plugin (`Retail/dinput8.dll`)
+
+Standalone C++20 Windows x64 `dinput8.dll` proxy plugin for **007 First Light** (`steam:3768760`, IO Interactive Glacier Engine, Direct3D 12 under Proton / `vkd3d-proton`), built for the Xreal One Pro `3840x1080` Full-SBS display (`1920x1080` per eye; [SPEC.md](../../SPEC.md) M31 and M40; issues `#291`, `#294`, `#295`, `#296`, `#298`; rulings 7, 21, 44, 52, 56, 57, 64, 66, 67, 70, 74, 75, 77).
+
+## Licence & Open-Source Provenance
+
+- **Project licence:** `GPL-3.0-only`
+- **Glacier `Retail/dinput8.dll` pattern-hook architecture:** Modeled on [`OrfeasZ/ZKntSDK`](https://github.com/OrfeasZ/ZKntSDK) (`GPL-3.0-or-later`) and [`OrfeasZ/ZHMModSDK`](https://github.com/OrfeasZ/ZHMModSDK) (`GPL-3.0`), using `ZString` / `GetApplicationOptionBool` / `ZRenderDevice::Present` / `SRenderCameraData` shapes without external OpenXR, OpenVR, or SteamVR dependencies (ruling 70).
+- **Direct3D 12 `3840x1080` Full-SBS swapchain composition & borderless `1920x1080` aspect spoofing:** Derived from [`AndrewGaspar/threshold`](https://github.com/AndrewGaspar/threshold) (`MIT`, [third_party/threshold-sbs/README.md](../../third_party/threshold-sbs/README.md)).
+
+## Architecture
+
+1. **Zero-Loader-Lock `dinput8.dll` Forwarding (`src/proxy_dinput8.cpp`, `#291` F2):**
+   - Exports `DirectInput8Create`, `DllCanUnloadNow`, `DllGetClassObject`, `DllRegisterServer`, and `DllUnregisterServer` (`dinput8.def`).
+   - `DllMain` performs zero `LoadLibraryW` calls under the Windows loader lock; it filters strictly for `007FirstLight.exe` (ignoring helper processes in `Retail/`) and resolves `<SystemDirectory>\dinput8.dll` lazily via `InitOnceExecuteOnce` + `GetSystemDirectoryW` on the first post-attach call.
+2. **Ruling 52 Signature Verification (`include/glaciersbs/glacier_hooks.hpp`, `FR` `#288`):**
+   - Every RVA, vtable slot offset, and struct offset in active code matches one of the 17 `verified` rows in [docs/hooks/3768760-007-first-light.md](../../docs/hooks/3768760-007-first-light.md) on `007FirstLight.exe` v`1.3.2.0` (Steam build `26430236`, `65,055,112` bytes, SHA-256 `f92c0e8600aa3b692a437f2c0795068f509db1a73a4794b619e6d60bd5d35c43`). Zero `lead` rows appear in active code.
+   - At runtime, each `HookSpec` checks the expected byte signature at its verified RVA first and falls back to a full `.text` masked byte-pattern scan requiring a unique match (`count == 1`). If any signature fails verification, the plugin logs a refusal to `Retail/flat3d-glacier.log` and leaves `007FirstLight.exe` running flat.
+3. **`ZRenderVRDeviceDummy` `stereo3d` Activation, Identity Pose & Offline Guard (`src/dummy_vr_probe.cpp`, `#294` F3 & `#296` F5):**
+   - Captures `ZRenderDevice*` on `ZRenderDevice::Present` (`0xd021c0`), reads `ZRenderVRDeviceDummy*` at `[render_device + 0x17cc0]`, verifies its `.rdata` vtable (`0x2dce588`), logs its initial state, writes `ipd_mm * 0.001f` (metres) to `+0x10` and `+0x14`, sets HMD-present byte `+0x780 = 1`, calls vtable slot 12 `SetMode(dummy, 1 /* stereo3d */, 0)` and slot 44 `Activate(dummy)`, and verifies `+0x2ae == 1` with slot 14 `view_count == 2`.
+   - Locks virtual HMD orientation to identity and suppresses `VRDummyKBMMouseActivateRotation` via `GetApplicationOptionBool` (`0x3b950`) so Bond's camera and aiming reticle remain 100% gamepad-driven (ruling 67).
+   - Counts per-frame `SRenderCameraData` (`0xd19580`) eye invocations (`eye 0` and `eye 1`) and supports live `VK_F8` toggling (`stereo3d` <-> `cinema`/flat via slot 45 `Deactivate`).
+   - When `offline = 1`, hooks WinSock `connect` and `WSAConnect` in `007FirstLight.exe`'s IAT to refuse non-loopback outbound sockets with `WSAECONNREFUSED`, reproducing `#290`'s verified `"Continue in offline mode"` flow while preserving `127.0.0.0/8` and `::1` loopback IPC.
+4. **Loader-Side DXGI Swapchain & `3840x1080` Full-SBS Compositor (`src/sbs_present.cpp`, `#295` F4):**
+   - Hooks `dxgi.dll` `CreateDXGIFactory` and `CreateDXGIFactory1` (both PE64 IAT and `IDXGIFactory2` COM vtable slots `CreateSwapChain` [10] and `CreateSwapChainForHwnd` [15] — zero executable RVA, matching Row 15).
+   - Intercepts `IDXGISwapChain::Present`, composites `1920x1080` left/right eye surfaces into `x = [0..1920)` and `x = [1920..3840)` of the `3840x1080` D3D12 backbuffer when Glacier's mirror draws a single eye, and subclasses the game `HWND` for `1920x1080` client-rect aspect spoofing.
+
+## Verified Hook Summary (`docs/hooks/3768760-007-first-light.md`)
+
+| FR Row | Target | RVA / Offset | Verification |
+|---|---|---|---|
+| 1 | `ZRenderVRDeviceDummy` vtable | `0x2dce588` (`.rdata`) | Unique `.text` store pattern (`count == 1`) + RTTI |
+| 2 | `ZRenderVRDeviceDummy::Activate` | `0xed9c60` (slot 44, `+0x160`) | RVA signature + `.text` scan (`count == 1`) |
+| 3 | `ZRenderVRDeviceDummy::Deactivate` | `0xed9d10` (slot 45, `+0x168`) | RVA signature + `.text` scan (`count == 1`) |
+| 4 | `SetMode` / `GetMode` / `GetViewCount` | `0xed8920` (slot 12, `+0x60`), `0xed8a40` (slot 13), `0xed8a50` (slot 14, `+0x1e0`) | RVA signature + `.text` scan (`count == 1`) |
+| 5 | Mode field (`0 = cinema`, `1 = stereo3d`) | `dummy + 0x298` (`uint32_t`) | Verified via slot 13 getter & log formatter |
+| 6 | IPD fields (metres, default `0.0640f`) | `dummy + 0x10`, `dummy + 0x14` (`float`), getter `0xec14d0` (slot 7) | RVA signature + `.text` scan (`count == 1`) |
+| 7 & 8 | HMD-present gate & active flag | `dummy + 0x780` (slot 61 `0xed9260`), `dummy + 0x2ae` (`uint8_t`) | RVA signature + `.text` scan (`count == 1`) |
+| 9 & 10 | Render-device dummy pointer & creator | `render_device + 0x17cc0`, getter `0xe66bf0`, creator `0xe64d00` | RVA signature + `.text` scan (`count == 1`) |
+| 13 | `GetApplicationOptionBool` | `0x3b950` | RVA signature + `.text` scan (`count == 1`) |
+| 14 | `ZRenderDevice::Present` | `0xd021c0` | RVA signature + `.text` scan (`count == 1`) |
+| 15 | DXGI swapchain `Present` | `dxgi.dll` `CreateDXGIFactory` / `CreateDXGIFactory1` | Import-table / COM vtable hook (zero exe RVA) |
+| 16 | `SRenderCameraData` receiver | `0xd19580` | RVA signature + `.text` scan (`count == 1`) |
+
+## Configuration (`Retail/flat3d-glacier.ini`)
+
+Generated automatically by `flat3d-inject` (`route: glacier`, `crates/engine/src/injectors/glacier.rs`):
+
+```ini
+# Generated by flat3d-inject (route: glacier)
+[glacier]
+ipd_mm=64.0
+checked_build=26430236
+offline=1
+sbs_width=3840
+sbs_height=1080
+eye_width=1920
+eye_height=1080
+```
+
+| Key | Default | Description |
+|---|---|---|
+| `ipd_mm` | `64.0` | Interpupillary distance in millimetres (`40.0`–`85.0`), written in metres to `+0x10` and `+0x14` |
+| `checked_build` | `26430236` | Expected Steam build ID recorded from `recipes/3768760-007-first-light.recipe` |
+| `offline` | `1` | `1` / `yes` blocks non-loopback WinSock `connect` / `WSAConnect` calls (`#290` offline mode); `0` / `no` leaves sockets untouched |
+| `sbs_width` / `sbs_height` | `3840` / `1080` | Full-SBS swapchain dimensions on Xreal One Pro 3D mode |
+| `eye_width` / `eye_height` | `1920` / `1080` | Single-eye render target and spoofed client-rect dimensions |
+
+## Cross-Building on Linux
+
+Inside `$FLAT3D_BUILD_BOX` (with `clang-cl`, `lld-link`, `cmake`, `ninja`, and the `xwin` Windows SDK splat):
+
+```bash
+tools/build-win.sh --007 --install
+```
+
+This builds `dinput8.dll` via [cmake/clang-cl-xwin.cmake](../../cmake/clang-cl-xwin.cmake) into `$CARGO_TARGET_DIR/007-cmake/dinput8.dll`, copies it to `dist/games/007-first-light/dinput8.dll`, verifies its `MZ` PE header and SHA-256 digest, and installs it to `${XDG_DATA_HOME:-$HOME/.local/share}/flat3d/bin/glacier/dinput8.dll`.
