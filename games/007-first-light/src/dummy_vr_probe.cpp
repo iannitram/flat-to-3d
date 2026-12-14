@@ -54,6 +54,7 @@ struct GlacierZString {
 using RenderDevicePresentFn = void(__fastcall*)(void* render_device);
 using CameraDataReceiverFn = void(__fastcall*)(const void* camera_data, std::uint32_t view_index);
 using GetAppOptionBoolFn = bool(__fastcall*)(const GlacierZString* option_name, bool default_value);
+using DummySlot47Fn = void(__fastcall*)(void* dummy);
 
 // ZRenderVRDeviceDummy vtable method signatures (verified in Rows 2, 3, 4, 6, 7).
 using DummyGetIpdFn = float(__fastcall*)(const void* dummy);
@@ -79,10 +80,16 @@ hooks::ResolvedGlacierHooks g_resolved{};
 RenderDevicePresentFn g_orig_render_present = nullptr;
 CameraDataReceiverFn g_orig_camera_receiver = nullptr;
 GetAppOptionBoolFn g_orig_get_option_bool = nullptr;
+DummyGetModeFn g_orig_dummy_slot13 = nullptr;
+DummyGetViewCountFn g_orig_dummy_slot14 = nullptr;
+DummySlot47Fn g_orig_dummy_slot47 = nullptr;
+DummyIsHmdPresentFn g_orig_dummy_slot61 = nullptr;
+std::atomic<std::uint32_t> g_vr_option_log_count{0};
 
 WinsockConnectFn g_orig_connect = nullptr;
 WinsockWsaConnectFn g_orig_wsaconnect = nullptr;
 
+std::atomic<void*> g_captured_dummy{nullptr};
 std::atomic<bool> g_dummy_initialized{false};
 std::atomic<bool> g_toggle_requested{false};
 std::atomic<bool> g_desired_stereo3d{true};
@@ -112,7 +119,7 @@ void WriteField(void* obj, std::size_t byte_offset, T value) noexcept {
 template <typename FnPtr>
 [[nodiscard]] FnPtr VtableEntry(const void* obj, std::size_t slot_index) noexcept {
     const auto* const* vtable = *reinterpret_cast<const void* const* const*>(obj);
-    return reinterpret_cast<FnPtr>(vtable[slot_index]);
+    return reinterpret_cast<FnPtr>(const_cast<void*>(vtable[slot_index]));
 }
 
 [[nodiscard]] const char* ResolutionKindName(hooks::ResolutionKind kind) noexcept {
@@ -247,6 +254,15 @@ bool __fastcall HookedGetApplicationOptionBool(const GlacierZString* option_name
                                                bool default_value) {
     if (option_name != nullptr) {
         const std::string_view key = option_name->view();
+        if ((key.find("VR") != std::string_view::npos ||
+             key.find("vr") != std::string_view::npos ||
+             key.find("Stereo") != std::string_view::npos) &&
+            g_vr_option_log_count.fetch_add(1, std::memory_order_relaxed) < 5U) {
+            Log("option-bool: key=%.*s default=%d",
+                static_cast<int>(key.size()),
+                key.data(),
+                default_value ? 1 : 0);
+        }
         // Ruling 67 & F5 (#296): keep the virtual HMD pose locked to identity (no mouse-button-4
         // head rotation from `VRDummyInputControl`, and force offline mode if the engine queries
         // `FORCE_OFFLINE_MODE` / `ENABLE_ONLINE_MODE` while `offline = 1`).
@@ -283,9 +299,10 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
     const auto is_hmd = VtableEntry<DummyIsHmdPresentFn>(dummy, hooks::kVtableSlotIsHmdPresent);
 
     if (enable_stereo3d) {
-        // Row 7: set HMD-present gate byte `+0x780 = 1` before calling `Activate` (slot 44) so it
-        // does not abort with `"HMD not found."`.
+        // Row 7: set HMD-present gate byte `+0x780 = 1` and `view_count (+0x1e0) = 2` before
+        // calling `Activate` (slot 44) so it allocates dual 1920x1080 eye surfaces.
         WriteField<std::uint8_t>(dummy, hooks::kOffsetDummyHmdPresentByte, 1U);
+        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, 2U);
         set_mode(dummy, hooks::kGlacierVrModeStereo3D, 0U);
 
         bool act_ret = true;
@@ -315,6 +332,7 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
             static_cast<unsigned>(hmd_present));
     } else {
         set_mode(dummy, hooks::kGlacierVrModeCinema, 0U);
+        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, 1U);
         if (ReadField<std::uint8_t>(dummy, hooks::kOffsetDummyActiveByte) != 0U) {
             deactivate(dummy);
         }
@@ -331,12 +349,57 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
     }
 }
 
-void InspectAndDriveDummyDevice(void* render_device) {
-    if (render_device == nullptr) {
-        return;
+void CaptureDummyFromSlot(const void* dummy, std::size_t slot) noexcept {
+    if (dummy != nullptr &&
+        g_captured_dummy.exchange(const_cast<void*>(dummy), std::memory_order_acq_rel) == nullptr) {
+        Log("dummy-vr: captured via vtable[%zu] dummy=%p", slot, dummy);
     }
+}
 
-    void* dummy = ReadField<void*>(render_device, hooks::kOffsetRenderDeviceDummyPtr);
+std::uint32_t __fastcall HookedDummySlot13(const void* dummy) {
+    CaptureDummyFromSlot(dummy, 13);
+    return g_orig_dummy_slot13 != nullptr ? g_orig_dummy_slot13(dummy) : 0U;
+}
+
+std::uint32_t __fastcall HookedDummySlot14(const void* dummy) {
+    CaptureDummyFromSlot(dummy, 14);
+    return g_orig_dummy_slot14 != nullptr ? g_orig_dummy_slot14(dummy) : 1U;
+}
+
+void __fastcall HookedDummySlot47(void* dummy) {
+    CaptureDummyFromSlot(dummy, 47);
+    if (g_orig_dummy_slot47 != nullptr) {
+        g_orig_dummy_slot47(dummy);
+    }
+}
+
+std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
+    CaptureDummyFromSlot(dummy, 61);
+    if (dummy != nullptr && g_desired_stereo3d.load(std::memory_order_relaxed)) {
+        auto* mut = const_cast<void*>(dummy);
+        WriteField<std::uint8_t>(mut, hooks::kOffsetDummyHmdPresentByte, 1U);
+        WriteField<std::uint32_t>(mut, hooks::kOffsetDummyViewCount, 2U);
+    }
+    return g_orig_dummy_slot61 != nullptr ? g_orig_dummy_slot61(dummy) : 0U;
+}
+
+bool HookDummyVtableSlot(void** vtable,
+                         std::size_t slot,
+                         void* hook_fn,
+                         void** out_orig) noexcept {
+    DWORD old_protect = 0;
+    if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &old_protect) == FALSE) {
+        return false;
+    }
+    *out_orig = vtable[slot];
+    vtable[slot] = hook_fn;
+    DWORD dummy_prot = 0;
+    VirtualProtect(&vtable[slot], sizeof(void*), old_protect, &dummy_prot);
+    return true;
+}
+
+void InspectAndDriveDummyDevice(void* render_device) {
+    void* dummy = g_captured_dummy.load(std::memory_order_acquire);
     if (dummy == nullptr) {
         return;
     }
@@ -527,6 +590,7 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         ResolveAndLog(img, hooks::kSpecDummyGetMode, g_resolved.dummy_get_mode) &&
         ResolveAndLog(img, hooks::kSpecDummyGetIpd, g_resolved.dummy_get_ipd) &&
         ResolveAndLog(img, hooks::kSpecDummyIsHmdPresent, g_resolved.dummy_is_hmd_present) &&
+        ResolveAndLog(img, hooks::kSpecDummyCtor, g_resolved.dummy_ctor) &&
         ResolveAndLog(img, hooks::kSpecRenderDeviceGetDummy, g_resolved.render_device_get_dummy) &&
         ResolveAndLog(img, hooks::kSpecGetApplicationOptionBool, g_resolved.get_app_option_bool) &&
         ResolveAndLog(img, hooks::kSpecRenderDevicePresent, g_resolved.render_device_present) &&
@@ -550,6 +614,24 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         Log("detour: failed to hook SRenderCameraData receiver; rolling back to flat");
         detour::Shutdown();
         return false;
+    }
+
+    if (g_resolved.dummy_vtable.ok()) {
+        auto** vtable = reinterpret_cast<void**>(g_resolved.dummy_vtable.address);
+        const bool ok13 = HookDummyVtableSlot(
+            vtable, 13, reinterpret_cast<void*>(&HookedDummySlot13),
+            reinterpret_cast<void**>(&g_orig_dummy_slot13));
+        const bool ok14 = HookDummyVtableSlot(
+            vtable, 14, reinterpret_cast<void*>(&HookedDummySlot14),
+            reinterpret_cast<void**>(&g_orig_dummy_slot14));
+        const bool ok47 = HookDummyVtableSlot(
+            vtable, 47, reinterpret_cast<void*>(&HookedDummySlot47),
+            reinterpret_cast<void**>(&g_orig_dummy_slot47));
+        const bool ok61 = HookDummyVtableSlot(
+            vtable, 61, reinterpret_cast<void*>(&HookedDummySlot61),
+            reinterpret_cast<void**>(&g_orig_dummy_slot61));
+        Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 47=%d 61=%d]",
+            ok13 ? 1 : 0, ok14 ? 1 : 0, ok47 ? 1 : 0, ok61 ? 1 : 0);
     }
 
     if (!detour::InstallInline(reinterpret_cast<void*>(g_resolved.render_device_present.address),

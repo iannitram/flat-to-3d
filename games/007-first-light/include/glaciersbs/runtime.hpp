@@ -30,8 +30,8 @@ namespace glaciersbs {
 struct GlacierConfig {
     /** @brief Interpupillary distance in millimetres (`40.0..=85.0`, default `64.0`). */
     float ipd_mm = 64.0f;
-    /** @brief Expected Steam build ID recorded by the recipe (e.g. `"26430236"`). */
-    std::string checked_build = "26430236";
+    /** @brief Expected Steam build ID recorded by the recipe (e.g. `"27297822"`). */
+    std::string checked_build = "27297822";
     /** @brief Block non-loopback WinSock `connect`/`WSAConnect` calls (`#290` offline mode). */
     bool offline = true;
     /** @brief Full-SBS swapchain width in pixels (`3840` on Xreal One Pro 3D mode). */
