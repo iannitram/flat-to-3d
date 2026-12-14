@@ -1,159 +1,88 @@
-# Plan: Spider-Man 2 in true 3D, ported from SpidyVR
+# Plan: Marvel's Spider-Man 2 in true 3840x1080 Full-SBS 3D (`#441`, `#442`)
 
-**Goal.** Play Marvel's Spider-Man 2 on a giant fixed 3D screen in the Quest 2, with a controller, on the Z13 under Proton. The game itself draws both eyes in the same frame: real stereo, not alternating eyes and not faked depth.
+**Goal.** Play Marvel's Spider-Man 2 (`steam:2651280`) in true same-frame stereoscopic 3D on the **Xreal One Pro** glasses (`3840x1080` @ 60.00 Hz Full SBS, `1920x1080` per eye) with a controller on SteamOS under Proton (SPEC M2, M7, M8, M12; rulings 56, 57, 64, 66, 67, 68, 69, 70). Both eyes render inside the game's own Direct3D 12 frame (`x = [0..1920)` left eye, `x = [1920..3840)` right eye) with Coherent Gameface HUD and menus pinned at screen depth (`~0 px` disparity). There is **no Quest 2, no OpenXR swapchain, no SteamVR runtime, and no head-tracked camera rotation**.
 
-**Starting point.** [SpidyVR](https://github.com/IlyaMez/SpidyVR) (GPL-3.0, pinned at v0.3.8, commit `aed5c0c`), a full VR mod for Spider-Man Remastered. Its **GAME SCREEN 3D** mode already does exactly what we want, but only for Remastered. We port only that mode. Swinging, body, punching, gadgets and menus stay behind.
+The Remastered engine mechanics reference is [spidy-core-map.md](spidy-core-map.md), and the verified Spider-Man 2 RVA and signature table is [address-map.md](address-map.md).
 
-The detailed code map behind this plan is [spidy-core-map.md](spidy-core-map.md). This page is the plain-language version plus the steps.
+## Target executable identity
 
+Every RVA and masked byte pattern in [address-map.md](address-map.md) and `games/spiderman2/` targets this pinned Windows x64 executable:
 
-## How Spidy's 3D screen works
+| Field | Value |
+|---|---|
+| Executable | `Spider-Man2.exe` (Steam appid `2651280`, store key `steam:2651280`) |
+| File version | `2.810.0.0` |
+| Steam build id | `24651585` |
+| SHA-256 | `c9b912eff96facb746a705ac8b0b83c29faa7bbe53d984a0c5eb45efd0b738c9` |
+| PE timestamp / `SizeOfImage` | `1786356053` / `218533888` (`0xd068000` mapped image span per [address-map.md](address-map.md)) |
+| Engine & graphics API | Insomniac Engine (Nixxes PC layer), Direct3D 12 (`vkd3d-proton`), Coherent Gameface UI (`cohtml.WindowsDesktop.dll`) |
+| Anti-cheat / packer safety | Single-player, no anti-cheat, no packer, no `.bind` wrapper (ruling 7, SPEC M2); offline play verified without PSN sign-in |
 
-1. **Getting in.** A script loads Spidy's code into the running game. On Linux the script runs inside the game's Proton session.
-2. **Two extra cameras.** Spidy asks the engine for two extra off-screen views, the same kind the game uses internally. Every frame, just before the game hands its camera to the renderer, Spidy copies the game's camera into both views. It then shifts one a little left and one a little right, and angles their lenses so both converge on a screen 2.5 m away.
-3. **Same-frame pairs.** Each eye's GPU work is tagged with the frame number. A pair is shown only when both eyes finished the same frame, so the eyes never drift apart in time.
-4. **Image quality.** Each eye keeps its own anti-aliasing history (the engine's own TAA) and copies the game's brightness so both eyes match. The game's DLSS or FSR upscaler is bypassed for the eyes.
-5. **The screen.** The two images go to the headset through OpenXR as two flat panels at the same spot: one visible only to the left eye, one only to the right. That's the 3D TV. The game's HUD is moved onto the screen plane so text has no depth.
+## Upstream comparison (`SM2VR` vs `HEROVR` v0.0.83) and fork decision (`#441`)
 
-## What carries over and what doesn't
+Before selecting the stereo core for `games/spiderman2/`, we compared the two GPL-3.0 `IlyaMez/SpidyVR` ports targeting `Spider-Man2.exe` `2.810.0.0`:
+- **`howesjamie5-code/SM2VR`** (`v0.0.2`, commit `f5f99d102224ce16fe8d6cd281f20b3aed3a965d`, GPL-3.0, 537 files; `docs/LINUX.md` inherited from `SpidyVR` with no Proton claim for Spider-Man 2; OpenXR swapchain output only).
+- **`lecutis7of9/HEROVR`** (`v0.0.83`, commit `5d0fc4f78cc604095073ad359789a22977a298e9`, GPL-3.0; active 6DoF VR gameplay port; OpenXR swapchain output only).
 
-**Reusable as-is (engine-independent):** the OpenXR screen output, the D3D12 frame copying and pairing, the Proton fixes, gamepad reading, the stereo math, and the injection scripts with names changed.
+| Dimension | `howesjamie5-code/SM2VR` (`v0.0.2`, `f5f99d10`) | `lecutis7of9/HEROVR` (`v0.0.83`, `5d0fc4f7`) | `flat-to-3d` choice (`sm2vr-sbs`) |
+|---|---|---|---|
+| **1. Stereo camera & off-screen view core** | Derives from `SpidyVR` (`ViewSettings` `0x38` B, `ViewContextManager` `0xc2ca220`, `Create` `0x2c9c590`, 12-arg `Lens` `0x2c75560`, 3-arg `SetPose` `0x2c76310`, `Submit` `0x2c95200`, `renderOffscreen` `0x2d01600` at `0x2afb395`). Cleanly isolates fixed-screen converged third-person stereo (`native_eyes::stereoEyes` / `placeEyes()`, `±0.5 * separation` lateral shift + `∓apart.shift` frustum convergence at `2.5 m`) from 6DoF VR rig code. | Shares the same `SpidyVR` off-screen view and lens primitives, but intertwines 6DoF motion-controller web-swinging, body IK, wrist HUD, and suit-swap gameplay systems throughout its main loop. | Fork **`SM2VR`**'s isolated fixed-screen stereo view lifecycle and frustum placement; drop all 6DoF VR rig and controller code. |
+| **2. License hygiene** | Pure `GPL-3.0` source tree with explicit `THIRD_PARTY_NOTICES.md` covering upstream dependencies. | Code headers are `GPL-3.0`, but the repository bundles `Models/` and `CapSuit/` 3D assets under Sketchfab `CC BY-NC` terms (incompatible with `GPL-3.0-only`). | Use **`SM2VR`** as the fork base; import **only** license-clean `GPL-3.0` C++ headers from `HEROVR` and exclude all `CC BY-NC` assets. |
+| **3. Per-eye AA & post-process fixes** | Documents off-screen target masks (`kind = 2`), where native `TemporalAa` (`0x2c2dc60`) is skipped by default, leaving raw edges if unmitigated. | Solves `kind = 2` off-screen shimmering via a zero-RVA D3D12 16-step Halton(2,3) mod-side TAA accumulator (`eye_taa.hpp`, 88% history blend with 3x3 neighborhood clamp) and per-eye mono bloom/lens-flare suppression (`view_gates.hpp`). | Layer **`HEROVR` v0.0.83**'s zero-RVA `eye_taa.hpp` and descriptor field-gate offsets from `view_gates.hpp` onto the `SM2VR` core ([sm2-clean-eyes.md](../notes/sm2-clean-eyes.md)). |
+| **4. Output & Proton presentation** | Submits eye textures exclusively to `OpenXR-SDK` projection/quad swapchains; `docs/LINUX.md` is unverified on Spider-Man 2 under Proton. | Submits eye textures exclusively to `OpenXR-SDK` swapchains for 6DoF headsets. | Strip `OpenXR-SDK`, SteamVR, and head tracking completely (rulings 64, 69, 70); composite into `3840x1080` DX12 `Present` using **`AndrewGaspar/threshold`** (`4eb9c5b0`, MIT) Full-SBS & `1920x1080` window aspect spoofing. |
 
-**Must be found again in Spider-Man 2.** Spidy finds everything in the game by fixed addresses for one exact Remastered build, with no searching. For Spider-Man 2 every address is different. For the 3D-screen path alone that means:
+**Architectural decision (`#441`, `#442`).** We fork **`howesjamie5-code/SM2VR` (`f5f99d10`)** as the stereo off-screen view and D3D12 eye-capture foundation because its fixed-screen third-person stereo path (`desired.enabled == 3` in `placeEyes()`) is already cleanly separated from 6DoF VR gameplay and its tree has clean `GPL-3.0` provenance. On top of that base, we layer **`lecutis7of9/HEROVR` v0.0.83 (`5d0fc4f7`)**'s license-clean, zero-RVA Halton(2,3) temporal accumulation (`eye_taa.hpp`) and per-eye bloom/flare descriptor gates (`view_gates.hpp`) while excluding all `Models/` and `CapSuit/` `CC BY-NC` assets and 6DoF systems. Finally, we strip `OpenXR-SDK` and head tracking completely and pair the two `1920x1080` off-screen eye textures with **`AndrewGaspar/threshold` (`4eb9c5b0`, MIT)**'s Direct3D 12 `IDXGISwapChain::Present` `[0..1920)` / `[1920..3840)` Full-SBS backbuffer compositor and `1920x1080` borderless client-rect aspect spoof.
 
-| What | Count |
-|---|---:|
-| Game functions Spidy hooks | ~23 |
-| Game functions Spidy calls | ~11 |
-| Global variables | ~16 |
-| Object layouts (field offsets) | ~85 |
-| Byte checks, return addresses, type tables | ~20 |
+## How `sm2vr-sbs` (`games/spiderman2/`) works on Xreal One Pro
 
-Another ~40 addresses serve only the swinging and menu features and can be dropped.
+1. **Early proxy attach (`version.dll`).** The engine route (`route: sm2vr-sbs` in `crates/engine/src/injectors/sm2vr.rs`, ruling 74) stages our cross-compiled `version.dll` and `sm2vr-sbs.ini` next to `Spider-Man2.exe`, recorded in the unified change journal (ruling 75, ruling 77), and sets `WINEDLLOVERRIDES="version=n,b"` while unsetting `XR_RUNTIME_JSON`. All 17 `version.dll` exports forward lazily to `<SystemDirectory>\version.dll` outside the PEB loader lock.
+2. **Early `< 3 s` render memory ring enlargement.** Attaching at process startup intercepts `RenderAlloc ring create` (`0x2c6c110`) before main scene allocation, enlarging the engine's 512 MB per-frame render command ring to 1024 MB so main + left + right views never overflow `frame allocate` (`0x2c6bc90`).
+3. **Strict Ruling 52 RVA & masked-signature gate.** Every RVA compiled into `games/spiderman2/` must carry `status = "verified"` in `games/spiderman2/map.toml` (never `lead` or `pending`). At startup, `addresses.hpp` verifies the live bytes at `base + rva` against the masked signature from `map.toml`, falls back to a unique `.text` masked byte-pattern scan across a small game patch, and refuses cleanly into `flat3d-sm2vr.log` (leaving the game running flat without crashing) if any required signature does not match.
+4. **Two `1920x1080` off-screen eye views with converged fixed-screen frustums.** Inside `view maintenance` (`0x2c9c780`), the rig allocates two `1920x1080` off-screen `ViewContext` instances (`kind = 2`, `0x38`-byte `ViewSettings`) through `create offscreen view` (`0x2c9c590`) on `ViewContextManager` (`0xc2ca220`, slots `0xc2ca250`). Every frame inside `offscreen render setup` (`0x2d01600`, called from `frame function` `0x2afa730` at `0x2afb395`), `placeEyes()` reads the game camera descriptor, keeps **identity head rotation** (no head tracking, rulings 69 and 70), shifts left/right camera positions laterally by `±0.5 * ipd_m` (`64.0 mm` default), shifts horizontal frustum tangents asymmetrically by `±(0.5 * ipd_m) / convergence_m` (`2.50 m` default) plus 16-step Halton(2,3) sub-pixel jitter, zeroes mono lens-flare/bloom fields, and submits each eye via 12-arg `Lens` (`0x2c75560`), 3-arg `SetPose` (`0x2c76310`), and `view descriptor submit` (`0x2c95200`).
+5. **DirectX 12 `3840x1080` Full-SBS composition & `1920x1080` window aspect spoof.** Inside `IDXGISwapChain::Present`, the compositor blends per-eye Halton temporal history (88% history weight with neighborhood clamp) and blits the left `1920x1080` eye into `x = [0..1920)` and the right `1920x1080` eye into `x = [1920..3840)` of the `3840x1080` swapchain backbuffer. Borderless window subclassing reports `1920x1080` (`16:9`) client dimensions to the engine so Coherent Gameface UI never stretches to `32:9` and stays pinned at screen depth (`~0 px` disparity).
 
-**Good news from the Spider-Man 2 exe (checked on the Z13, 2026-10-18):**
-- Version **2.810.0.0**, Steam build 24651585.
-- It contains the same engine system names Spidy relies on: `PlayerModelHudFollower`, `TimeScaleSystem`, `HeroOfferProcessor`, the `uisystemmenu` config. So the internal design matches.
-- It has no packer or protection sections. The code is plain, so injection and hooks should work as they do for Remastered.
+## Steps (`S1` -> `S5`)
 
-**Bad news:**
-- ~~Its C++ type information is stripped.~~ **Corrected 2026-10-18:** it is not. The exe holds 27,183 type names, and Spidy's `discover_render_types.py` finds vtables for all 124 camera and render types it looks for, so the type-based tools work on Spider-Man 2.
-- Spider-Man 2 leans on ray tracing and newer upscalers. Spidy's anti-aliasing and brightness tricks may need rework.
+Each step ends in a deterministic check on Linux or on the handheld + Xreal One Pro glasses.
 
-**From the games' shipped file lists (a second machine (2026-10-18 scan leg), 2026-10-18).** Measured by file name. What each file is comes from its maker's documentation, and no exe was read. Details: [address-map.md#what-the-file-lists-already-show](address-map.md#what-the-file-lists-already-show).
-- **The UI is Coherent Gameface (HTML and JavaScript), not Scaleform.** Spidy's four HUD hooks and its eleven settings-menu hooks have no counterpart. What changes:
-  - Step 6 drops the HUD gate from the start.
-  - GAME SCREEN becomes the only mode, so there's no in-game settings tab.
-  - Step 7 has to find how Gameface's HUD reaches the screen. `PlayerModelHudFollower` still exists, so the HUD may still be a 3D panel.
-- **The PlayStation PC SDK (PSN sign-in runtime) ships with it.** Remastered has none. Before step 2, confirm the game plays offline without PSN (offline-only rule).
-- **NVIDIA's ray-tracing denoisers (NRD) and DLSS ray reconstruction ship with it.** Plan on ray tracing off for the eyes from the start (step 5).
-- **DirectStorage ships with it.** It adds GPU copy and compute queues. Spidy's probe picks the direct queue, so this is low risk for step 2.
-- **The same as Remastered:** DX12 with the Agility SDK, Streamline (DLSS frame generation), and no anti-cheat files.
+### Step S1: Offline baseline & executable pin
+Confirm `Spider-Man2.exe` (`2.810.0.0`, Steam build `24651585`, SHA-256 `c9b912eff96facb746a705ac8b0b83c29faa7bbe53d984a0c5eb45efd0b738c9`) reaches gameplay offline under Proton without requiring PlayStation PC SDK sign-in (`sessions/sm2-offline.toml`).
 
-## How we find the addresses
+### Step S2r: Hook-point research ([address-map.md](address-map.md), ruling 52)
+Verify every Spider-Man 2 hook, call, and global on the installed binary with `tools/xmatch/probe.py`, RTTI walks, and headless Ghidra (`tools/ghidra/DecompileAt.java`). Peer addresses from `SpidyVR`, `SM2VR`, and `HEROVR` remain a cross-check column only, never the source of a row.
+- **Gate:** Every RVA compiled into `games/spiderman2/` has `status = "verified"` in `games/spiderman2/map.toml` (enforced in CI by `tools/re/test_sm2_sbs.py`).
 
-The fastest route is **binary diffing**. Spidy already names hundreds of Remastered functions. Load the Remastered exe and the Spider-Man 2 exe into **Ghidra** (free, from the NSA) and run its **Version Tracking**, which matches functions across two related builds. Each Spidy address in Remastered then points to its Spider-Man 2 counterpart, which we verify by hand. Strings (`Adapted Lum`, `kTaaTarget0`, `RenderAlloc`, `ViewContextManager`, `TemporalAa`, `ScaleformRTTStream`) anchor the matches.
+### Step S2 (`#441`): OpenXR-free `SM2VR` fork, build driver & `sm2vr-sbs` route seam
+- Build `games/spiderman2/` (`version.dll`) with C++20, `cmake/clang-cl-xwin.cmake`, and `tools/build-spidy.sh` inside `$FLAT3D_BUILD_BOX` ([workbench.md](../workbench.md)) with zero `OpenXR-SDK` or SteamVR imports (`tools/build-spidy.sh --verify-pe`).
+- Wire `crates/engine/src/injectors/sm2vr.rs` (`route: sm2vr-sbs`) into `ROUTES` with reversible `undo::Journal` staging (`version.dll`, `sm2vr-sbs.ini`, `.flat3d-sm2vr-sbs`), keeping `recipes/2651280-spider-man-2.recipe` at `stereo-status: build` until S5 passes on hardware.
+- **Test (`sessions/sm2-s2-proton.toml`):** `version.dll` imports zero OpenXR/OpenVR symbols, loads under Proton without crashing, enlarges `RenderAlloc`, and logs `[flat3d-sm2] frame=<N> left_eye=rendered right_eye=rendered` every frame.
 
-This needs the **Remastered exe** (version 4.630.0.0). Spider-Man Remastered is being installed on the Z13 for this and for step 0, and on a second machine (2026-10-18 scan leg) for the diff. The second machine's Steam copy is 121,901,008 bytes, the exact size of 4.630.0.0. The hash isn't checked yet.
+### Step S3 (`#442`): `3840x1080` Full-SBS backbuffer composition on Xreal One Pro
+- Verify `sbs_compositor.cpp` packs left (`0..1920`) and right (`1920..3840`) `1920x1080` eye textures into the game's `3840x1080` DX12 swapchain backbuffer in borderless windowed mode (`-nolauncher -noStreamline`) with `1920x1080` client-rect aspect spoofing.
+- **Test:** On the Xreal One Pro switched to 3D mode (`3840x1080` @ 60.00 Hz, rulings 56, 57, 68), distant city geometry shows clean positive parallax while Coherent Gameface HUD text sits at `~0 px` screen disparity.
 
-**Faster first pass (a second machine (2026-10-18 scan leg)):** `tools/xmatch/run_match.py` matches each Spidy function by masked byte windows plus instruction-sequence similarity. It follows calls and global references out of every confident match, matches vtables by RTTI name, and writes a unique pattern scan for each hit. It takes minutes and about 2 GB of memory. Ghidra Version Tracking stays as the cross-check for low-confidence items.
+### Step S4 (`#23`): Clean eyes, HUD parity, and patch resilience
+- Tune Halton(2,3) temporal accumulation (`eye_taa.hpp`), per-eye bloom/flare suppression (`view_gates.hpp`, [sm2-clean-eyes.md](../notes/sm2-clean-eyes.md)), ray-tracing-off eye flags, and `.text` masked byte-pattern fallback scanning.
+- **Test:** `>= 30` real fps before frame generation (ruling 66), matching brightness across eyes, and clean flat fallback if signatures fail to match.
 
-**REA** ([morluto/rea](https://github.com/morluto/rea), MIT) lets the agent drive Ghidra directly: decompile, follow cross-references, search strings, and keep evidence for each conclusion. the owner approved it in principle for steps 3–5 and for later performance work, such as skipping work the game's own main view does while both eyes render. Registering it in the Script Code's config needs owner approval first.
+### Step S5 (`#29`): Full hardware soak & `works-now` promotion
+- Run a complete handheld + Xreal One Pro session covering city swinging, combat, cutscenes, pause menus, and `flat3d-inject undo 2651280` / flat relaunch restoration.
+- Flip `stereo-status: build` to `stereo-status: works-now` in `recipes/2651280-spider-man-2.recipe` (SPEC M7, M8, M12).
 
-**Research first, then hooks (ruling 52, 2026-11-12).** Finding these addresses is its own step, Step 2r below, done on the installed game before any step hooks it. Its output is the address map with how each address was found; Spidy's and peers' addresses are a checklist to verify, not a source.
+## Risks and fallbacks
 
-**Survive patches.** Spidy breaks on every game update. Our port should find each address by **byte-pattern search** at startup, with the fixed address as a fallback. Then a small Spider-Man 2 patch doesn't break everything.
-
-## What the file lists already show
-
-Spider-Man 2's shipped files identify Coherent Gameface, PlayStation PC SDK, NVIDIA ray-tracing denoisers, DLSS ray reconstruction and DirectStorage. The HUD/settings hooks need a different plan, offline play must be confirmed before injection, ray tracing may need to be off for the eyes, and DirectStorage is low risk. These findings came from filenames in a second machine (2026-10-18 scan leg), not from reading an executable.
-
-The executable also contains 27,183 C++ type names. The type survey found vtables for the 124 camera and render types it checked, including `Camera2::Camera`, `FollowCamera`, `CombatCamera`, `PlayerModelHudFollower`, `HeroLocal` and `TimeScaleSystem`. The `ViewContextManager` object is found through its string because its type name did not appear. Spidy's type-based tools therefore work on Spider-Man 2 and make the camera mapping easier.
-
-## Steps
-
-Each step ends in a test that can be checked without guessing.
-
-### Step 0: Baseline (needs Remastered installed)
-Run unmodified Spidy (official 0.3.8 release) on Spider-Man Remastered on the Z13 in GAME SCREEN 3D, through WiVRn's wired mode (`adb reverse`) on the USB cable. Quest Tether's internet sharing isn't needed for this.
-- **Proves:** Proton + WiVRn + Quest 2 + the stereo-screen technique all work on this machine, before we spend weeks porting.
-- **Test:** the Remastered city shows on a 3D screen in the Quest 2 with visible depth, at 30+ fps.
-- Can run in parallel with steps 1–2.
-
-### Step 1: Set up the workbench
-- Pin SpidyVR in our repo as `third_party/SpidyVR` (git submodule, v0.3.8). **Done.** Our port will live in `games/spiderman2/`.
-- Build Spidy's Windows DLLs inside the distrobox build container (`$FLAT3D_BUILD_BOX`, see ../workbench.md) with clang-cl and lld-link, using the Microsoft C runtime and Windows SDK fetched by `xwin`. The target is Linux; MinGW is not an option because Spidy uses Microsoft-only `__try`/`__except`. The build path is `cmake/clang-cl-xwin.cmake` and `tools/build-spidy.sh`.
-- Strip Spidy's discovery tools (`inspect_game.py`, `research_game.py`, `find_method_owners.py`) of their Remastered hash checks so they run on any exe.
-- Record Spider-Man 2's exe hash and version. Turn off its automatic updates in Steam where possible, and keep a copy of the exe for analysis.
-- **Test:** a minimal DLL builds; Spidy's tools read `Spider-Man2.exe` without refusing.
-
-### Step 2: Get inside the game
-Adapt `spidy-linux.sh` and the injection scripts to Spider-Man 2: Steam app 2651280, `Spider-Man2.exe`, its size constant. Load only `render_probe`, which finds the game's GPU queue.
-- **Test:** the game keeps running and the log names its D3D12 queue.
-
-### Step 2r: Hook-point research (ruling 52, issue #283)
-On the installed `Spider-Man2.exe`, find every hook, call, global and layout the 3D-screen path needs (the counts above) with our own tools: Ghidra Version Tracking from Remastered 4.630.0.0, the xmatch matcher, RTTI and string references. Spidy's Remastered addresses, HEROVR's list (#37) and anything that came from SM2VR are a checklist to verify, never the source of a row.
-- **Output:** [address-map.md](address-map.md), with the exe's SHA-256, file version and Steam build id at the top, and for each row the address (RVA), a unique byte pattern, how it was found (tool, method, date) and its status (`verified` or `lead`); the checklist columns say `agrees` or `differs`.
-- **Test:** every address that Steps 3 and 4 hook is `verified` in the map; no code uses a `lead`.
-- Before Step 3, the first step that hooks the game. Runs on the Windows desktop with the RTX 3090 Ti, where the game and the tools are installed (ruling 51).
-
-### Step 3: Move the camera
-Take the camera submit, lens builder and pose setter from the Step 2r map. Repeat Spidy's earliest experiment (`game_view.cpp`): shift the game's own camera sideways.
-- **Test:** the picture on the Z13's screen visibly slides left and right on command.
-
-### Step 4: Two eyes
-Take the view manager, the off-screen view creator and the per-frame placement point from the Step 2r map. Create two eye views and place them every frame.
-- **Test (no headset):** a Spider-Man 2 version of Spidy's `probe_game_screen.py --stereo` captures both eyes. Distant buildings differ by tens of pixels between the eyes; HUD text differs by about 0.
-
-### Step 5: Same-frame pairs and clean images
-Port the render-job tagging and GPU pairing. Get each eye its own anti-aliasing history, matching brightness and correct tone mapping. Ray-traced reflections off for the eyes, upscaler bypassed. Findings from peer HEROVR on off-screen anti-aliasing (FXAA + CAS) and ray tracing configuration are in [sm2-clean-eyes.md](../notes/sm2-clean-eyes.md).
-- **Test:** every shown pair has matching frame numbers; both eyes are equally bright; no shimmering edges.
-
-### Step 6: In the headset
-Write a ~300-line worker to replace Spidy's big VR controller. It starts the eyes, sends the 3D-screen command and hands pairs to OpenXR as the two eye-only panels.
-- Spidy shows the screen only while the game clock runs (game time is exactly 0 when paused) and while its HUD hook works. Start with the clock gate only, and make the HUD a later step.
-- Keep the output on plain OpenXR so it also works through SteamVR. That leaves room for the **Steam Frame** later (DECISIONS ruling 19).
-- **Test:** in the Quest 2, Spider-Man 2 plays on a big 3D screen with the controller, depth visible, 30+ fps, and pausing drops to a flat screen.
-
-### Step 7: HUD, memory and polish
-- Move the HUD onto the screen plane, or composite it ourselves if Spider-Man 2 draws its HUD differently.
-- Enlarge the render memory ring if three views overflow it. That has to happen within ~3 s of game start, so the launch script must load us early.
-- Swap fixed addresses for pattern scans.
-- **Test:** a full play session (swinging, combat, a cutscene, a pause) without dropped eyes or crashes.
-
-### Step 8: Hook into the app
-Write Spider-Man 2's recipe keys (`stereo-status: works-now`) and wire it to the Inject button once the app exists.
-
-## Risks
-
-| Risk | What happens | Fallback |
+| Risk | Impact | Mitigation / Fallback |
 |---|---|---|
-| Spider-Man 2's renderer changed how off-screen views work | Step 4 stalls | Render the second eye by re-submitting the main view, at a cost in frame rate |
-| No GPU timing markers in Spider-Man 2's render jobs | Can't pair eyes | Insert our own fences or markers |
-| HUD drawn differently (**now likely**: SM2 ships Coherent Gameface, not Scaleform) | The 3D screen stays flat under Spidy's gate | Drop that gate (planned in step 6) |
-| PSN sign-in required (SM2 ships the PlayStation PC SDK) | Breaks the offline-only rule | Check before step 2. If it's required, stop and ask the owner |
-| Game updates | Fixed addresses break | Pattern scans (step 7); pin the build |
-| Ray tracing tied to the main view | Eyes lack reflections or crash | RT off for the eyes |
-| Z13 frame rate | Three views (game + 2 eyes) cost a lot | Lower eye resolution, dynamic resolution, skip the main view's full render if possible |
-| Late attach (Linux script attaches at the menu) | Can't enlarge render memory | Launch wrapper that loads early |
+| Off-screen views (`kind = 2`) skip engine `TemporalAa` (`0x2c2dc60`) | Shimmering building edges in both eyes | Zero-RVA 16-step Halton(2,3) temporal history blend (`HEROVR` v0.0.83 `eye_taa.hpp`) |
+| Three full views (main + 2 eyes) overflow 512 MB `RenderAlloc` ring | `Render Allocator Overflow` in `frame allocate` (`0x2c6bc90`) | Early `version.dll` attach enlarges `RenderAlloc ring create` (`0x2c6c110`) to 1024 MB within `< 3 s` of launch |
+| Exclusive fullscreen at `3840x1080` stretches UI to `32:9` or stalls DXGI | Distorted HUD or black screen under `vkd3d-proton` | Borderless windowed `3840x1080` + `window.cpp`-style `1920x1080` `WM_SIZE` / client-rect spoof |
+| Ray tracing tied to primary view acceleration state | Missing reflections or GPU hang on eye passes | `ray_tracing_eyes = false` in `sm2vr-sbs.ini` from the start |
+| Game patch shifts `Spider-Man2.exe` RVAs | Fixed offsets would miss | Masked byte-pattern verification + `.text` pattern scan fallback; clean flat refusal on mismatch |
 
-**Effort, honestly:** steps 3–5 are reverse-engineering work, measured in weeks of sessions, not days. The binary diff from Remastered is what keeps it from being months. Spidy's author built the original with heavy AI help, and we'd work the same way.
+## Settled decisions
 
-## Machine rules that apply
-
-- **Z13 memory:** Ghidra on a 190 MB exe and the game itself are both heavy. Run one heavy job at a time under the 2 GiB watch, and check `$FLAT3D_HEAVY_LOCK` first.
-- **Commits:** use the project no-reply identity and never force-push.
-- **Licence:** GPL-3.0 throughout. Our port is a derivative of Spidy, so credit Ilya Mezerowsky in the README and file headers. A licence is not a blocker for using or porting Spidy's code in this personal-use project (ruling 50, 2026-11-12); the credit and the provenance notes stay.
-
-## Decisions
-
-Settled:
-1. Spider-Man Remastered is the Step 0 baseline.
-2. DLLs build in the distrobox build container (`$FLAT3D_BUILD_BOX`, see ../workbench.md) with clang-cl and xwin; `cmake/clang-cl-xwin.cmake` and `tools/build-spidy.sh` provide the build path.
-3. REA is approved in principle for reverse-engineering; registering it in the agent configuration needs owner approval.
-4. **No paywalled tools**, so this port is built from SpidyVR, not from R.E.A.L. VR.
-5. **Spidy's author is not contacted** (ruling 49, 2026-11-12: "We're not going to hear back from Spidys author.").
-6. **Hook points come from Step 2r**, research on the installed game, before the steps that hook it (ruling 52).
-
-Open:
-- **AER as a fallback?** If the Z13 can't afford both eyes every frame in Spider-Man 2, alternating eyes is the fallback. the owner has not ruled on whether that still counts as true stereo.
+1. **Xreal One Pro Full-SBS output only (rulings 56, 57, 64, 67, 68, 69, 70):** No Quest 2, no OpenXR, no SteamVR, no viewer sidecar, and no head tracking.
+2. **Fork provenance (ruling 50):** GPL-3.0 throughout, crediting Ilya Mezerowsky (`IlyaMez/SpidyVR`), `howesjamie5-code/SM2VR`, `lecutis7of9/HEROVR` (v0.0.83 clean headers only), and Andrew Gaspar (`AndrewGaspar/threshold`, MIT) in file headers and docs.
+3. **Linux cross-build:** `games/spiderman2/` cross-compiles to `version.dll` inside `$FLAT3D_BUILD_BOX` using `clang-cl`, `lld-link`, and `xwin` via `cmake/clang-cl-xwin.cmake` and `tools/build-spidy.sh`.
+4. **Verified RVAs only (ruling 52):** Active C++ code compiles only `status = "verified"` RVAs from `games/spiderman2/map.toml`, mechanically checked by `tools/re/test_sm2_sbs.py`.
+5. **Exact route id & journaled staging (rulings 74, 75, 77):** `recipes/2651280-spider-man-2.recipe` declares `route: sm2vr-sbs` while remaining `stereo-status: build` until S5 hardware verification completes.

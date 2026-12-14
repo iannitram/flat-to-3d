@@ -1,5 +1,5 @@
 //! Tests for exact route lookup (`find_route`) and `check_injectable` refusals (`#433`, `#434`,
-//! rulings 74 & 77).
+//! `#441`, rulings 74 & 77).
 
 use flat3d_inject::injectors::{check_injectable, find_route, ROUTES};
 use flat3d_inject::recipes::Recipe;
@@ -24,9 +24,9 @@ fn recipe(route_id: Option<&str>, stereo_route: &str, status: &str, safe: &str) 
 fn registered_routes_resolve_by_exact_id_only() {
     assert_eq!(
         ROUTES.iter().map(|r| r.id()).collect::<Vec<_>>(),
-        vec!["uevr", "geo11", "aw2"]
+        vec!["uevr", "geo11", "aw2", "sm2vr-sbs"]
     );
-    for id in ["uevr", "geo11", "aw2"] {
+    for id in ["uevr", "geo11", "aw2", "sm2vr-sbs"] {
         assert_eq!(find_route(id).map(|r| r.id()), Some(id));
     }
     for bad in [
@@ -35,6 +35,8 @@ fn registered_routes_resolve_by_exact_id_only() {
         "geo-11",
         "Geo-11 + game fix",
         "Alan Wake 2 alternate-eye",
+        "sm2vr",
+        "build: fork of sm2vr, full sbs 3840x1080",
         "build: port spidy stereo screen",
         "port",
         "none",
@@ -63,6 +65,15 @@ fn a_safe_works_now_recipe_with_an_exact_route_is_injectable() {
         check_injectable(&recipe(Some("aw2"), "any description", "works-now", "yes")),
         Ok(())
     );
+    assert_eq!(
+        check_injectable(&recipe(
+            Some("sm2vr-sbs"),
+            "any description",
+            "works-now",
+            "yes"
+        )),
+        Ok(())
+    );
 }
 
 #[test]
@@ -71,6 +82,7 @@ fn stereo_route_never_chooses_a_route_when_route_id_is_missing() {
         "uevr",
         "geo-11",
         "aw2",
+        "sm2vr-sbs",
         "build: port spidy stereo screen",
         "none",
     ] {

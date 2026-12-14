@@ -1,0 +1,83 @@
+schema = 1
+name = "sm2-s2-proton"
+title = "Spider-Man 2 S2 OpenXR-free SM2VR fork under Proton"
+q = "Q13"
+issues = [441]
+spec = ["M2", "M7", "M8", "M12"]
+device = ["z13", "xreal"]
+after = ["sm2-offline"]
+done_when = "games/spiderman2 builds to an OpenXR-free Windows x64 version.dll, loads into Spider-Man2.exe (2.810.0.0) under Proton without SteamVR or OpenXR, enlarges RenderAlloc, and logs per-frame left_eye=rendered right_eye=rendered stereo submissions."
+
+[[step]]
+id = "build-dll"
+section = "setup"
+kind = "cmd"
+who = "script"
+text = "Cross-compile games/spiderman2 to version.dll and install to {home}/.local/share/flat3d/bin/sm2vr-sbs/version.dll."
+run = ["bash", "{repo}/tools/build-spidy.sh", "--install"]
+timeout = 1800
+
+[[step]]
+id = "verify-pe"
+section = "setup"
+kind = "cmd"
+who = "script"
+text = "Verify installed version.dll is a valid x86_64 PE32+ image with zero OpenXR or OpenVR imports."
+run = ["bash", "{repo}/tools/build-spidy.sh", "--verify-pe", "{home}/.local/share/flat3d/bin/sm2vr-sbs/version.dll"]
+expect = "0 VR runtime imports"
+
+[[step]]
+id = "exe"
+section = "setup"
+kind = "ask"
+who = "you"
+text = "Path to installed Spider-Man2.exe (v2.810.0.0, Steam build 24651585)."
+
+[[step]]
+id = "exe-sha256"
+section = "setup"
+kind = "cmd"
+who = "script"
+text = "Verify Spider-Man2.exe SHA-256 matches pinned 2.810.0.0 executable."
+run = ["sha256sum", "{ans:exe}"]
+expect = "c9b912eff96facb746a705ac8b0b83c29faa7bbe53d984a0c5eb45efd0b738c9"
+
+[[step]]
+id = "prep-state"
+section = "each-run"
+kind = "cmd"
+who = "script"
+text = "Ensure {state} session log directory exists."
+run = ["mkdir", "-p", "{state}"]
+
+[[step]]
+id = "proton-run"
+section = "each-run"
+kind = "ask"
+who = "you"
+text = "Launch Spider-Man 2 under Proton with Xreal One Pro in 3840x1080 3D mode, WINEDLLOVERRIDES=version=n,b, FLAT3D_SM2_LOG={state}/sm2vr-sbs.log, and -nolauncher -noStreamline; play in the city for 60 seconds and exit cleanly."
+
+[[step]]
+id = "both-eyes-log"
+section = "check"
+kind = "cmd"
+who = "script"
+text = "Verify per-frame dual off-screen eye rendering diagnostic lines in {state}/sm2vr-sbs.log."
+run = ["grep", "-E", "left_eye=rendered right_eye=rendered", "{state}/sm2vr-sbs.log"]
+expect = "left_eye=rendered right_eye=rendered"
+
+[[step]]
+id = "owner-gate"
+section = "check"
+kind = "check"
+who = "you"
+text = "Spider-Man 2 runs under Proton with zero OpenXR/SteamVR runtime, both off-screen eye views render every frame without RenderAlloc overflow, and exiting leaves the game clean."
+gate = true
+
+[[trouble]]
+symptom = "verify-pe reports file not found"
+cause = "Run tools/build-spidy.sh --install inside $FLAT3D_BUILD_BOX after unpacking xwin."
+
+[[trouble]]
+symptom = "sm2vr-sbs.log logs Ruling 52 signature verification failed"
+cause = "Steam updated Spider-Man2.exe past build 24651585; re-verify exe-sha256."
