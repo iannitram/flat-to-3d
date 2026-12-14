@@ -1,9 +1,9 @@
 //! Per-route [`RouteHandler`] trait seam, pin fetching orchestration, journal-only reuse, and
-//! transactional staging (`#433`, `#434`, `#435`, `#437`, rulings 74, 75 & 77).
+//! transactional staging (`#433`, `#434`, `#435`, `#437`, `#441`, `#448`, rulings 74, 75 & 77).
 //!
 //! # Architectural Role
 //! `injectors` connects declarative per-game recipes (`recipes/*.recipe`) to self-contained engine
-//! route modules (`uevr`, `geo11`, `sm2vr`, `aw2`, and upcoming per-game routes) behind a single
+//! route modules (`uevr`, `geo11`, `sm2vr`, `decima`, `aw2`, and upcoming per-game routes) behind a single
 //! [`RouteHandler`] trait, store-neutral [`InstalledGame`] targets, and unified per-game change
 //! journals ([`crate::undo::Journal`] and [`crate::epic_user_settings`]). Both CLI setup
 //! (`flat3d-inject inject <appid>`) and launch-time preparation (`flat3d-run` via
@@ -47,6 +47,8 @@ use std::path::Path;
 
 /// Alan Wake 2 (Northlight engine) `renderer.ini` JSON patcher and `version.dll` proxy staging.
 pub mod aw2;
+/// DEATH STRANDING 2: ON THE BEACH (Decima engine) `version.dll` proxy and `flat3d-decima.ini` staging.
+pub mod decima;
 /// Pinned, SHA-256 and byte-size verified archive fetcher backed by `packaging/pins`.
 pub mod fetch;
 /// Geo-11 Direct3D 11 stereo wrapper (`d3d11.dll`, `d3dxdm.ini` Full-SBS, `d3dx.ini`, shader fixes).
@@ -116,8 +118,14 @@ pub trait RouteHandler: Sync {
     }
 }
 
-/// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`).
-pub const ROUTES: &[&dyn RouteHandler] = &[&uevr::ROUTE, &geo11::ROUTE, &aw2::ROUTE, &sm2vr::ROUTE];
+/// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`, `decima`).
+pub const ROUTES: &[&dyn RouteHandler] = &[
+    &uevr::ROUTE,
+    &geo11::ROUTE,
+    &aw2::ROUTE,
+    &sm2vr::ROUTE,
+    &decima::ROUTE,
+];
 
 /// Looks up a [`RouteHandler`] by exact `id` inside a caller-supplied `routes` slice.
 pub fn find_route_in<'a>(
