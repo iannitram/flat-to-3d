@@ -8,13 +8,14 @@ One file per game, named `<appid>-<slug>.recipe`: the Steam appid, a dash, then 
 
 Each line is one `key: value` pair, split at the first `:`. A line starting with `#` is a comment, and blank lines are skipped. One pair of double quotes around a value is dropped, so `"yes"` and `yes` are the same.
 
-Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. When an engine route exists for the game (`uevr`, `geo11`, `aw2`), the file also carries `route: <id>` naming that exact registered route id (ruling 74); `stereo-route` is human-facing description only and is never read to choose a route. A recipe with no `route` key loads cleanly and always runs flat; a recipe with an unknown `route` id fails at load. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, validated against the chosen route's `RouteHandler`.
+Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. When an engine route exists for the game (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`), the file also carries `route: <id>` naming that exact registered route id (ruling 74); `stereo-route` is human-facing description only and is never read to choose a route. A recipe with no `route` key loads cleanly and always runs flat; a recipe with an unknown `route` id fails at load. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, validated against the chosen route's `RouteHandler`.
 
 A complete example:
 
 ```text
 # Marvel's Spider-Man 2
 name: Marvel's Spider-Man 2
+route: sm2vr-sbs
 stereo-status: build
 stereo-route: build: fork of sm2vr, full sbs 3840x1080
 stereo-engine: custom
@@ -22,7 +23,7 @@ stereo-api: dx12
 stereo-mod: https://github.com/howesjamie5-code/SM2VR
 stereo-free: "yes"
 stereo-safe: "yes"
-stereo-checked: 2026-12-11
+stereo-checked: 2026-12-13
 ```
 
 ## Route settings
@@ -45,6 +46,8 @@ A recipe's other keys are its route's settings, checked by `check_route_settings
 | geo11 | `geo11-convergence` | a number above 0 |
 | geo11 | `geo11-d3dx` | `key=value` pairs separated by `;` |
 | geo11 | `geo11-remove-first` | relative paths separated by `;` (no `..`, no leading `/`) |
+| sm2vr-sbs | `sm2-ipd-mm` | a number from 40.0 to 85.0 (optional, default 64.0) |
+| sm2vr-sbs | `sm2-convergence-m` | a number from 0.5 to 20.0 (optional, default 2.5) |
 
 The `aw2` route takes no route-specific keys.
 <!-- END GENERATED -->
