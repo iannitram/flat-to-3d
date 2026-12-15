@@ -915,6 +915,9 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
     if (t_in_present || !g_active.load(std::memory_order_acquire) || !swap) {
         return g_orig_present(swap, sync_interval, flags);
     }
+    if ((flags & DXGI_PRESENT_TEST) != 0) {
+        return g_orig_present(swap, sync_interval, flags);
+    }
     struct PresentScope {
         bool& flag;
         ~PresentScope() noexcept { flag = false; }
@@ -1259,22 +1262,28 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                 static LARGE_INTEGER perf_freq{};
                                 static LARGE_INTEGER last_qpc{};
                                 static uint64_t last_comp = 0;
+                                static uint64_t last_stereo_frame = 0;
                                 if (perf_freq.QuadPart == 0) {
                                     QueryPerformanceFrequency(&perf_freq);
                                     QueryPerformanceCounter(&last_qpc);
+                                    last_stereo_frame = cur_frame;
                                 } else {
                                     LARGE_INTEGER now_qpc{};
                                     QueryPerformanceCounter(&now_qpc);
                                     const double dt = static_cast<double>(now_qpc.QuadPart - last_qpc.QuadPart) /
                                                       static_cast<double>(perf_freq.QuadPart);
                                     if (dt >= 5.0) {
-                                        const double fps = static_cast<double>(comp - last_comp) / dt;
+                                        const double present_fps = static_cast<double>(comp - last_comp) / dt;
+                                        const double stereo_fps = static_cast<double>(cur_frame - last_stereo_frame) / dt;
                                         Logger::instance().write(
-                                            "[flat3d-sm2] perf: fps=%.1f total_frames=%llu",
-                                            fps,
-                                            static_cast<unsigned long long>(comp));
+                                            "[flat3d-sm2] perf: present_fps=%.1f stereo_fps=%.1f total_frames=%llu stereo_frames=%llu",
+                                            present_fps,
+                                            stereo_fps,
+                                            static_cast<unsigned long long>(comp),
+                                            static_cast<unsigned long long>(cur_frame));
                                         last_qpc = now_qpc;
                                         last_comp = comp;
+                                        last_stereo_frame = cur_frame;
                                     }
                                 }
                             }

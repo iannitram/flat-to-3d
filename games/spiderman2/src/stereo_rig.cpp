@@ -45,12 +45,7 @@ using DisplaySetupFn          = void (*)(void* view_ctx, void* arg1, void* view_
 using OcclusionQueryPoolInitFn = bool (*)(void* pool, int32_t max_queries, void* view_ctx);
 
 // Struct offsets inside Spider-Man 2's 0x1dbb0-byte ViewContext allocation.
-constexpr uintptr_t kViewRtTableOffset       = 0x18e0;
-constexpr uintptr_t kRtDepthReadyOffset      = 0x3248;
-constexpr uintptr_t kRtFlareOcclReadyOffset  = 0xc6f8;
 constexpr uintptr_t kViewOccPoolOffset       = 0x1c78;
-constexpr uintptr_t kOccPoolCapOffset        = 0x88;
-constexpr uintptr_t kOccPoolUsedOffset       = 0x8c;
 constexpr int32_t   kMinEyeOcclusionQueries  = 4096;
 constexpr uintptr_t kViewRetireFlagsOffset   = 0x1dae4;
 constexpr uintptr_t kViewProfileFlagsOffset  = 0x1daec;
@@ -83,12 +78,6 @@ thread_local bool        g_creating_eye_view       = false;
 /** @brief SEH-safe pointer dereference helper (POD-only for `clang-cl` SEH compatibility). */
 uintptr_t read_ptr(uintptr_t addr) noexcept {
     uintptr_t val = 0;
-    return rva::safe_read_bytes(addr, &val, sizeof(val)) ? val : 0;
-}
-
-/** @brief SEH-safe 32-bit unsigned read helper. */
-uint32_t read_u32(uintptr_t addr) noexcept {
-    uint32_t val = 0;
     return rva::safe_read_bytes(addr, &val, sizeof(val)) ? val : 0;
 }
 
@@ -170,52 +159,13 @@ bool hk_render_alloc_ring_create(void* alloc_global) noexcept {
 /**
  * @brief Per-eye `display_setup` (`0x2d016d0`) hook zeroing mono-lens bloom, dirt, and flare
  *        fields on our two off-screen stereo views (`HEROVR` v0.0.83 `view_gates.hpp`),
- *        logging once per view role, and optionally gating world flares per eye.
+ *        and optionally gating world flares per eye.
  */
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
     if (g_running.load(std::memory_order_relaxed) && view_ctx) {
         void* eye0 = g_eye_views[0].load(std::memory_order_relaxed);
         void* eye1 = g_eye_views[1].load(std::memory_order_relaxed);
-        const bool is_eye = (view_ctx == eye0 || view_ctx == eye1);
-
-        if (eye0 && eye1) {
-            const uintptr_t primary = read_ptr(g_addrs.view_context_manager_global);
-            int role_idx = -1;
-            const char* role_name = nullptr;
-            if (reinterpret_cast<uintptr_t>(view_ctx) == primary) {
-                role_idx = 0;
-                role_name = "main";
-            } else if (view_ctx == eye0) {
-                role_idx = 1;
-                role_name = "eye0";
-            } else if (view_ctx == eye1) {
-                role_idx = 2;
-                role_name = "eye1";
-            }
-            if (role_idx >= 0) {
-                static std::atomic<bool> logged_view[3]{false, false, false};
-                if (!logged_view[role_idx].exchange(true, std::memory_order_relaxed)) {
-                    const uintptr_t vaddr = reinterpret_cast<uintptr_t>(view_ctx);
-                    const uintptr_t rt = read_ptr(vaddr + kViewRtTableOffset);
-                    const uint32_t depth_ready = rt ? read_u32(rt + kRtDepthReadyOffset) : 0;
-                    const uint32_t flare_occl_ready = rt ? read_u32(rt + kRtFlareOcclReadyOffset) : 0;
-                    const uint32_t occ_used = read_u32(vaddr + kViewOccPoolOffset + kOccPoolUsedOffset);
-                    const uint32_t occ_cap = read_u32(vaddr + kViewOccPoolOffset + kOccPoolCapOffset);
-                    Logger::instance().write(
-                        "[flat3d-sm2] display_setup[%s]: view=%p flags=0x%x rt=%p depth_ready=%u flare_occl_ready=%u occ=%u/%u",
-                        role_name,
-                        view_ctx,
-                        flags,
-                        reinterpret_cast<void*>(rt),
-                        depth_ready,
-                        flare_occl_ready,
-                        occ_used,
-                        occ_cap);
-                }
-            }
-        }
-
-        if (is_eye) {
+        if (view_ctx == eye0 || view_ctx == eye1) {
             if (g_cfg.suppress_eye_bloom && view_desc) {
                 bloom_gates::suppress_mono_lens_fx(view_desc, sizeof(Descriptor));
             }
@@ -387,27 +337,13 @@ void place_eyes() noexcept {
                 static_cast<double>(aspect));
         }
         if (frame_num <= 5 || (frame_num % 300) == 0) {
-            const uintptr_t laddr = reinterpret_cast<uintptr_t>(left_view);
-            const uintptr_t raddr = reinterpret_cast<uintptr_t>(right_view);
-            const uint32_t occ_m_used = read_u32(primary_view + kViewOccPoolOffset + kOccPoolUsedOffset);
-            const uint32_t occ_m_cap  = read_u32(primary_view + kViewOccPoolOffset + kOccPoolCapOffset);
-            const uint32_t occ_l_used = read_u32(laddr + kViewOccPoolOffset + kOccPoolUsedOffset);
-            const uint32_t occ_l_cap  = read_u32(laddr + kViewOccPoolOffset + kOccPoolCapOffset);
-            const uint32_t occ_r_used = read_u32(raddr + kViewOccPoolOffset + kOccPoolUsedOffset);
-            const uint32_t occ_r_cap  = read_u32(raddr + kViewOccPoolOffset + kOccPoolCapOffset);
             Logger::instance().write(
-                "[flat3d-sm2] frame=%llu left_eye=rendered right_eye=rendered ipd_mm=%.1f conv_m=%.2f sbs=%ux%u occ_main=%u/%u occ_l=%u/%u occ_r=%u/%u",
+                "[flat3d-sm2] frame=%llu left_eye=rendered right_eye=rendered ipd_mm=%.1f conv_m=%.2f sbs=%ux%u",
                 static_cast<unsigned long long>(frame_num),
                 static_cast<double>(g_cfg.ipd_mm),
                 static_cast<double>(g_cfg.convergence_m),
                 g_cfg.sbs_width,
-                g_cfg.sbs_height,
-                occ_m_used,
-                occ_m_cap,
-                occ_l_used,
-                occ_l_cap,
-                occ_r_used,
-                occ_r_cap);
+                g_cfg.sbs_height);
         }
     }
 }
