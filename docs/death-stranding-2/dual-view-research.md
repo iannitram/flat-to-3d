@@ -341,3 +341,9 @@ Log-only hook on `SceneRendererDeferred::SetViews` (slot 3, `0x25a7840`, prologu
   created like the first) and count = 2; the renderer's per-view loops (`+0x10818`, stride `0x6460`) then build both.
   Each view gets its eye camera through our camera hook. Still to find: how the view object is created/initialised
   (to make the second one), and its rect/size fields (half-width left/right rects for one 3840x1080 target, or two targets).
+
+## Next section (in progress, 2026-12-15 3:40pm): the view object
+The SetViews probe now also logs, once, the view object's vtable (for its RTTI class) and every field in its first
+0x4000 bytes that holds 1920/1200/1080/3840 (int or float), to find the size/rect fields. The build is installed in the game;
+the reading was not collected before the session paused. Then: find the view object's constructor from its vtable
+(RIP-relative `lea` of the vtable), to create a second view for SetViews(count = 2).

@@ -417,6 +417,29 @@ std::uint64_t HookSetViews(void* self, void* views, void* count, void* a4, void*
         Log("setviews-probe: call %llu this=%p count=%d views=%p a4=%p a5=%p thread %lu stack:%s", static_cast<unsigned long long>(calls),
             self, n, views, a4, a5, GetCurrentThreadId(), line);
         Log("setviews-probe:   views[0..96]=%s", dump);
+        // The view object (entry 0): its vtable (for the RTTI class) and every field holding the screen size.
+        static bool dumped_view = false;
+        if (!dumped_view && views != nullptr && n >= 1) {
+            __try {
+                auto* const view = *static_cast<std::uint8_t* const*>(views);
+                const auto vt = *reinterpret_cast<const std::uintptr_t*>(view);
+                const bool vt_in = vt >= g_module_base && vt < g_module_end;
+                Log("setviews-probe: view0=%p vtable=%s0x%llX", view, vt_in ? "+" : "abs:",
+                    static_cast<unsigned long long>(vt_in ? vt - g_module_base : vt));
+                int found = 0;
+                for (int off = 0; off < 0x4000 && found < 40; off += 4) {
+                    const std::int32_t iv = *reinterpret_cast<const std::int32_t*>(view + off);
+                    const float fv = *reinterpret_cast<const float*>(view + off);
+                    if (iv == 1920 || iv == 1200 || iv == 1080 || iv == 3840 || fv == 1920.0f || fv == 1200.0f || fv == 1080.0f || fv == 3840.0f) {
+                        const std::int32_t* w = reinterpret_cast<const std::int32_t*>(view + off - (off >= 8 ? 8 : 0));
+                        Log("setviews-probe:   view+0x%X = %s %d / %.1f  (from -8: %d %d %d %d %d)", off, fv == static_cast<float>(static_cast<int>(fv)) && fv > 100.0f ? "f" : "i", iv, fv,
+                            w[0], w[1], w[2], w[3], w[4]);
+                        ++found;
+                    }
+                }
+                dumped_view = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) { Log("setviews-probe: view dump faulted"); dumped_view = true; }
+        }
     }
     return g_orig_set_views(self, views, count, a4, a5, a6, a7, a8);
 }
