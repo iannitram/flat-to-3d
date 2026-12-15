@@ -21,7 +21,7 @@ Index of verified root causes, GPU debugging playbooks, and stereo-rendering fix
 - **Flat-vs-SBS frame flickering under `vkd3d-proton`**: [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md#related-pitfalls--guardrails)
 - **World light flares / coronas bleeding through geometry or blinking (especially after toggling graphics settings)**: [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md)
 - **Skybox / hair NaN corruption on `kind = 1` offscreen views or inflated `Present()` FPS from `DXGI_PRESENT_TEST`**: [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md#related-pitfalls--guardrails)
-- **Map / pause menu squashed into the centre half, double UI layer, missing minimap, or game opening on the laptop panel**: [Menu UI Squashed Into the Centre Half on a 32:9 SBS Monitor](sbs-monitor-aspect-ui-layout.md)
+- **Map / pause menu squashed into the centre half, double UI layer, missing minimap, game opening on the laptop panel, or map washed out white in 3D but blue in 2D**: [Menu UI Squashed Into the Centre Half on a 32:9 SBS Monitor](sbs-monitor-aspect-ui-layout.md)
 
 ## Quick Lookup by Engine / API
 
@@ -31,4 +31,4 @@ Index of verified root causes, GPU debugging playbooks, and stereo-rendering fix
 
 - **`resource-barrier-ui-probe` + `premultiplied-alpha-sbs-blend` + `fullscreen-triangle-pso`**: [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md)
 - **`occlusion-query-pool-cap-hook` + `reinit-pool-pointer-match` + `dxgi-present-test-guard`**: [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md)
-- **`getdevicecaps-physical-size-spoof` + `iat-patch-over-inline-detour` + `move-window-to-sbs-monitor`**: [Menu UI Squashed Into the Centre Half on a 32:9 SBS Monitor](sbs-monitor-aspect-ui-layout.md)
+- **`getdevicecaps-physical-size-spoof` + `iat-patch-over-inline-detour` + `move-window-to-sbs-monitor` + `map-camera-auto-2d`**: [Menu UI Squashed Into the Centre Half on a 32:9 SBS Monitor](sbs-monitor-aspect-ui-layout.md)

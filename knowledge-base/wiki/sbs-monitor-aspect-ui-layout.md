@@ -22,10 +22,12 @@ symptoms:
   - map-double-ui-layer
   - missing-minimap
   - window-on-wrong-monitor
+  - map-washed-out-in-3d
 fix-pattern:
   - getdevicecaps-physical-size-spoof
   - iat-patch-over-inline-detour
   - move-window-to-sbs-monitor
+  - map-camera-auto-2d
 ---
 
 # Menu UI Squashed Into the Centre Half on a 32:9 SBS Monitor
@@ -38,8 +40,8 @@ fix-pattern:
 | **API** | `win32-gdi`, `win32-user32`, `directx-12`, `vkd3d-proton` |
 | **Game Types** | `third-person-action`, `open-world`, `offscreen-view-stereo` |
 | **Display** | `xreal-one-pro`, `full-sbs-3840x1080`, `steamos-desktop`, `proton` |
-| **Symptoms** | `menu-ui-squashed-centre-half`, `map-double-ui-layer`, `missing-minimap`, `window-on-wrong-monitor` |
-| **Fix Pattern** | `getdevicecaps-physical-size-spoof`, `iat-patch-over-inline-detour`, `move-window-to-sbs-monitor` |
+| **Symptoms** | `menu-ui-squashed-centre-half`, `map-double-ui-layer`, `missing-minimap`, `window-on-wrong-monitor`, `map-washed-out-in-3d` |
+| **Fix Pattern** | `getdevicecaps-physical-size-spoof`, `iat-patch-over-inline-detour`, `move-window-to-sbs-monitor`, `map-camera-auto-2d` |
 
 ## Symptom
 
@@ -79,6 +81,16 @@ After the fix the game log reads `aspect = 1.78`. The map, pause pages and minim
 The game reopens on the display it last used (`[Settings] Displaying on monitor: N`). A run made while the glasses were off saves the laptop panel. The next run then opens there at `1920x1200`, and the one-shot widen-to-`3840x1080` step skipped it.
 
 `ensure_borderless_sbs_window` now moves the window to the `3840x1080` monitor when one is connected. `sbs_wndproc` re-runs it on `WM_DISPLAYCHANGE` and `WM_EXITSIZEMOVE`.
+
+## Related pitfall: the map is washed out in 3D
+
+With the aspect fixed, the map ground in the eyes was flat white and top-down. In forced 2D (`F8`), the game's own view shows a dark blue, tilted city. The eyes copy the primary camera, but they don't get the map's own tint pass.
+
+The camera log (`pos`, `forward`) shows the map is easy to detect. The map swaps the primary camera to an overview about 2,950 m up, looking almost straight down (`pos.y = 2953`, `forward.y = -0.98`). Gameplay stays below about 600 m. At that range a 64 mm eye separation gives no visible depth.
+
+`place_eyes` in `games/spiderman2/src/stereo_rig.cpp` sets auto-2D while `pos.y > 1500` and `forward.y < -0.7`. The compositor then shows the game's mono frame, map tint and UI included, in both eyes. 3D returns when the map closes. The log line is `auto_2d=... map_camera=1`.
+
+To compare 3D and 2D on any screen, toggle with `F8` (or gamepad Back+LB) and look at both. If 2D looks right and 3D doesn't, the eye views are missing a pass that only the primary view gets.
 
 ## How to debug this class of bug
 
