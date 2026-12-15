@@ -230,6 +230,44 @@ CameraStateSetFromFrustumFn g_orig_camera_state_set_from_frustum = nullptr;
 std::atomic<std::uint64_t> g_frustum_calls{0};
 std::atomic<std::uint64_t> g_frustum_shifts{0};
 
+// #446 view probe: which call sites run per frame (return address two levels up), main-perspective or not.
+struct CallSiteStat { std::uintptr_t ret1, ret2; bool main; std::uint32_t n; float l, r, nearp; };
+CallSiteStat g_site_stats[48]{};
+std::mutex g_site_mutex;
+std::uint64_t g_site_frame0 = 0;
+
+void RecordCallSite(const decima::ViewFrustumInfo* src, bool is_main) {
+    void* st[2]{};
+    const USHORT got = RtlCaptureStackBackTrace(2, 2, st, nullptr);
+    const auto rva = [](void* a) -> std::uintptr_t {
+        const auto v = reinterpret_cast<std::uintptr_t>(a);
+        return (v >= g_module_base && v < g_module_end) ? v - g_module_base : 0;
+    };
+    const std::uintptr_t r1 = got > 0 ? rva(st[0]) : 0, r2 = got > 1 ? rva(st[1]) : 0;
+    const std::uint64_t frame = GlobalRig().FrameIndex();
+    std::lock_guard<std::mutex> lock(g_site_mutex);
+    if (g_site_frame0 == 0) g_site_frame0 = frame;
+    for (auto& s : g_site_stats) {
+        if (s.n == 0 || (s.ret1 == r1 && s.ret2 == r2 && s.main == is_main)) {
+            if (s.n == 0) { s.ret1 = r1; s.ret2 = r2; s.main = is_main; s.l = src->left; s.r = src->right; s.nearp = src->near_plane; }
+            ++s.n;
+            break;
+        }
+    }
+    const std::uint64_t frames = frame - g_site_frame0;
+    if (frames >= 1200) {  // about every 20 s in gameplay
+        Log("view-probe: %llu frames", static_cast<unsigned long long>(frames));
+        for (auto& s : g_site_stats) {
+            if (s.n == 0) break;
+            Log("view-probe   ret=+0x%llX <- +0x%llX main=%d calls/frame=%.2f L=%.4f R=%.4f near=%.3f",
+                static_cast<unsigned long long>(s.ret1), static_cast<unsigned long long>(s.ret2), s.main ? 1 : 0,
+                static_cast<double>(s.n) / static_cast<double>(frames), s.l, s.r, s.nearp);
+            s = CallSiteStat{};
+        }
+        g_site_frame0 = frame;
+    }
+}
+
 bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewFrustumInfo* src) {
     if (dst == nullptr || src == nullptr) {
         return g_orig_camera_state_set_from_frustum(dst, src);
@@ -254,6 +292,8 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
         src->near_plane < 5.0f &&
         src->far_plane > 50.0f &&
         (src->right - src->left) > 0.01f;
+
+    RecordCallSite(src, is_main_perspective);
 
     auto& rig = GlobalRig();
     if (is_main_perspective && rig.Mode() != stereo::DebugViewMode::FlatCenter) {

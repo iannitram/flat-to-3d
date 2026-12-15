@@ -266,3 +266,25 @@ Hook by **unique pattern** (`count == 1` at load, else fall back to flat, Ruling
 - Q4: What is the DS2 occlusion-culling gate (global byte vs property) and its RVA?
 - Q5: Does DS2's scratch allocator admit two full views per frame at `1920x1080` (the peer hit its fatal
   scratch path)? Measure `gpu/scratch` on device.
+
+## Live probe, 2026-12-15 (camera hook call sites per frame, gameplay, AER build on the laptop panel)
+Return address two levels up for every `CameraState::SetFromViewFrustumInfo` call, averaged over 120 frames (~51 fps):
+
+| returns to | called from | main-perspective filter | calls/frame | frustum L / R | reading |
+|---|---|---|---|---|---|
+| `+0x25FD615` (fn `0x25FD510`) | `+0x2407B42` | yes | 1.00 | -0.1566 / 0.1591 | **the rendered scene camera** (edges carry TAA jitter) |
+| `+0x25FD615` | `+0x25FCC99` | yes | 1.00 | -0.1566 / 0.1591 | same camera, second consumer |
+| `+0x1845D4C` (generic util) | `+0x16299F7`, `+0x1629A54` | yes | 30 + 30 | -0.15 / 0.15 | gameplay / UI projection queries |
+| `+0x1845D4C` | 6 other sites | yes | 1-3 each | -0.15 / 0.15 | queries |
+| `+0x251724` | `+0x1DA0941` | yes | 2.0 | -0.15 / 0.15 | camera-state init helper |
+| `+0x6AB405` | `+0x6AC575` | yes | 1.0 | -0.15 / 0.15 | |
+| `+0x24F480D` | `+0x24F1F98` | yes | 0.86 | -0.20 / 0.20 | |
+| `+0x226016B`, `+0x225DD5B` | several | no | 1 each | ±32..±128, near 0 | orthographic (shadow cascades) |
+| `+0x24D7A48` (fn `0x24D7300`) | `+0x2614E95` | no | 1.0 | ±573, near 0 | orthographic (RenderingContext kind 2) |
+
+Conclusions:
+- One scene view per frame; the render camera is built in `0x25FD510`, called from `0x2407B42` and `0x25FCC99`.
+- The current AER code shifts every call that passes the "main perspective" filter (~90/frame), including gameplay and
+  UI queries: it should shift only the scene camera (`ret == +0x25FD615`), or better, hook `0x25FD510` itself.
+- The round-1 guess that `0x24cffe0` (in `0x24cfd40`) is the per-view setup is wrong for gameplay: it never fired.
+- Next: trace upward from `0x2407B42` / `0x25FCC99` to the per-frame view loop and the viewport/rect state it reads.
