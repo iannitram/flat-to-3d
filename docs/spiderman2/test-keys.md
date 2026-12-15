@@ -8,7 +8,7 @@ Before each run, check the glasses: `kscreen-doctor -o` must list an output with
 
 | Key | Action |
 |---|---|
-| F8 (gamepad Back+LB) | Toggle force-2D / auto. Use it to compare any screen in 2D and 3D. |
+| F8 (gamepad Back+LB) | Cycle auto -> force-2D -> force-3D -> auto. Force-3D overrides auto-2D (map camera, opening). Use it to compare any screen in 2D and 3D. |
 | F9, or `touch ~/.local/state/flat3d/probe.trigger` | GPU readback probe: BMPs of the eyes, the UI target, the backbuffer and the mono frame, written next to the log. |
 
 ## Game keys used in tests (default bindings)
