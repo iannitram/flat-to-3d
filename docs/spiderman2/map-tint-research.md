@@ -499,3 +499,122 @@ not retained; re-deriving it is more invasive than copying the four fields.
 
 **Q4 — smallest change.** Still to be written up. The evidence points to a *diagnostic* first (log `ctx+0x18` count and the first list pointers at `ctx+0` for the primary vs the eyes, plus `view+0x438`, the frustum block and `+0x11a0..0x11f7`), because no input that decides the volume set is currently known to differ; copying the primary's *inputs* (never the pointer) is the only safe code change, and copying the frustum is risky since it also feeds the eyes' projection.
 
+
+## Section 3: map viewer (Opus, 2026-12-15)
+
+Scope: `0x35d4170`..`0x35d78c0` and the Portal object at `view+0x1dba0`. Static analysis of
+`.re/Spider-Man2.exe` with `tools/xmatch/probe.py`; scratch scripts in the ignored `.re/s3/`.
+
+### Finding 1: this code is the Portal system, not a map viewer
+- A scan of the data sections for pointers into `0x35d2f00..0x35d8210` hits only these vtables
+  (complete-object-locator names from `vt.vtable_name`):
+  `PortalSystemBase` (vtable `0x54a9eb0`: slot 1 `0x35d76a0`, slot 2 `0x35d6c30`),
+  `PortalSystem` (vtable `0x54a9f30`, slot 2 `0x35d6c30`), `PortalActivateAction` (`0x85dcf30`),
+  `SetPortalDestinationAction` (`0x85dcfa8`), `OnPortalTransitionAction` (`0x85dd028`), their `...Prius`
+  script bindings (`0x85dd0a8`, `0x85dd158`, `0x85dd208`) and `DebugPortalsUI` (`0x85dd2b8`).
+  No `Map*` class owns a function in this range.
+- The string "MapViewer::Options" at `0x8cb2027` is the tail of `"hclHeatMapViewer::Options"`
+  (the string starts at `0x8cb2020`; the second hit `0x8dd72d0` is inside `"hknpHeatMapViewer::Options"` at `0x8dd72c8`). These are
+  Havok cloth/physics debug viewers. The only `.?AV...MapViewer` type is `.?AVhclHeatMapViewer@@`.
+  The string has nothing to do with the world map.
+- `0x35d78c0` is the Portal system's per-frame update: gate `0x35d78cb cmp byte ptr [0xc359480],0`;
+  it finds the hero (`0x35d78f1 mov rcx,[0xc4356c0]`, `0x35d7903 call 0x28ab5e0`), asks its view index
+  (`0x35d795c/0x35d7968 call [rax+0xf0]`), queries nearby portal volumes (`0x35d79d9 call 0x3160270`,
+  `0x35d7a1d cmp byte ptr [r8+0x5f],2`, `0x35d7a3b call 0x2dff3f0` point-in-volume), writes the
+  points into that pool view with `0x35d7ab5 call 0x2c9ab70`, streams a destination resource
+  (`0x35d7b7f`/`0x35d7bfa call 0x296fed0`, table `0xa1056b8`), and then runs every portal component:
+  loop `0x35d7c32..0x35d7c4e` (`call 0x29c0640` resolves the handle, `0x35d7c42 call 0x35d4170`).
+- So `0x35d4170` is the per-portal-component state machine (byte `[this+0x48]`, states 0..4) and
+  `0x35d4730` is its per-frame view update. The offscreen view it creates is named `'PortalRender'`
+  (`0x35d45ae lea rax,[0x85dcf10]` -> `'PortalRender'`, stored at `[rbp-0x50]`, the descriptor passed
+  in rdx to `0x2c9c590` at `0x35d4613`).
+
+### Finding 2: the world map's offscreen view is made by `PauseMapDisplayer`, not by this code
+- Every caller of the offscreen-view creator `0x2c9c590`, named by the descriptor string loaded just
+  before the call: `0xd36505` and `0xd3a25b` `'PauseMapDisplayer'` (`0xd36471`, `0xd3a1dd`);
+  `0x15c2d35` `'PictureInPicture'`; `0x29a80c0` `'TrackData'`; `0x29b8613` `'Cinematic2System'`;
+  `0x33ac260` `'Mirror'`; `0x35cb4b4`/`0x35cb6e9`/`0x35cc4e6` `'CreatePixelArt'`;
+  `0x35d305c`/`0x35d4613` `'PortalRender'` (this section).
+- `0x2c9c590` -> `0x2c64fd0` (`0x2c9c65b`) stores the descriptor: name pointer at `view+0x1da90`
+  (`0x2c6503a mov rax,[r8]` / `0x2c6503d mov [rcx+0x1da90],rax`), and sets the default offscreen
+  flags `0x2c65011 mov dword ptr [rcx+0x1daec],0x737f`.
+- `PauseMapDisplayer` overwrites them with the measured value: `0xd36516 mov dword ptr [rax+0x1daec],0x77ff`
+  (also `0xd3a26c`), then `[view+0x1daf0] = 3`, `[view+0x1e30] = [rdi+8]`, `call 0x2c9bf40(view, rdi, 1)`;
+  the second site goes on to load `'PauseMapDisplayer Weather'` (`0xd3a2cb`) into `[this+0x7a0]`.
+  The live map view has flags `0x77ff`, owner = itself, index -1: that is this view, stored at
+  `PauseMapDisplayer+0x790`.
+- The portal path only ORs into the default: `0x35d4653 call 0x2c64990` with `edx = 0x80` or `0x480`
+  (`0x35d4643..0x35d464d`, chosen by option byte `[def+0x74]`); `0x2c64990` is
+  `or [rcx+0x1daec],edx` (0x737f|0x480 is also 0x77ff, so the flags alone do not separate them; the
+  name at `view+0x1da90` does).
+- Conclusion: the code named "map viewer" in round 1 (Q3) is the generic portal feature. Round 1's
+  attribution "the map writes the override at `0x35d78c0`/`0x35d4730`" came from the `0x2c9ab70`
+  call sites, not from any map string.
+
+### Finding 3: what the Portal object at `view+0x1dba0` is, and what reads it
+- `0x2c654d0` is a one-line setter: `mov [rcx+0x1dba0],rdx` / `ret`. Both portal calls pass the
+  current main view: `0x35d4588 mov rbx,[0xc2cae78]` ... `0x35d465c mov rdx,rbx` / `0x35d465f call 0x2c654d0`,
+  and `0x35d49b0 mov r14,[0xc2cae78]` ... `0x35d526d mov rdx,r14` / `0x35d52b5 call 0x2c654d0`.
+  So `view+0x1dba0` is not a portal object; it is a **parent-view pointer** ("this offscreen view is
+  seen through a portal from that view").
+- Writers: only `0x2c654d0`, called from `0x35d309f`, `0x35d465f`, `0x35d52b5` (portal) and `0x29b4b82`
+  (`0x29b4930`, next to the `'Cinematic2System'` code, same pattern). `PauseMapDisplayer` does not call
+  it, and the view is memset to zero at creation, so the map's view has `+0x1dba0 = 0` (static guess;
+  see the live check).
+- Readers (scan of every instruction with displacement `0x1dba0`):
+  - `0x2c65b50` (offscreen-view pass called from `0x2d01600`): `0x2c660e8 cmp qword ptr [rdi+0x1dba0],0`;
+    when set it loads `'OffscreenTexture/Portal'` (`0x2c660fd`), writes the query box via
+    `0x2c661a3 call 0x2c9aab0` and calls `0x2b5c9e0(parent, view, ...)` (`0x2c661a8..0x2c661b8`).
+    This is the round-2 "Portal object" gate for the box override.
+  - `0x2c27ec0` (called from SubmitScene at `0x2d01d1f`): walks the 8 offscreen slots `mgr+0x30` and
+    compares `[slot+0x1dba0]` with the view being submitted (`0x2c27fbd`, `0x2c2804d`), i.e. it finds the
+    portals visible from that view and sets up their rendering. Out of scope; named only.
+- How a portal's picture reaches the screen: the portal binds its offscreen colour target to a material
+  parameter on its own model instance. `0x2c64f10` returns `[view+0x1e28]+8` (the target texture handle);
+  `0x2b20990(model, paramId, &handle, 0)` appends a texture parameter record to `model+0xb8`
+  (`0x2b209f5 lea rcx,[rbp+0xb8]` / `0x2b20a1d call 0x2c867d0`); calls at `0x35d4373`, `0x35d4dc7`,
+  `0x35d540c`, param id from the definition `[def+0x3c]`. Float parameters go the same way through
+  `0x2b20860` (`0x35d4230`, `0x35d43e4`, `0x35d4447`, `0x35d44b4`; ids `[def+0x54]`, `[def+0x6c]`,
+  `[def+0x84]`), and `0x2c87190(model+0xb8, id, 0)` removes one (`0x35d4295`, `0x35d53a8`).
+  The model instance is `[[this+0x10]]`; the portal also sets bit `0x800000` in `[model+0x88]`
+  (`0x35d469d`) and clears it in state 3 (`0x35d42af`).
+
+### Candidate verdicts (section 3)
+| Candidate | Verdict | Evidence |
+|---|---|---|
+| Offscreen view creation and config at `0x35d4613` (`0x2c9c590`) | RULED OUT | Creates `'PortalRender'` views (`0x35d45ae`), not the map's view; the map's view comes from `PauseMapDisplayer` (`0xd36505`/`0xd3a25b`, flags `0x77ff` at `0xd36516`). |
+| Flags `0x2c64990(view, 0x80/0x480)` at `0x35d4653` | RULED OUT | Portal view only; ORs into `view+0x1daec`. |
+| Portal object `view+0x1dba0` (`0x2c654d0` at `0x35d465f`/`0x35d52b5`) | RULED OUT | Parent-view pointer `[0xc2cae78]`, not a look object; read only by `0x2c65b50` and `0x2c27ec0` (portal setup); not written for the map's view. |
+| Volume-query points `0x2c9ab70` at `0x35d51f3` (portal view) | RULED OUT | Writes the portal view only (`0x35d51ef mov rcx,[rdi+0x58]`). |
+| Volume-query points `0x2c9ab70` at `0x35d7ab5` (pool view) | RULED OUT | Portal-system hero-view update, not map code; the live read also showed primary `+0x11f4 = 0` with the map open. |
+| View camera `0x2c72900`/`0x2c73990`/`0x2c95200` at `0x35d5099..0x35d512f` | RULED OUT | Portal camera through the destination transform; portal view only. |
+| `view+0x1e30` = destination resource (`0x35d513f`, from `0x35d7140`, handle table `0xa1056b8`, fields `+0x8a8/+0x8ac` read at `0x35d4c20`) | RULED OUT here | Portal view only. **But** `PauseMapDisplayer` writes the same field on the map view (`0xd36547 mov [rcx+0x1e30],rax`): a lead for the map section, see below. |
+| `view+0x13fb = 1` (`0x35d4c89`), `view+0x1b28` copied from the parent (`0x35d4680`, `0x35d4b95`), `view+0x1dae4` bits 0/6 (`0x35d536e`, `0x35d5429`), `0x2c9aa90` (`+0x19ab/+0x19ac`) | RULED OUT | All on the portal view `[this+0x58]`. |
+| Portal colour target drawn by a material (`0x2b20990` at `0x35d4373`/`0x35d4dc7`/`0x35d540c`) | RULED OUT here | Real "render target drawn by a material" mechanism, but for portal meshes. Whether the map uses the same mechanism is a question for `PauseMapDisplayer`. |
+| Map/tint/colour strings in or near the code | RULED OUT | The only strings referenced in `0x35d2f00..0x35d8210` are Portal ones (`'PortalRender'`, `'Portal Render List'`, `'Portal Threshold Render List'`, `'PortalSystemBase::m_CastUserData'`, action names, `'NONE'`). No `WorldMapColor`, `Map`, `Tint`, `Grade` or `Color`. |
+| Globals set while open | RULED OUT | No store to a RIP-relative global anywhere in `0x35d2f00..0x35d8210`. Reads only: `[0xc359480]` gate, `[0xc2cae78]` main view, `[0xc4356c0]` hero, `[0xc450960]` (passed to `0x35d7140`/`0x35d7380`; guess: the portal system instance), `[0xc323774]` (compared with `[this+0xac]`; guess: frame counter). |
+| `"MapViewer::Options"` at `0x8cb2027` | RULED OUT | Inside `"hclHeatMapViewer::Options"` (Havok debug viewer). |
+
+### Section 3 verdict
+**(a) CLEARED.** This section is the generic Portal feature (`PortalSystem`, `PortalRender` views); it
+does not decide the map tint (guess, not measured: no portal is active while the map is open). Round 1's
+label "map viewer" for `0x35d4170`/`0x35d4730`/`0x35d78c0` was wrong. The real owner of the map's
+offscreen view is `PauseMapDisplayer` (`0xd36460`, `0xd3a0e0`, view stored at `this+0x790`).
+
+**(b) Live check that confirms this verdict** (read memory only, no hook needed): with the map open, for the
+offscreen view with index -1 and flags `0x77ff`, read the `char*` at `view+0x1da90`. It should be
+`"PauseMapDisplayer"`; `"PortalRender"` would prove this verdict wrong. Also expect `view+0x1dba0 == 0`, and no
+offscreen slot (`[0xc2ca220]+0x30`, 8 slots) whose name is `"PortalRender"`. No mod change follows from
+this section.
+
+**Leads for the `PauseMapDisplayer` section (named only, not traced):**
+- `0xd36547`/`0xd3a292`: `[mapView+0x1e30] = [rdi+8]`, the same field the portal fills with a
+  destination resource. Read it live on the map view and on an eye view; if the map's is non-zero and the
+  eye's is zero, copying it into the eyes is the smallest change worth trying (check first that this is
+  not the "profile" already ruled out).
+- `0xd36555`/`0xd3a2a6`: `call 0x2c9bf40(mapView, rdi, 1)`; `0xd3a2cb`: loads `'PauseMapDisplayer Weather'`
+  into `this+0x7a0` (a weather preset for the map, a likely source of a map-only look).
+- The portal pattern (offscreen colour target bound by `0x2b20990` as a texture parameter on a model,
+  then drawn by that model's material) is one way the map's grey render could get its blue look
+  *after* rendering, in a material or UI pass that our eyes never go through. Look for `0x2b20990`, or a
+  UI texture binding, with `0x2c64f10(mapView)` in `PauseMapDisplayer`.
