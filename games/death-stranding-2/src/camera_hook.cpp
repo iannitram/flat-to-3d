@@ -388,6 +388,39 @@ std::uint64_t HookCreateRenderSceneJobGraph(void* self, void* a2, void* a3, void
     return g_orig_graph(self, a2, a3, a4, a5, a6, a7, a8);
 }
 
+// #446 view probe: SceneRendererDeferred::SetViews (vtable 0x342fcf0 slot 3, RVA 0x25a7840): (this, views, count, ...).
+// Log-only: the count, the caller and the first bytes of the views array, whenever they change.
+GraphFn g_orig_set_views = nullptr;
+std::atomic<std::uint64_t> g_set_views_calls{0};
+std::uint64_t HookSetViews(void* self, void* views, void* count, void* a4, void* a5, void* a6, void* a7, void* a8) {
+    static int last_count = -1;
+    static void* last_views = nullptr;
+    const int n = static_cast<int>(reinterpret_cast<std::uintptr_t>(count));
+    const std::uint64_t calls = g_set_views_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n != last_count || views != last_views || calls <= 3 || (calls % 3000) == 0) {
+        last_count = n; last_views = views;
+        void* st[8]{};
+        const USHORT dn = RtlCaptureStackBackTrace(1, 8, st, nullptr);
+        char line[400]; int at = 0;
+        for (USHORT i = 0; i < dn && at < 370; ++i) {
+            const auto v = reinterpret_cast<std::uintptr_t>(st[i]);
+            const bool in = v >= g_module_base && v < g_module_end;
+            at += std::snprintf(line + at, sizeof(line) - at, " %s0x%llX", in ? "+" : "abs:", static_cast<unsigned long long>(in ? v - g_module_base : v));
+        }
+        char dump[3 * 96 + 1]{}; int dat = 0;
+        if (views != nullptr) {
+            __try {
+                const auto* b = static_cast<const std::uint8_t*>(views);
+                for (int i = 0; i < 96; ++i) dat += std::snprintf(dump + dat, sizeof(dump) - dat, "%02x%s", b[i], (i % 16 == 15) ? "|" : "");
+            } __except (EXCEPTION_EXECUTE_HANDLER) { std::snprintf(dump, sizeof(dump), "unreadable"); }
+        }
+        Log("setviews-probe: call %llu this=%p count=%d views=%p a4=%p a5=%p thread %lu stack:%s", static_cast<unsigned long long>(calls),
+            self, n, views, a4, a5, GetCurrentThreadId(), line);
+        Log("setviews-probe:   views[0..96]=%s", dump);
+    }
+    return g_orig_set_views(self, views, count, a4, a5, a6, a7, a8);
+}
+
 bool InstallPrologueTrampoline(std::uintptr_t target_fn,
                                const std::uint8_t* expected_prefix,
                                std::size_t copy_len,
@@ -540,6 +573,10 @@ bool InstallDecimaCameraHooks() {
                 Log("camera: installed CameraState::SetFromViewFrustumInfo hook cleanly");
                 static constexpr std::uint8_t kGraphPrologue[] = {0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41, 0x54, 0x49, 0x8D, 0xAB, 0xC8, 0xFE, 0xFF, 0xFF};
                 const std::uintptr_t graph = g_module_base + 0x25A8E80;  // probe only: fixed RVA for 1.10.89.0, prologue checked
+                static constexpr std::uint8_t kSetViewsPrologue[] = {0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0xB8, 0x00, 0x10, 0x00, 0x00};
+                Log("setviews-probe: hook %s",
+                    InstallPrologueTrampoline(g_module_base + 0x25A7840, kSetViewsPrologue, sizeof(kSetViewsPrologue),
+                                              reinterpret_cast<void*>(&HookSetViews), reinterpret_cast<void**>(&g_orig_set_views)) ? "installed" : "NOT installed (bytes differ)");
                 Log("graph-probe: hook %s",
                     InstallPrologueTrampoline(graph, kGraphPrologue, sizeof(kGraphPrologue), reinterpret_cast<void*>(&HookCreateRenderSceneJobGraph),
                                               reinterpret_cast<void**>(&g_orig_graph)) ? "installed" : "NOT installed (bytes differ)");

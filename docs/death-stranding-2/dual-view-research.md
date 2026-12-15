@@ -329,3 +329,15 @@ Checked by hand: `SetViews` (slot 3, `0x25a7840`) stores the count at `0x25a78bb
 - Smallest change hypothesis: make the game report **2 active viewports** (the value in `MsgActiveViewportsChanged` / `RMG+0xbe68`) and give each view a half-width rect (left half / right half) in its per-view record, so `CreateRenderSceneJobGraph`'s existing view loop draws two side-by-side views; camera per view via the existing `CameraState::SetFromViewFrustumInfo` hook keyed on view index — but this needs the Q2 writers confirmed before it is safe to claim.
 
 **Note:** no files were modified; the deliverable section still has to be written.
+
+## Live probe 3, 2026-12-15: SetViews in gameplay
+Log-only hook on `SceneRendererDeferred::SetViews` (slot 3, `0x25a7840`, prologue `40 55 57 41 54 41 56 41 57 B8 00 10 00 00`):
+- Called **every frame, count = 1**, main thread, same renderer `this` as `CreateRenderSceneJobGraph`.
+- Caller path: `+0x25D40AC` (RenderSystem) <- `+0x25D3398` <- `+0x6ADD79` (RepresentationManagerGame `0x6ADD00`, just before
+  the job-graph call at `0x6ADDDD`) <- `+0x711562` <- `+0x677B93` <- `+0x6772D7` <- `+0x6764D2` <- main loop.
+- `views` (rdx) is a list of **view-object pointers**; entry 0 is the same object every frame. a4 = view+0xd8,
+  a5 = view+0x28 (fields of that same view). The list pointer alternates between a few scratch slots.
+- **Plan:** in the RenderSystem caller (`0x25D40AC` site), pass a two-entry list (the game's view + a second view object
+  created like the first) and count = 2; the renderer's per-view loops (`+0x10818`, stride `0x6460`) then build both.
+  Each view gets its eye camera through our camera hook. Still to find: how the view object is created/initialised
+  (to make the second one), and its rect/size fields (half-width left/right rects for one 3840x1080 target, or two targets).
