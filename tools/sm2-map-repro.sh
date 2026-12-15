@@ -4,6 +4,7 @@
 # XWayland) with the glasses in Full-SBS. Keys go through xdotool to the game's X window:
 # a desktop tool that types through uinput (ydotool) does not reach the game.
 #
+# Full key list for tests: docs/spiderman2/test-keys.md.
 # Key sequence it sends (do the same by hand with a keyboard):
 #   1. Main menu ("CONTINUE GAME", Continue highlighted): Return   -> loads the last save
 #   2. In gameplay (about 60 s of loading):                Tab      -> opens the map
