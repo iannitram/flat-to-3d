@@ -48,6 +48,9 @@ size_t g_game_size = 0;
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_auto_2d_mode{true};
 std::atomic<bool> g_force_2d{false};
+// F8 / Back+LB cycles auto -> force-2D -> force-3D -> auto. Force-3D overrides auto-2D (the map camera
+// and the pre-movement opening), to compare 3D against the game's own 2D on any screen.
+std::atomic<bool> g_force_3d{false};
 std::atomic<bool> g_prev_toggle_down{false};
 std::atomic<uint64_t> g_latest_pair_frame{0};
 std::atomic<uint64_t> g_composited_frames{0};
@@ -1411,10 +1414,14 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
     const bool toggle_down = (GetAsyncKeyState(VK_F8) < 0) || is_gamepad_2d_combo_down();
     const bool prev_toggle = g_prev_toggle_down.exchange(toggle_down, std::memory_order_relaxed);
     if (toggle_down && !prev_toggle) {
-        const bool next_force = !g_force_2d.load(std::memory_order_relaxed);
-        g_force_2d.store(next_force, std::memory_order_release);
+        const bool was_2d = g_force_2d.load(std::memory_order_relaxed);
+        const bool was_3d = g_force_3d.load(std::memory_order_relaxed);
+        const bool next_2d = !was_2d && !was_3d;
+        const bool next_3d = was_2d;
+        g_force_2d.store(next_2d, std::memory_order_release);
+        g_force_3d.store(next_3d, std::memory_order_release);
         Logger::instance().write("[flat3d-sm2] hotkey: F8/Back+LB -> %s",
-                                 next_force ? "force-2D" : "auto");
+                                 next_2d ? "force-2D" : (next_3d ? "force-3D" : "auto"));
     }
 
     const bool probe_down = (GetAsyncKeyState(VK_F9) < 0);
@@ -1445,7 +1452,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
 
     const bool menu_2d =
         g_force_2d.load(std::memory_order_acquire) ||
-        g_auto_2d_mode.load(std::memory_order_acquire);
+        (g_auto_2d_mode.load(std::memory_order_acquire) && !g_force_3d.load(std::memory_order_acquire));
     ComPtr<IDXGISwapChain3> swap3;
     if (SUCCEEDED(swap->QueryInterface(IID_PPV_ARGS(&swap3))) &&
         (menu_2d || g_latest_pair_frame.load(std::memory_order_acquire) > 0)) {

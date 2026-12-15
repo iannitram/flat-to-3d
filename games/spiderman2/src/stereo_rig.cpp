@@ -72,6 +72,23 @@ RingCreateFn             g_orig_ring_create        = nullptr;
 ViewMaintainFn           g_orig_view_maintenance   = nullptr;
 RenderOffscreenFn        g_orig_render_offscreen   = nullptr;
 DisplaySetupFn           g_orig_display_setup      = nullptr;
+// #479, ported from SM2VR (howesjamie5-code/SM2VR f5f99d10, GPL-3.0, stereo_probe.cpp setupDisplay/tone):
+// the game skips PrepareSrgbOverlay (cmd 0xaf, view bucket +0x1850) for negative view ids, so the eyes
+// tonemapped the HUD with the scene's HDR gain (white blocks under every UI element). Enqueue it for our
+// eyes. With it, the eyes carry no HUD of their own and the compositor's 0-disparity UI blend is the one UI.
+// SM2VR also gives the eyes' tone jobs genericView = 0 and their own viewport: kept behind eye_tone_generic_fix.
+using EnqueueCmdFn = void (*)(void* bucket, uint32_t cmd, uint64_t order, void* payload);
+using ToneFn       = uint64_t (*)(void*, void*, void*, void* view, void*, uint64_t generic_view);
+constexpr uintptr_t kEnqueueCmdRva = 0x2c77810;
+constexpr uintptr_t kToneRva       = 0x2c32a70;
+constexpr uintptr_t kViewOwnerOff  = 0x1dc8;
+constexpr uintptr_t kViewIndexOff  = 0xf94;
+constexpr uintptr_t kSrgbBucketOff = 0x1850;
+constexpr uintptr_t kViewportOff   = 0x440;
+EnqueueCmdFn g_enqueue_cmd = nullptr;
+ToneFn       g_orig_tone   = nullptr;
+std::atomic<uint64_t> g_eye_srgb_enqueued{0};
+std::atomic<uint64_t> g_eye_tone_fixed{0};
 OcclusionQueryPoolInitFn g_orig_occ_query_pool_init = nullptr;
 thread_local bool        g_creating_eye_view       = false;
 
@@ -161,7 +178,57 @@ bool hk_render_alloc_ring_create(void* alloc_global) noexcept {
  *        fields on our two off-screen stereo views (`HEROVR` v0.0.83 `view_gates.hpp`),
  *        and optionally gating world flares per eye.
  */
+// #479 view diagnostic (ini view_diag = true): every view through display_setup, dumped every ~2 s.
+struct ViewSeen {
+    void* ctx; uintptr_t owner; int32_t index; uint32_t flags;
+    float pos[3]; float fwd[3]; float tan_l, tan_r, nz, fz;
+};
+ViewSeen g_view_ring[64]{};
+std::atomic<uint32_t> g_view_ring_n{0};
+
+void record_view(void* view_ctx, void* view_desc, uint32_t flags) noexcept {
+    ViewSeen v{};
+    v.ctx = view_ctx;
+    v.flags = flags;
+    const auto addr = reinterpret_cast<uintptr_t>(view_ctx);
+    rva::safe_read_bytes(addr + kViewIndexOff, &v.index, sizeof(v.index));
+    v.owner = read_ptr(addr + kViewOwnerOff);
+    Descriptor d{};
+    (void)view_desc;
+    if (rva::safe_read_bytes(addr, &d, sizeof(d))) {
+        const Mat4 m = d.pose();
+        v.pos[0] = m[12]; v.pos[1] = m[13]; v.pos[2] = m[14];
+        v.fwd[0] = m[8]; v.fwd[1] = m[9]; v.fwd[2] = m[10];
+        v.tan_l = d.left_tan(); v.tan_r = d.right_tan(); v.nz = d.near_z(); v.fz = d.far_z();
+    }
+    g_view_ring[g_view_ring_n.fetch_add(1, std::memory_order_relaxed) % 64u] = v;
+}
+
+void dump_views(uintptr_t primary) noexcept {
+    const uint32_t n = std::min<uint32_t>(g_view_ring_n.exchange(0, std::memory_order_relaxed), 64u);
+    void* seen[64]{}; uint32_t ns = 0;
+    Logger::instance().write("[flat3d-sm2] view-diag: %u setups, primary=%p eyes=%p,%p", n,
+                             reinterpret_cast<void*>(primary),
+                             g_eye_views[0].load(std::memory_order_relaxed), g_eye_views[1].load(std::memory_order_relaxed));
+    for (uint32_t i = 0; i < n; ++i) {
+        const ViewSeen& v = g_view_ring[i];
+        bool dup = false;
+        for (uint32_t j = 0; j < ns; ++j) dup = dup || seen[j] == v.ctx;
+        if (dup || ns >= 64) continue;
+        seen[ns++] = v.ctx;
+        Logger::instance().write(
+            "[flat3d-sm2] view-diag   ctx=%p idx=%d owner=%p flags=0x%x pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f,%.2f) tan=(%.3f,%.3f) nf=(%.2f,%.0f)",
+            v.ctx, v.index, reinterpret_cast<void*>(v.owner), v.flags,
+            static_cast<double>(v.pos[0]), static_cast<double>(v.pos[1]), static_cast<double>(v.pos[2]),
+            static_cast<double>(v.fwd[0]), static_cast<double>(v.fwd[1]), static_cast<double>(v.fwd[2]),
+            static_cast<double>(v.tan_l), static_cast<double>(v.tan_r), static_cast<double>(v.nz), static_cast<double>(v.fz));
+    }
+}
+
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
+    if (g_cfg.view_diag && view_ctx) {
+        record_view(view_ctx, view_desc, flags);
+    }
     if (g_running.load(std::memory_order_relaxed) && view_ctx) {
         void* eye0 = g_eye_views[0].load(std::memory_order_relaxed);
         void* eye1 = g_eye_views[1].load(std::memory_order_relaxed);
@@ -175,6 +242,40 @@ void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flag
         }
     }
     g_orig_display_setup(view_ctx, arg1, view_desc, flags, arg4);
+    if (g_enqueue_cmd && g_cfg.eye_srgb_overlay && view_ctx && view_desc && g_running.load(std::memory_order_relaxed)) {
+        const auto addr = reinterpret_cast<uintptr_t>(view_ctx);
+        int32_t view_index = 0;
+        if (rva::safe_read_bytes(addr + kViewIndexOff, &view_index, sizeof(view_index)) && view_index < 0) {
+            const uintptr_t owner = read_ptr(addr + kViewOwnerOff);
+            for (unsigned eye = 0; eye < 2; ++eye) {
+                void* const e = g_eye_views[eye].load(std::memory_order_relaxed);
+                if (e && (view_ctx == e || owner == reinterpret_cast<uintptr_t>(e))) {
+                    g_enqueue_cmd(reinterpret_cast<void*>(addr + kSrgbBucketOff), 0xaf, 0, nullptr);
+                    g_eye_srgb_enqueued.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+uint64_t hk_tone(void* a, void* b, void* settings, void* view, void* e, uint64_t generic_view) noexcept {
+    if (view && g_cfg.eye_tone_generic_fix && g_running.load(std::memory_order_relaxed)) {
+        const uintptr_t owner = read_ptr(reinterpret_cast<uintptr_t>(view) + kViewOwnerOff);
+        void* const e0 = g_eye_views[0].load(std::memory_order_relaxed);
+        void* const e1 = g_eye_views[1].load(std::memory_order_relaxed);
+        if (owner && (owner == reinterpret_cast<uintptr_t>(e0) || owner == reinterpret_cast<uintptr_t>(e1))) {
+            generic_view = 0;
+            if (view != reinterpret_cast<void*>(owner)) {
+                uint8_t own[0x28];
+                if (rva::safe_read_bytes(owner + kViewportOff, own, sizeof(own))) {
+                    std::memcpy(static_cast<uint8_t*>(view) + kViewportOff, own, sizeof(own));
+                }
+            }
+            g_eye_tone_fixed.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return g_orig_tone(a, b, settings, view, e, generic_view);
 }
 
 /**
@@ -241,6 +342,18 @@ void place_eyes() noexcept {
     // almost straight down (live: y = 2953 m, forward.y = -0.98; gameplay stays under
     // ~600 m). Stereo adds no depth at that range, and the eyes miss the map's own tint
     // pass, so show the game's mono view while it is up.
+    {
+        static uint32_t ovl_log = 0;
+        if (g_enqueue_cmd && (++ovl_log % 600u) == 1u) {
+            Logger::instance().write("[flat3d-sm2] eye sRGB overlay: enqueued=%llu tone_fixed=%llu",
+                                     static_cast<unsigned long long>(g_eye_srgb_enqueued.load(std::memory_order_relaxed)),
+                                     static_cast<unsigned long long>(g_eye_tone_fixed.load(std::memory_order_relaxed)));
+        }
+    }
+    if (g_cfg.view_diag) {
+        static uint32_t vd = 0;
+        if ((++vd % 120u) == 0u) dump_views(primary_view);
+    }
     const bool map_camera = cur_pose[13] > kMapCameraMinHeightM && cur_pose[9] < kMapCameraMaxForwardY;
     const bool auto_2d = !g_ever_moved || map_camera;
     SbsCompositor::instance().set_auto_2d(auto_2d);
@@ -527,6 +640,27 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
             reinterpret_cast<void*>(&hk_occlusion_query_pool_init),
             reinterpret_cast<void**>(&g_orig_occ_query_pool_init))) {
         Logger::instance().write("[flat3d-sm2] warning: could not detour occlusion_query_pool_init");
+    }
+
+    if (g_cfg.eye_srgb_overlay || g_cfg.eye_tone_generic_fix) {
+        static constexpr uint8_t kEnqueueEntry[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10};
+        static constexpr uint8_t kToneEntry[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x50, 0x10};
+        const auto* enq = reinterpret_cast<const uint8_t*>(g_addrs.module_base + kEnqueueCmdRva);
+        const auto* tone = reinterpret_cast<const uint8_t*>(g_addrs.module_base + kToneRva);
+        const bool enq_ok = std::memcmp(enq, kEnqueueEntry, sizeof(kEnqueueEntry)) == 0;
+        // SM2VR's tone tweak (genericView = 0, eye viewport) is opt-in: on its own it left the white block; with
+        // the enqueue it made the eyes bake the UI a second time, shifted, with or without the viewport copy, and
+        // it does not fix the white 3D map ground (live tests 2026-12-15).
+        const bool tone_ok = !g_cfg.eye_tone_generic_fix ||
+            (std::memcmp(tone, kToneEntry, sizeof(kToneEntry)) == 0 &&
+             detour::install_inline(const_cast<uint8_t*>(tone), reinterpret_cast<void*>(&hk_tone),
+                                   reinterpret_cast<void**>(&g_orig_tone)));
+        if (enq_ok && tone_ok) {
+            g_enqueue_cmd = reinterpret_cast<EnqueueCmdFn>(const_cast<uint8_t*>(enq));
+        }
+        Logger::instance().write("[flat3d-sm2] eye sRGB overlay fix: enqueue=%d tone=%d (ini eye_srgb_overlay=%d eye_tone_generic_fix=%d)",
+                                 enq_ok ? 1 : 0, tone_ok ? 1 : 0,
+                                 g_cfg.eye_srgb_overlay ? 1 : 0, g_cfg.eye_tone_generic_fix ? 1 : 0);
     }
 
     g_running.store(true, std::memory_order_release);
