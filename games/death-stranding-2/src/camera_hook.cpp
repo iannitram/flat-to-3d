@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -244,6 +245,23 @@ void RecordCallSite(const decima::ViewFrustumInfo* src, bool is_main) {
         return (v >= g_module_base && v < g_module_end) ? v - g_module_base : 0;
     };
     const std::uintptr_t r1 = got > 0 ? rva(st[0]) : 0, r2 = got > 1 ? rva(st[1]) : 0;
+    if (r1 == 0x25FD615) {  // the scene camera (live probe 2026-12-15): log its whole call path once per caller
+        static std::uintptr_t logged[4]{};
+        bool seen = false;
+        for (auto v : logged) seen = seen || v == r2;
+        if (!seen) {
+            for (auto& v : logged) { if (!v) { v = r2; break; } }
+            void* deep[14]{};
+            const USHORT dn = RtlCaptureStackBackTrace(2, 14, deep, nullptr);
+            char line[640]; int at = 0;
+            for (USHORT i = 0; i < dn && at < 600; ++i) {
+                const auto v = reinterpret_cast<std::uintptr_t>(deep[i]);
+                at += std::snprintf(line + at, sizeof(line) - at, " %s0x%llX", (v >= g_module_base && v < g_module_end) ? "+" : "abs:",
+                                    static_cast<unsigned long long>((v >= g_module_base && v < g_module_end) ? v - g_module_base : v));
+            }
+            Log("view-probe stack (scene camera, thread %lu):%s", GetCurrentThreadId(), line);
+        }
+    }
     const std::uint64_t frame = GlobalRig().FrameIndex();
     std::lock_guard<std::mutex> lock(g_site_mutex);
     if (g_site_frame0 == 0) g_site_frame0 = frame;
@@ -330,6 +348,44 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
     }
 
     return g_orig_camera_state_set_from_frustum(dst, src);
+}
+
+bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix, std::size_t copy_len,
+                               void* hook_fn, void** out_orig_fn);
+
+// #446 view probe: SceneRendererDeferred::CreateRenderSceneJobGraph (vtable 0x342fcf0 slot 5, RVA 0x25a8e80 in
+// DS2.exe 1.10.89.0; found by RTTI: it builds every scene pass job). Log-only: who calls it, for which renderer,
+// how often per frame. Eight integer arguments are passed through so stack arguments survive.
+using GraphFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+GraphFn g_orig_graph = nullptr;
+std::atomic<std::uint64_t> g_graph_calls{0};
+std::uint64_t HookCreateRenderSceneJobGraph(void* self, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8) {
+    static std::uint64_t frame0 = 0;
+    static void* selves[8]{};
+    const std::uint64_t n = g_graph_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    bool known = false;
+    for (auto& v : selves) { if (v == self) { known = true; break; } if (!v) { v = self; break; } }
+    if (!known || n <= 4) {
+        void* st[10]{};
+        const USHORT dn = RtlCaptureStackBackTrace(1, 10, st, nullptr);
+        char line[512]; int at = 0;
+        for (USHORT i = 0; i < dn && at < 480; ++i) {
+            const auto v = reinterpret_cast<std::uintptr_t>(st[i]);
+            const bool in = v >= g_module_base && v < g_module_end;
+            at += std::snprintf(line + at, sizeof(line) - at, " %s0x%llX", in ? "+" : "abs:", static_cast<unsigned long long>(in ? v - g_module_base : v));
+        }
+        Log("graph-probe: CreateRenderSceneJobGraph this=%p a2=%p a3=%p a4=%p vt=+0x%llX thread %lu stack:%s", self, a2, a3, a4,
+            static_cast<unsigned long long>(*reinterpret_cast<std::uintptr_t*>(self) - g_module_base), GetCurrentThreadId(), line);
+    }
+    const std::uint64_t frame = GlobalRig().FrameIndex();
+    if (frame0 == 0) frame0 = frame;
+    if (frame - frame0 >= 1200) {
+        Log("graph-probe: %.2f job graphs per frame over %llu frames", static_cast<double>(n) / static_cast<double>(frame - frame0),
+            static_cast<unsigned long long>(frame - frame0));
+        g_graph_calls.store(0, std::memory_order_relaxed);
+        frame0 = frame;
+    }
+    return g_orig_graph(self, a2, a3, a4, a5, a6, a7, a8);
 }
 
 bool InstallPrologueTrampoline(std::uintptr_t target_fn,
@@ -482,6 +538,11 @@ bool InstallDecimaCameraHooks() {
                     reinterpret_cast<void*>(&CameraStateSetFromFrustumHook),
                     reinterpret_cast<void**>(&g_orig_camera_state_set_from_frustum))) {
                 Log("camera: installed CameraState::SetFromViewFrustumInfo hook cleanly");
+                static constexpr std::uint8_t kGraphPrologue[] = {0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41, 0x54, 0x49, 0x8D, 0xAB, 0xC8, 0xFE, 0xFF, 0xFF};
+                const std::uintptr_t graph = g_module_base + 0x25A8E80;  // probe only: fixed RVA for 1.10.89.0, prologue checked
+                Log("graph-probe: hook %s",
+                    InstallPrologueTrampoline(graph, kGraphPrologue, sizeof(kGraphPrologue), reinterpret_cast<void*>(&HookCreateRenderSceneJobGraph),
+                                              reinterpret_cast<void**>(&g_orig_graph)) ? "installed" : "NOT installed (bytes differ)");
             } else {
                 Log("camera: failed to install CameraState::SetFromViewFrustumInfo trampoline; camera shift disabled");
             }

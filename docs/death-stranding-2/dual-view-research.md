@@ -288,3 +288,21 @@ Conclusions:
   UI queries: it should shift only the scene camera (`ret == +0x25FD615`), or better, hook `0x25FD510` itself.
 - The round-1 guess that `0x24cffe0` (in `0x24cfd40`) is the per-view setup is wrong for gameplay: it never fired.
 - Next: trace upward from `0x2407B42` / `0x25FCC99` to the per-frame view loop and the viewport/rect state it reads.
+
+## Live probe 2, 2026-12-15: the scene camera's call path and the job graph builder
+- Scene camera stacks (both callers) end in the job system (`0xCF965` <- `0xCF7F2` <- `0xCFA90` <- `0x119B8A`, worker
+  threads): the camera is built inside jobs. Callers by RTTI: `RepresentationManagerGame` vtable `0x3182a50` slot 27
+  (`0x6b36c0`) and `DrawDownscaledForwardJob` vtable `0x3430018` slot 4 (`0x2605310`).
+- `DrawDownscaledForwardJob` is constructed in **`SceneRendererDeferred::CreateRenderSceneJobGraph`** (RTTI lambda names),
+  vtable `0x342fcf0` slot 5, RVA `0x25a8e80` (prologue `4C 8B DC 55 53 41 54 49 8D AB C8 FE FF FF`). It builds every
+  scene pass job (G-buffer, lights, SSAO, forward, sky, weather, ViewportRenderTextureStoreJob, ...).
+- Hooked live (log only): **one call per frame, one SceneRendererDeferred instance** (`this` constant), main thread,
+  args `(this, JobGraphCreator*, ctx, 1)`. Call path:
+  `0x25D4350` (calls `[[obj+0xa8]+0x10]->vtbl[5]`) <- `0x6AF230` (RepresentationManagerGame; passes `this+0xbdd0`)
+  <- `0x6ADD00` <- `0x7113A0` (virtual call `[rax+0x58]`) <- `0x677B93` <- `0x6772D7` <- `0x6764D2` <- main loop.
+- No loop over views anywhere on that path: DS2 renders one scene renderer per frame.
+- The DS1 peer also has one renderer and sets two viewport rectangles inside it, so the DS2 equivalent should be found on
+  the render-view/viewport object, most likely `RepresentationManagerGame + 0xbdd0` (passed as rdx to `0x25d4350` and to
+  `0x2253be0(…, r9d = 2)`), and in how `CreateRenderSceneJobGraph` reads its viewport/rect state.
+- Next: dump the object at `RepresentationManagerGame+0xbdd0` live (look for int32 rect l,t,r,b = 0,0,w,h and a count),
+  and trace `0x25d4350`'s use of rdx.
