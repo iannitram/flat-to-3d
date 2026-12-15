@@ -23,11 +23,13 @@ symptoms:
   - missing-minimap
   - window-on-wrong-monitor
   - map-washed-out-in-3d
+  - ui-too-bright-in-eyes
 fix-pattern:
   - getdevicecaps-physical-size-spoof
   - iat-patch-over-inline-detour
   - move-window-to-sbs-monitor
   - map-camera-auto-2d
+  - enqueue-srgb-overlay-for-eyes
 ---
 
 # Menu UI Squashed Into the Centre Half on a 32:9 SBS Monitor
@@ -40,8 +42,8 @@ fix-pattern:
 | **API** | `win32-gdi`, `win32-user32`, `directx-12`, `vkd3d-proton` |
 | **Game Types** | `third-person-action`, `open-world`, `offscreen-view-stereo` |
 | **Display** | `xreal-one-pro`, `full-sbs-3840x1080`, `steamos-desktop`, `proton` |
-| **Symptoms** | `menu-ui-squashed-centre-half`, `map-double-ui-layer`, `missing-minimap`, `window-on-wrong-monitor`, `map-washed-out-in-3d` |
-| **Fix Pattern** | `getdevicecaps-physical-size-spoof`, `iat-patch-over-inline-detour`, `move-window-to-sbs-monitor`, `map-camera-auto-2d` |
+| **Symptoms** | `menu-ui-squashed-centre-half`, `map-double-ui-layer`, `missing-minimap`, `window-on-wrong-monitor`, `map-washed-out-in-3d`, `ui-too-bright-in-eyes` |
+| **Fix Pattern** | `getdevicecaps-physical-size-spoof`, `iat-patch-over-inline-detour`, `move-window-to-sbs-monitor`, `map-camera-auto-2d`, `enqueue-srgb-overlay-for-eyes` |
 
 ## Symptom
 
@@ -91,6 +93,16 @@ The camera log (`pos`, `forward`) shows the map is easy to detect. The map swaps
 `place_eyes` in `games/spiderman2/src/stereo_rig.cpp` sets auto-2D while `pos.y > 1500` and `forward.y < -0.7`. The compositor then shows the game's mono frame, map tint and UI included, in both eyes. 3D returns when the map closes. The log line is `auto_2d=... map_camera=1`.
 
 To compare 3D and 2D on any screen, toggle with `F8` (or gamepad Back+LB) and look at both. If 2D looks right and 3D doesn't, the eye views are missing a pass that only the primary view gets.
+
+## Related pitfall: see-through UI too bright in 3D (white blocks)
+
+After the aspect fix, every see-through UI element was too bright in the eyes: the minimap frame went white, the phone panel washed out, prompt boxes glowed. A probe showed solid white blocks under the UI in the `[eye0]` image. The `[ui]` target and the game's `[mono]` frame were both correct.
+
+Cause: `display_setup` (RVA `0x2d016d0`) enqueues `PrepareSrgbOverlay` (command `0xaf`, on the view's `+0x1850` bucket) only for views with a non-negative index (`view+0xf94`). Our offscreen eyes have index -1, so their tonemap composited the HUD overlay unprepared, with the scene's HDR gain.
+
+Fix (ported from SM2VR's `setupDisplay`, GPL-3.0): after the original `display_setup` runs for one of our eye views, call the game's enqueue (RVA `0x2c77810`) with `(view + 0x1850, 0xaf, 0, nullptr)`. With that, the eyes carry no HUD of their own, and the compositor's 0-disparity UI blend is the only UI layer. SM2VR's second change, `genericView = 0` plus the eye viewport in the tone hook (`0x2c32a70`), was tested separately: alone it left the white blocks, and with the enqueue it made the eyes bake a second, offset minimap. It stays opt-in (`eye_tone_generic_fix`). Both are switchable in `sm2vr-sbs.ini`.
+
+Dead end worth knowing: the global at `0x14c2c7c10` is not the UI overlay. It is referenced about 40 times across the game, and a patch on its use in the `0x2c37140` tonemap never ran.
 
 ## How to debug this class of bug
 

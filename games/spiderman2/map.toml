@@ -392,14 +392,14 @@ name = "tone map"
 rem_rva = "0x1846c20"
 kind = "hook"
 prio = 2
-sm2 = "0x2c37140"
-sig = "488bc44889580855565741544155415641574881ec90000000"
-conf = "own analysis"
-how = "tools/xmatch/probe.py (dis, callers, pattern): registration table: name ToneMap, id 0xac, this handler; not yet shown to be the hooked function"
-status = "lead"
-date = "2026-11-16"
+sm2 = "0x2c32a70"
+sig = "488bc44889501048894808555356574154415541564157488da8c8feffff4881ecf8010000c5f82970a8c5f8"
+conf = "peer + own analysis"
+how = "SM2VR f5f99d10 stereo_probe.cpp hooks this as tone(a, b, settings, view, e, genericView) (the Remastered 0x1846c20 hook), entry bytes 488bc448895010; own capstone disassembly: called from the ToneMap job runner 0x2c37140 (registration name ToneMap, id 0xac; the 2026-11-16 lead) at 0x2c375eb with genericView = (view+0xf94 < 0); 44-byte signature unique in 2.810.0.0 (2026-12-15)"
+status = "verified"
+date = "2026-12-15"
 unique = true
-spidy = "differs"
+spidy = "agrees"
 
 [[item]]
 name = "adapted-lum read"

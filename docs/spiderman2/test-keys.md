@@ -31,8 +31,8 @@ Before each run, check the glasses: `kscreen-doctor -o` must list an output with
 | Screen | 3D result |
 |---|---|
 | Main menu | OK |
-| Gameplay HUD | Minimap and prompts present; see-through parts too bright (white baked into the eyes) |
-| World map (Tab) | Shown in 2D on purpose while the map camera is up |
+| Gameplay HUD | Minimap, prompts, reticle present, colours match 2D (since the eye sRGB overlay fix) |
+| World map (Tab) | Shown in 2D on purpose while the map camera is up; in force-3D the UI is right but the map ground is white (the map's tint pass reaches only the main view) |
 | App tabs (Moves List and others) | OK |
-| Phone (M) | Present and laid out right; frame glow, panel and buttons too bright (same cause as the HUD) |
+| Phone (M) | Present, laid out right, colours match 2D (since the eye sRGB overlay fix) |
 | Combat health bar | Not checked yet |
