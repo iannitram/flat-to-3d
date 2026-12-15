@@ -306,3 +306,26 @@ Conclusions:
   `0x2253be0(…, r9d = 2)`), and in how `CreateRenderSceneJobGraph` reads its viewport/rect state.
 - Next: dump the object at `RepresentationManagerGame+0xbdd0` live (look for int32 rect l,t,r,b = 0,0,w,h and a count),
   and trace `0x25d4350`'s use of rdx.
+
+## Round 2, static trace: viewports (DeepSeek Flash 4.1, 2026-12-15; out of steps before writing, copied from its reply; key claims checked)
+
+### Q3 — DS2's renderer **already loops over views** [confirmed, strong]
+- `SceneRendererDeferred` object size is `0x38730` (allocated in RenderSystem ctor at `0x25ce793`, `mov ecx,0x38730`).
+- View count is at **`SceneRendererDeferred + 0x10818`** (int32); set by vtable **slot 3 = `0x25a7840`** (`mov [rcx+0x10818], r8d`, plus `+0x10810` and `+0x10820` pointers), which then loops `i < count` calling `0x25ac190` with per-view pointers `this+0x4d90/+0x6060/+0x7330/+0x8600 + i*0x6460`.
+- `CreateRenderSceneJobGraph` (`0x25a8e80`) reads `[rdi+0x10818]` and loops over it repeatedly (e.g. `0x25a8f20`, `0x25a9220`, `0x25a9350`, `0x25a9eec`), building all per-view jobs (`ViewportRenderTextureStoreJob` at `0x25ab99a`, etc.) with **per-view record stride `0x6460`** (bases `+0x4c00, +0x4d90, +0x6060, +0x6b70, +0x7330, +0x8600, +0x9f68, +0x9fd8`). Slots 2 (`0x25a71a0`) and 6 (`0x25a8680`) also loop on the same count. With size 0x38730, up to ~8 view records fit, so `count=2` is structurally supported.
+
+### Q2 — partial, not finished
+- `MsgActiveViewportsChanged` handler is `0x6b5d70` (RMG method; vtable `0x3119a00`), comparing `[rdx+0x10]` to `RMG+0xbe68` and storing it back.
+- The render context object is `[SceneRendererDeferred+0x3d30]`; a `RenderingContext` (RTTI vtable `0x33e08b0`, size `0x1210`) has rect-like int32 fields at **`+0x1150`** and **`+0x1160`** and dirty flags at `+0x1180`; `0x2614aa0` copies a rect from `[rdx+0x700]` / `[[rdx+0x6f8]+0x420]` into `+0x1150`. Function `0x6a83c0` builds a `RenderingContext` and sets its rect from `RenderSystem+0x2b8`/`+0x310`.
+- A per-view record of **stride `0xa60`** has a viewport rect at **`+0x200..+0x20c`** (width = `[+0x208]-[+0x200]`, height = `[+0x20c]-[+0x204]`), used in `0x6a83c0` (`0x6a88aa`).
+- I did **not** yet locate the writer(s) of the rect on resolution change/window resize, nor a `viewport_set_rects`-style list setter, nor the exact caller of `SetViews` (slot 3). The peer's DS1 offsets (`+0x5f8` count / `+0x600` array) do **not** apply: in DS2 `RenderingContext+0x600` is a render-texture pointer (see `ViewportRenderTextureStoreJob::Run` at `0x2601d80`, which stores `[this+0x70] = context+0x600` as a resource), not a rect array.
+
+
+Checked by hand: `SetViews` (slot 3, `0x25a7840`) stores the count at `0x25a78bb` (`mov [rcx+0x10818], r12d`); `CreateRenderSceneJobGraph` reads/compares `[rdi+0x10818]` at `0x25a8efb`, `0x25a8f57`, `0x25a9266`, `0x25a92ec`, `0x25a931a`, `0x25a93b2`, `0x25a9edf`, `0x25a9f7b`; renderer alloc `mov ecx,0x38730` at `0x25ce793`; stride `0x6460` used 10 times in the builder.
+
+## Recommendations for next steps
+- To pin `SetViews`'s caller: disassemble the six RenderSystem candidates above and look for `call qword ptr [reg+0x18]` right after `mov rcx,[…+0x10]`; or hook slot 3 at `0x25a7840` live and log `r8d` (the count) and the caller return address.
+- Live-check plan to confirm: dump `SceneRendererDeferred+0x10818` (view count) and the per-view record at `+0x4c00+i*0x6460` / `+0xa60`-stride rect at `+0x200`; read `RenderingContext+0x1150` (rect) and `+0x1180` (dirty); watch `RMG+0xbe68` on `MsgActiveViewportsChanged`; hook `0x25a7840` (SetViews) and `0x25a8e80` (CreateRenderSceneJobGraph) to log the count per frame.
+- Smallest change hypothesis: make the game report **2 active viewports** (the value in `MsgActiveViewportsChanged` / `RMG+0xbe68`) and give each view a half-width rect (left half / right half) in its per-view record, so `CreateRenderSceneJobGraph`'s existing view loop draws two side-by-side views; camera per view via the existing `CameraState::SetFromViewFrustumInfo` hook keyed on view index — but this needs the Q2 writers confirmed before it is safe to claim.
+
+**Note:** no files were modified; the deliverable section still has to be written.
