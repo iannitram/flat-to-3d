@@ -868,6 +868,72 @@ int WINAPI hk_get_system_metrics(int nIndex) noexcept {
     return val;
 }
 
+// Spider-Man2.exe sizes its menu UI (map, pause pages) from the monitor aspect it logs at
+// startup ("Monitor 0: aspect = 3.55"). That value comes from GetDeviceCaps(HORZSIZE /
+// VERTSIZE), the panel's physical size, not from the mode list or the window, so the
+// 32:9 SBS panel made the game lay out 16:9 menu pages in the centre half of the UI
+// target (#479). Report half the width for the SBS monitor, in pixels and in millimetres.
+using GetDeviceCapsFn = int(WINAPI*)(HDC, int);
+GetDeviceCapsFn g_orig_get_device_caps = nullptr;
+
+int WINAPI hk_get_device_caps(HDC hdc, int index) noexcept {
+    const int val = g_orig_get_device_caps ? g_orig_get_device_caps(hdc, index) : 0;
+    if (t_bypass_window_spoof || !g_early_window_spoof.load(std::memory_order_acquire) ||
+        !g_orig_get_device_caps) {
+        return val;
+    }
+    if (index != HORZRES && index != DESKTOPHORZRES && index != HORZSIZE) {
+        return val;
+    }
+    const int px_w = g_orig_get_device_caps(hdc, HORZRES);
+    const int px_h = g_orig_get_device_caps(hdc, VERTRES);
+    if (px_w != static_cast<int>(g_cfg.sbs_width) || px_h != static_cast<int>(g_cfg.sbs_height)) {
+        return val;
+    }
+    if (index == HORZSIZE) {
+        return static_cast<int>(static_cast<long long>(val) * g_cfg.eye_width / g_cfg.sbs_width);
+    }
+    return val == static_cast<int>(g_cfg.sbs_width) ? static_cast<int>(g_cfg.eye_width) : val;
+}
+
+// Replace one import of `mod` by name. Wine's user32/gdi32 exports do not all take an
+// inline detour (GetSystemMetrics did not), and the game calls these through its IAT.
+bool patch_iat(HMODULE mod, const char* dll, const char* fn, void* hk, void** orig) noexcept {
+    if (!mod) return false;
+    auto* const base = reinterpret_cast<uint8_t*>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+    bool patched = false;
+    for (auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+         imp->Name; ++imp) {
+        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0 ||
+            !imp->OriginalFirstThunk) {
+            continue;
+        }
+        auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++slots) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), fn) != 0) continue;
+            DWORD old = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &old)) {
+                continue;
+            }
+            if (orig && !*orig) {
+                *orig = reinterpret_cast<void*>(slots->u1.Function);
+            }
+            slots->u1.Function = reinterpret_cast<ULONGLONG>(hk);
+            VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), old, &old);
+            patched = true;
+        }
+    }
+    return patched;
+}
+
 void spoof_devmode_w(DEVMODEW* dm) noexcept {
     if (!dm || t_bypass_window_spoof || !g_early_window_spoof.load(std::memory_order_acquire)) {
         return;
@@ -1020,6 +1086,17 @@ HRESULT STDMETHODCALLTYPE hk_get_desc1(IDXGISwapChain1* swap, DXGI_SWAP_CHAIN_DE
     return hr;
 }
 
+BOOL CALLBACK find_sbs_monitor_cb(HMONITOR mon, HDC, LPRECT, LPARAM out) noexcept {
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi) &&
+        (mi.rcMonitor.right - mi.rcMonitor.left) == static_cast<LONG>(g_cfg.sbs_width) &&
+        (mi.rcMonitor.bottom - mi.rcMonitor.top) == static_cast<LONG>(g_cfg.sbs_height)) {
+        *reinterpret_cast<RECT*>(out) = mi.rcMonitor;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 void ensure_borderless_sbs_window(HWND hwnd) noexcept {
     if (!hwnd) return;
     SpoofBypassGuard bypass;
@@ -1027,10 +1104,20 @@ void ensure_borderless_sbs_window(HWND hwnd) noexcept {
     if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
         return;
     }
-    const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-    const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+    int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
     if (mon_w < static_cast<int>(g_cfg.sbs_width) || mon_h < static_cast<int>(g_cfg.sbs_height)) {
-        return; // Monitor is not in 3840x1080 3D mode; do not force oversized window.
+        // The game keeps the display it last ran on (its "Displaying on monitor" setting), so a
+        // run made while the glasses were off puts the next run on the laptop panel. Move the
+        // window to the 3840x1080 SBS monitor when one is connected; otherwise leave it flat.
+        RECT sbs{};
+        EnumDisplayMonitors(nullptr, nullptr, &find_sbs_monitor_cb, reinterpret_cast<LPARAM>(&sbs));
+        if (sbs.right - sbs.left != static_cast<LONG>(g_cfg.sbs_width)) {
+            return;
+        }
+        Logger::instance().write("[flat3d-sm2] window: moving to the SBS monitor at %ld,%ld",
+                                 sbs.left, sbs.top);
+        mi.rcMonitor = sbs;
     }
     RECT cr{};
     GetClientRect(hwnd, &cr);
@@ -1052,6 +1139,9 @@ LRESULT CALLBACK sbs_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept
     if (g_msg_widen && msg == g_msg_widen) {
         ensure_borderless_sbs_window(hwnd);
         return 0;
+    }
+    if ((msg == WM_DISPLAYCHANGE || msg == WM_EXITSIZEMOVE) && g_msg_widen) {
+        PostMessageW(hwnd, g_msg_widen, 0, 0); // re-widen after a monitor or mode change
     }
     if (msg == WM_SIZE && wp != SIZE_MINIMIZED) {
         const int real_w = LOWORD(lp);
@@ -1940,10 +2030,19 @@ void SbsCompositor::install_early_window_hooks(const Config& cfg) noexcept {
     const bool ok_gsm = hook_u32("GetSystemMetrics", reinterpret_cast<void*>(&hk_get_system_metrics), reinterpret_cast<void**>(&g_orig_get_system_metrics));
     const bool ok_edw = hook_u32("EnumDisplaySettingsW", reinterpret_cast<void*>(&hk_enum_disp_settings_w), reinterpret_cast<void**>(&g_orig_enum_disp_settings_w));
     const bool ok_ede = hook_u32("EnumDisplaySettingsExW", reinterpret_cast<void*>(&hk_enum_disp_settings_ex_w), reinterpret_cast<void**>(&g_orig_enum_disp_settings_ex));
+    // The game's own import table: GetSystemMetrics (no inline detour under Wine) and
+    // GetDeviceCaps (physical panel size, the source of the menu UI aspect).
+    HMODULE game = GetModuleHandleW(nullptr);
+    const bool iat_gsm = patch_iat(game, "USER32.dll", "GetSystemMetrics",
+                                   reinterpret_cast<void*>(&hk_get_system_metrics),
+                                   reinterpret_cast<void**>(&g_orig_get_system_metrics));
+    const bool iat_gdc = patch_iat(game, "GDI32.dll", "GetDeviceCaps",
+                                   reinterpret_cast<void*>(&hk_get_device_caps),
+                                   reinterpret_cast<void**>(&g_orig_get_device_caps));
     Logger::instance().write(
-        "[flat3d-sm2] early window spoof hooks: monW=%d monA=%d client=%d win=%d metrics=%d edsW=%d edsExW=%d",
+        "[flat3d-sm2] early window spoof hooks: monW=%d monA=%d client=%d win=%d metrics=%d edsW=%d edsExW=%d iat_metrics=%d iat_devcaps=%d",
         ok_miw ? 1 : 0, ok_mia ? 1 : 0, ok_gcr ? 1 : 0, ok_gwr ? 1 : 0,
-        ok_gsm ? 1 : 0, ok_edw ? 1 : 0, ok_ede ? 1 : 0);
+        ok_gsm ? 1 : 0, ok_edw ? 1 : 0, ok_ede ? 1 : 0, iat_gsm ? 1 : 0, iat_gdc ? 1 : 0);
 }
 
 bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_image_size) noexcept {
