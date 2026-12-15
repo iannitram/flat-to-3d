@@ -178,7 +178,57 @@ bool hk_render_alloc_ring_create(void* alloc_global) noexcept {
  *        fields on our two off-screen stereo views (`HEROVR` v0.0.83 `view_gates.hpp`),
  *        and optionally gating world flares per eye.
  */
+// #479 view diagnostic (ini view_diag = true): every view through display_setup, dumped every ~2 s.
+struct ViewSeen {
+    void* ctx; uintptr_t owner; int32_t index; uint32_t flags;
+    float pos[3]; float fwd[3]; float tan_l, tan_r, nz, fz;
+};
+ViewSeen g_view_ring[64]{};
+std::atomic<uint32_t> g_view_ring_n{0};
+
+void record_view(void* view_ctx, void* view_desc, uint32_t flags) noexcept {
+    ViewSeen v{};
+    v.ctx = view_ctx;
+    v.flags = flags;
+    const auto addr = reinterpret_cast<uintptr_t>(view_ctx);
+    rva::safe_read_bytes(addr + kViewIndexOff, &v.index, sizeof(v.index));
+    v.owner = read_ptr(addr + kViewOwnerOff);
+    Descriptor d{};
+    (void)view_desc;
+    if (rva::safe_read_bytes(addr, &d, sizeof(d))) {
+        const Mat4 m = d.pose();
+        v.pos[0] = m[12]; v.pos[1] = m[13]; v.pos[2] = m[14];
+        v.fwd[0] = m[8]; v.fwd[1] = m[9]; v.fwd[2] = m[10];
+        v.tan_l = d.left_tan(); v.tan_r = d.right_tan(); v.nz = d.near_z(); v.fz = d.far_z();
+    }
+    g_view_ring[g_view_ring_n.fetch_add(1, std::memory_order_relaxed) % 64u] = v;
+}
+
+void dump_views(uintptr_t primary) noexcept {
+    const uint32_t n = std::min<uint32_t>(g_view_ring_n.exchange(0, std::memory_order_relaxed), 64u);
+    void* seen[64]{}; uint32_t ns = 0;
+    Logger::instance().write("[flat3d-sm2] view-diag: %u setups, primary=%p eyes=%p,%p", n,
+                             reinterpret_cast<void*>(primary),
+                             g_eye_views[0].load(std::memory_order_relaxed), g_eye_views[1].load(std::memory_order_relaxed));
+    for (uint32_t i = 0; i < n; ++i) {
+        const ViewSeen& v = g_view_ring[i];
+        bool dup = false;
+        for (uint32_t j = 0; j < ns; ++j) dup = dup || seen[j] == v.ctx;
+        if (dup || ns >= 64) continue;
+        seen[ns++] = v.ctx;
+        Logger::instance().write(
+            "[flat3d-sm2] view-diag   ctx=%p idx=%d owner=%p flags=0x%x pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f,%.2f) tan=(%.3f,%.3f) nf=(%.2f,%.0f)",
+            v.ctx, v.index, reinterpret_cast<void*>(v.owner), v.flags,
+            static_cast<double>(v.pos[0]), static_cast<double>(v.pos[1]), static_cast<double>(v.pos[2]),
+            static_cast<double>(v.fwd[0]), static_cast<double>(v.fwd[1]), static_cast<double>(v.fwd[2]),
+            static_cast<double>(v.tan_l), static_cast<double>(v.tan_r), static_cast<double>(v.nz), static_cast<double>(v.fz));
+    }
+}
+
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
+    if (g_cfg.view_diag && view_ctx) {
+        record_view(view_ctx, view_desc, flags);
+    }
     if (g_running.load(std::memory_order_relaxed) && view_ctx) {
         void* eye0 = g_eye_views[0].load(std::memory_order_relaxed);
         void* eye1 = g_eye_views[1].load(std::memory_order_relaxed);
@@ -299,6 +349,10 @@ void place_eyes() noexcept {
                                      static_cast<unsigned long long>(g_eye_srgb_enqueued.load(std::memory_order_relaxed)),
                                      static_cast<unsigned long long>(g_eye_tone_fixed.load(std::memory_order_relaxed)));
         }
+    }
+    if (g_cfg.view_diag) {
+        static uint32_t vd = 0;
+        if ((++vd % 120u) == 0u) dump_views(primary_view);
     }
     const bool map_camera = cur_pose[13] > kMapCameraMinHeightM && cur_pose[9] < kMapCameraMaxForwardY;
     const bool auto_2d = !g_ever_moved || map_camera;

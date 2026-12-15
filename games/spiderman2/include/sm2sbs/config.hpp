@@ -46,6 +46,7 @@ struct Config {
     bool disable_eye_flares{false};
     bool eye_srgb_overlay{true};
     bool eye_tone_generic_fix{false};
+    bool view_diag{false};
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -177,6 +178,9 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.eye_srgb_overlay = !(val == "false" || val == "0" || val == "no");
         } else if (key == "eye_tone_generic_fix") {
             cfg.eye_tone_generic_fix = !(val == "false" || val == "0" || val == "no");
+        } else if (key == "view_diag") {
+            cfg.view_diag = (val == "true" || val == "1" || val == "yes");
+
 
         }
     }
