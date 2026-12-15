@@ -26,6 +26,7 @@ peer: OrfeasZ/ZHMModSDK | GPL-3.0 (its LICENSE text; GitHub shows NOASSERTION) |
 peer: ShadelessFox/odradek | GPL-3.0 | asset and type viewer for Horizon Forbidden West and Death Stranding 2; reading aid for hook research (#444)
 peer: ahvonenj/ds2-arachnophobia-mod | GPL-3.0 | Death Stranding 2 PC .asi plugin with engine hooks and a camera-distance feature; the closest open camera code for #444 and #445
 peer: cauldronloader/cauldron | GPL-3.0 | Rust mod loader for Decima games with engine types and Steam detection; Death Stranding 2 support unverified
+peer: scubasteve2365/DeathStrandingVR | MIT | https://github.com/scubasteve2365/DeathStrandingVR ; native stereo VR for Death Stranding Director's Cut (Decima, game 1.0.0.4; commit 08a5fbff): both eyes every frame through Decima's own two-rectangle viewport path (`viewport_set_rects`, two views side by side in one target) with a per-view camera hook and per-pass fixes; DS1 signatures do not match DS2.exe (2 of 96), so the method is ported, not the bytes (#446)
 peer: bo3b/3Dmigoto | GPL-3.0 per its LICENSE (GitHub shows NOASSERTION) | the DX11 stereo-fix base under Geo-11; matters while Control stays on the Geo-11 route
 peer: iprjkt/3DMigoto-Linux | GPL-3.0 per its LICENSE (GitHub shows NOASSERTION) | 3DMigoto for Wine, Proton and DXVK; stereo not shown yet
 peer: nautymac/geo-11_SR | MIT per its LICENSE (GitHub shows NOASSERTION) | Geo-11 installer plus a dxgi Present hook that post-processes the side-by-side frame; reference for Control (#43)
@@ -88,6 +89,7 @@ Seen in the 2026-12-06 search:
 | `third_party/threshold-sbs/{LICENSE,stereo.h,gpu.h,gpu.cpp,eyestate.h,eyestate.cpp,window.h,window.cpp}`, `games/spiderman2/`, `games/control/` | `AndrewGaspar/threshold` (`4eb9c5b022dad251869c64a4b90aef1ba4e1ebac`, `src/features/stereo/`) | MIT | Andrew Gaspar |
 | `third_party/ds2-decima/ds2_camera_hooks.cpp`, `third_party/ds2-decima/check_patterns.py` | `ahvonenj/ds2-arachnophobia-mod` (`edc1cf3e41cea4a4864d89af1d4cb5ab5a9b2ecd`, `src/main.cpp` excerpt and `tools/check_patterns.py`) | GPL-3.0 | `ahvonenj` (hook/RTTI helpers derived from `ShadelessFox/death-stranding-2-localizer`, GPL-3.0) |
 | `third_party/ds2-decima/{decima_rtti_sys,pe_pattern_scan}.rs` | `cauldronloader/cauldron` (`2cc6678ce79de009005738c2b66ec4e55d28d1e3`, `crates/libdecima_rtti`, `crates/libdecima_core`, `crates/cauldron/src/mem/offset.rs`) | GPL-3.0 | Pyrrha Wills and Cauldron contributors |
+| `third_party/ds-vr/dsvr_main.cpp` (reference only, not compiled) | `scubasteve2365/DeathStrandingVR` (`08a5fbff55ba3ebf8f110c55d07fccd5aab75a2f`, `mod/src/main.cpp`) | MIT | `scubasteve2365` |
 | `third_party/ds2-decima/odradek_ds2_camera_types.json` | `ShadelessFox/odradek` (`54d0fe2fbd0cbd1966bb89b7e48e48310069d2dd`, `odradek-game-ds2/src/main/resources/types.json` camera subset) | GPL-3.0 | `ShadelessFox` |
 | `third_party/decky-launch/app-launch-options.ts` | `Wurielle/decky-launch-options` (`8a490b49f2e9ca99a756860b369d9e974b3d6b0c`, `src/utils/app-launch-options.ts`) | MIT | `Wurielle` |
 
