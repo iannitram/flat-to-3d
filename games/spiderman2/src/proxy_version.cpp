@@ -123,6 +123,9 @@ BOOL CALLBACK bootstrap_sm2_stereo_cb(PINIT_ONCE, PVOID, PVOID*) noexcept {
         return TRUE;
     }
 
+    // Install synchronous Win32 monitor/window spoofs before the game creates its window or DXGI device.
+    sm2sbs::SbsCompositor::instance().install_early_window_hooks(cfg);
+
     g_module_base = addrs.module_base;
     g_image_size = addrs.image_size;
 

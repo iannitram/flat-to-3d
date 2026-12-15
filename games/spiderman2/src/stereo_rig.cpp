@@ -212,6 +212,9 @@ bool hk_occlusion_query_pool_init(void* pool, int32_t max_queries, void* view_ct
  * third-person/cutscene camera, shifted laterally by `±0.5 * ipd_m` with asymmetric horizontal
  * frustum convergence at `convergence_m`.
  */
+constexpr float kMapCameraMinHeightM = 1500.0f;
+constexpr float kMapCameraMaxForwardY = -0.7f;
+
 void place_eyes() noexcept {
     if (!g_running.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) {
         return;
@@ -234,16 +237,22 @@ void place_eyes() noexcept {
     }
     std::memcpy(g_prev_pose, cur_pose.data(), sizeof(g_prev_pose));
     g_has_prev_pose = true;
-    const bool auto_2d = !g_ever_moved;
+    // The world map (#479) swaps the primary camera to an overview about 3 km up looking
+    // almost straight down (live: y = 2953 m, forward.y = -0.98; gameplay stays under
+    // ~600 m). Stereo adds no depth at that range, and the eyes miss the map's own tint
+    // pass, so show the game's mono view while it is up.
+    const bool map_camera = cur_pose[13] > kMapCameraMinHeightM && cur_pose[9] < kMapCameraMaxForwardY;
+    const bool auto_2d = !g_ever_moved || map_camera;
     SbsCompositor::instance().set_auto_2d(auto_2d);
     if (!g_logged_auto_2d_init || auto_2d != g_last_auto_2d) {
         g_last_auto_2d = auto_2d;
         g_logged_auto_2d_init = true;
         Logger::instance().write(
-            "[flat3d-sm2] auto_2d=%d static_frames=%u ever_moved=%d pos=(%.2f,%.2f,%.2f)",
+            "[flat3d-sm2] auto_2d=%d static_frames=%u ever_moved=%d map_camera=%d pos=(%.2f,%.2f,%.2f)",
             auto_2d ? 1 : 0,
             g_static_pose_frames,
             g_ever_moved ? 1 : 0,
+            map_camera ? 1 : 0,
             static_cast<double>(cur_pose[12]),
             static_cast<double>(cur_pose[13]),
             static_cast<double>(cur_pose[14]));

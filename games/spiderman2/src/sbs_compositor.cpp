@@ -25,7 +25,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace sm2sbs {
 namespace {
@@ -192,6 +194,101 @@ bool g_reacquire_ui = false;
 uint64_t g_reacquire_start_frame = 0;
 ReacquireCand g_reacquire_cands[8]{};
 size_t g_reacquire_count = 0;
+
+std::atomic<bool> g_prev_probe_down{false};
+std::atomic<bool> g_probe_active_a{false};
+bool g_probe_active = false;
+uint64_t g_probe_start_frame = 0;
+uint32_t g_probe_seq = 0;
+ReacquireCand g_probe_cands[16]{};
+size_t g_probe_count = 0;
+
+bool is_rgba8_like_fmt(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_bgra_fmt(DXGI_FORMAT fmt) noexcept {
+    return fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+std::filesystem::path probe_output_dir() noexcept {
+    wchar_t env_buf[1024]{};
+    const DWORD env_len = GetEnvironmentVariableW(L"FLAT3D_SM2_LOG", env_buf, 1024);
+    if (env_len > 0 && env_len < 1024) {
+        std::filesystem::path p(env_buf);
+        if (p.has_parent_path()) {
+            return p.parent_path();
+        }
+    }
+    std::error_code ec;
+    return std::filesystem::current_path(ec);
+}
+
+void write_probe_bmp(
+    const std::filesystem::path& path,
+    const uint8_t* px_base,
+    UINT row_pitch,
+    uint32_t src_w,
+    uint32_t src_h,
+    bool bgra) noexcept {
+    const uint32_t dst_w = (src_w > 2048) ? 960u : 480u;
+    const uint32_t dst_h = 270u;
+    const uint32_t dst_stride = ((dst_w * 3u) + 3u) & ~3u;
+    const uint32_t img_bytes = dst_stride * dst_h;
+    const uint32_t file_bytes = 54u + img_bytes;
+
+    uint8_t hdr[54]{};
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    std::memcpy(hdr + 2, &file_bytes, 4);
+    const uint32_t off_bits = 54u;
+    std::memcpy(hdr + 10, &off_bits, 4);
+    const uint32_t dib_sz = 40u;
+    std::memcpy(hdr + 14, &dib_sz, 4);
+    const int32_t bw = static_cast<int32_t>(dst_w);
+    const int32_t bh = -static_cast<int32_t>(dst_h); // top-down
+    std::memcpy(hdr + 18, &bw, 4);
+    std::memcpy(hdr + 22, &bh, 4);
+    const uint16_t planes = 1;
+    const uint16_t bpp = 24;
+    std::memcpy(hdr + 26, &planes, 2);
+    std::memcpy(hdr + 28, &bpp, 2);
+    std::memcpy(hdr + 34, &img_bytes, 4);
+
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) {
+        return;
+    }
+    std::fwrite(hdr, 1, sizeof(hdr), f);
+    std::vector<uint8_t> line(dst_stride, 0);
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+        const uint32_t sy = (dy * src_h) / dst_h;
+        const uint8_t* srow = px_base + static_cast<size_t>(sy) * row_pitch;
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            const uint32_t sx = (dx * src_w) / dst_w;
+            const uint8_t c0 = srow[sx * 4 + 0];
+            const uint8_t c1 = srow[sx * 4 + 1];
+            const uint8_t c2 = srow[sx * 4 + 2];
+            line[dx * 3 + 0] = bgra ? c0 : c2; // B
+            line[dx * 3 + 1] = c1;             // G
+            line[dx * 3 + 2] = bgra ? c2 : c0; // R
+        }
+        std::fwrite(line.data(), 1, dst_stride, f);
+    }
+    std::fclose(f);
+}
 
 inline void refresh_all_tracked() noexcept {
     const bool ready =
@@ -664,22 +761,371 @@ void copy_region(
 HWND g_hwnd = nullptr;
 WNDPROC g_prev_wndproc = nullptr;
 UINT g_msg_widen = 0;
+std::atomic<bool> g_early_window_spoof{false};
+DWORD g_self_pid = 0;
+thread_local bool t_bypass_window_spoof = false;
+
+struct SpoofBypassGuard {
+    bool prev{false};
+    SpoofBypassGuard() noexcept : prev(t_bypass_window_spoof) { t_bypass_window_spoof = true; }
+    ~SpoofBypassGuard() noexcept { t_bypass_window_spoof = prev; }
+};
+
+using GetMonitorInfoWFn        = BOOL(WINAPI*)(HMONITOR, LPMONITORINFO);
+using GetMonitorInfoAFn        = BOOL(WINAPI*)(HMONITOR, LPMONITORINFO);
+using GetClientRectFn          = BOOL(WINAPI*)(HWND, LPRECT);
+using GetWindowRectFn          = BOOL(WINAPI*)(HWND, LPRECT);
+using GetSystemMetricsFn       = int(WINAPI*)(int);
+using EnumDisplaySettingsWFn   = BOOL(WINAPI*)(LPCWSTR, DWORD, DEVMODEW*);
+using EnumDisplaySettingsExWFn = BOOL(WINAPI*)(LPCWSTR, DWORD, DEVMODEW*, DWORD);
+
+GetMonitorInfoWFn        g_orig_get_monitor_info_w    = nullptr;
+GetMonitorInfoAFn        g_orig_get_monitor_info_a    = nullptr;
+GetClientRectFn          g_orig_get_client_rect       = nullptr;
+GetWindowRectFn          g_orig_get_window_rect       = nullptr;
+GetSystemMetricsFn       g_orig_get_system_metrics    = nullptr;
+EnumDisplaySettingsWFn   g_orig_enum_disp_settings_w  = nullptr;
+EnumDisplaySettingsExWFn g_orig_enum_disp_settings_ex = nullptr;
+
+using CreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using GetDescFn           = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, DXGI_SWAP_CHAIN_DESC*);
+using GetDesc1Fn          = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, DXGI_SWAP_CHAIN_DESC1*);
+using OutputGetDescFn     = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput*, DXGI_OUTPUT_DESC*);
+using OutputGetModeListFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput*, DXGI_FORMAT, UINT, UINT*, DXGI_MODE_DESC*);
+using ResourceGetDescFn   = D3D12_RESOURCE_DESC*(STDMETHODCALLTYPE*)(ID3D12Resource*, D3D12_RESOURCE_DESC*);
+
+CreateSwapChainForHwndFn g_orig_create_swapchain_hwnd = nullptr;
+ResizeBuffersFn          g_orig_resize_buffers        = nullptr;
+GetDescFn                g_orig_get_desc              = nullptr;
+GetDesc1Fn               g_orig_get_desc1             = nullptr;
+OutputGetDescFn          g_orig_output_get_desc       = nullptr;
+OutputGetModeListFn      g_orig_output_get_mode_list  = nullptr;
+ResourceGetDescFn        g_orig_resource_get_desc     = nullptr;
+
+void spoof_monitor_info(LPMONITORINFO lpmi) noexcept {
+    if (!lpmi || t_bypass_window_spoof || !g_early_window_spoof.load(std::memory_order_acquire)) {
+        return;
+    }
+    const LONG mw = lpmi->rcMonitor.right - lpmi->rcMonitor.left;
+    const LONG mh = lpmi->rcMonitor.bottom - lpmi->rcMonitor.top;
+    if (mw == static_cast<LONG>(g_cfg.sbs_width) && mh == static_cast<LONG>(g_cfg.sbs_height)) {
+        lpmi->rcMonitor.right = lpmi->rcMonitor.left + static_cast<LONG>(g_cfg.eye_width);
+        if ((lpmi->rcWork.right - lpmi->rcWork.left) == static_cast<LONG>(g_cfg.sbs_width)) {
+            lpmi->rcWork.right = lpmi->rcWork.left + static_cast<LONG>(g_cfg.eye_width);
+        }
+    }
+}
+
+BOOL WINAPI hk_get_monitor_info_w(HMONITOR mon, LPMONITORINFO lpmi) noexcept {
+    const BOOL ok = g_orig_get_monitor_info_w ? g_orig_get_monitor_info_w(mon, lpmi) : FALSE;
+    if (ok) spoof_monitor_info(lpmi);
+    return ok;
+}
+
+BOOL WINAPI hk_get_monitor_info_a(HMONITOR mon, LPMONITORINFO lpmi) noexcept {
+    const BOOL ok = g_orig_get_monitor_info_a ? g_orig_get_monitor_info_a(mon, lpmi) : FALSE;
+    if (ok) spoof_monitor_info(lpmi);
+    return ok;
+}
+
+void spoof_hwnd_rect(HWND hwnd, LPRECT rc) noexcept {
+    if (!hwnd || !rc || t_bypass_window_spoof || !g_early_window_spoof.load(std::memory_order_acquire)) {
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != g_self_pid) {
+        return;
+    }
+    if ((rc->right - rc->left) == static_cast<LONG>(g_cfg.sbs_width) &&
+        (rc->bottom - rc->top) == static_cast<LONG>(g_cfg.sbs_height)) {
+        rc->right = rc->left + static_cast<LONG>(g_cfg.eye_width);
+    }
+}
+
+BOOL WINAPI hk_get_client_rect(HWND hwnd, LPRECT rc) noexcept {
+    const BOOL ok = g_orig_get_client_rect ? g_orig_get_client_rect(hwnd, rc) : FALSE;
+    if (ok) spoof_hwnd_rect(hwnd, rc);
+    return ok;
+}
+
+BOOL WINAPI hk_get_window_rect(HWND hwnd, LPRECT rc) noexcept {
+    const BOOL ok = g_orig_get_window_rect ? g_orig_get_window_rect(hwnd, rc) : FALSE;
+    if (ok) spoof_hwnd_rect(hwnd, rc);
+    return ok;
+}
+
+int WINAPI hk_get_system_metrics(int nIndex) noexcept {
+    const int val = g_orig_get_system_metrics ? g_orig_get_system_metrics(nIndex) : 0;
+    if (!t_bypass_window_spoof && g_early_window_spoof.load(std::memory_order_acquire) &&
+        (nIndex == SM_CXSCREEN || nIndex == SM_CXVIRTUALSCREEN) &&
+        val == static_cast<int>(g_cfg.sbs_width)) {
+        return static_cast<int>(g_cfg.eye_width);
+    }
+    return val;
+}
+
+// Spider-Man2.exe sizes its menu UI (map, pause pages) from the monitor aspect it logs at
+// startup ("Monitor 0: aspect = 3.55"). That value comes from GetDeviceCaps(HORZSIZE /
+// VERTSIZE), the panel's physical size, not from the mode list or the window, so the
+// 32:9 SBS panel made the game lay out 16:9 menu pages in the centre half of the UI
+// target (#479). Report half the width for the SBS monitor, in pixels and in millimetres.
+using GetDeviceCapsFn = int(WINAPI*)(HDC, int);
+GetDeviceCapsFn g_orig_get_device_caps = nullptr;
+
+int WINAPI hk_get_device_caps(HDC hdc, int index) noexcept {
+    const int val = g_orig_get_device_caps ? g_orig_get_device_caps(hdc, index) : 0;
+    if (t_bypass_window_spoof || !g_early_window_spoof.load(std::memory_order_acquire) ||
+        !g_orig_get_device_caps) {
+        return val;
+    }
+    if (index != HORZRES && index != DESKTOPHORZRES && index != HORZSIZE) {
+        return val;
+    }
+    const int px_w = g_orig_get_device_caps(hdc, HORZRES);
+    const int px_h = g_orig_get_device_caps(hdc, VERTRES);
+    if (px_w != static_cast<int>(g_cfg.sbs_width) || px_h != static_cast<int>(g_cfg.sbs_height)) {
+        return val;
+    }
+    if (index == HORZSIZE) {
+        return static_cast<int>(static_cast<long long>(val) * g_cfg.eye_width / g_cfg.sbs_width);
+    }
+    return val == static_cast<int>(g_cfg.sbs_width) ? static_cast<int>(g_cfg.eye_width) : val;
+}
+
+// Replace one import of `mod` by name. Wine's user32/gdi32 exports do not all take an
+// inline detour (GetSystemMetrics did not), and the game calls these through its IAT.
+bool patch_iat(HMODULE mod, const char* dll, const char* fn, void* hk, void** orig) noexcept {
+    if (!mod) return false;
+    auto* const base = reinterpret_cast<uint8_t*>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+    bool patched = false;
+    for (auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+         imp->Name; ++imp) {
+        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0 ||
+            !imp->OriginalFirstThunk) {
+            continue;
+        }
+        auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++slots) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), fn) != 0) continue;
+            DWORD old = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &old)) {
+                continue;
+            }
+            if (orig && !*orig) {
+                *orig = reinterpret_cast<void*>(slots->u1.Function);
+            }
+            slots->u1.Function = reinterpret_cast<ULONGLONG>(hk);
+            VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), old, &old);
+            patched = true;
+        }
+    }
+    return patched;
+}
+
+void spoof_devmode_w(DEVMODEW* dm) noexcept {
+    if (!dm || t_bypass_window_spoof || !g_early_window_spoof.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (dm->dmPelsWidth == g_cfg.sbs_width && dm->dmPelsHeight == g_cfg.sbs_height) {
+        dm->dmPelsWidth = g_cfg.eye_width;
+    }
+}
+
+BOOL WINAPI hk_enum_disp_settings_w(LPCWSTR lpszDeviceName, DWORD iModeNum, DEVMODEW* lpDevMode) noexcept {
+    const BOOL ok = g_orig_enum_disp_settings_w
+        ? g_orig_enum_disp_settings_w(lpszDeviceName, iModeNum, lpDevMode)
+        : FALSE;
+    if (ok) spoof_devmode_w(lpDevMode);
+    return ok;
+}
+
+BOOL WINAPI hk_enum_disp_settings_ex_w(
+    LPCWSTR lpszDeviceName, DWORD iModeNum, DEVMODEW* lpDevMode, DWORD dwFlags) noexcept {
+    const BOOL ok = g_orig_enum_disp_settings_ex
+        ? g_orig_enum_disp_settings_ex(lpszDeviceName, iModeNum, lpDevMode, dwFlags)
+        : FALSE;
+    if (ok) spoof_devmode_w(lpDevMode);
+    return ok;
+}
+
+HRESULT STDMETHODCALLTYPE hk_output_get_desc(IDXGIOutput* out, DXGI_OUTPUT_DESC* pDesc) noexcept {
+    const HRESULT hr = g_orig_output_get_desc(out, pDesc);
+    if (SUCCEEDED(hr) && !t_bypass_window_spoof && pDesc) {
+        const LONG w = pDesc->DesktopCoordinates.right - pDesc->DesktopCoordinates.left;
+        const LONG h = pDesc->DesktopCoordinates.bottom - pDesc->DesktopCoordinates.top;
+        if (w == static_cast<LONG>(g_cfg.sbs_width) && h == static_cast<LONG>(g_cfg.sbs_height)) {
+            pDesc->DesktopCoordinates.right =
+                pDesc->DesktopCoordinates.left + static_cast<LONG>(g_cfg.eye_width);
+        }
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE hk_output_get_mode_list(
+    IDXGIOutput* out,
+    DXGI_FORMAT fmt,
+    UINT flags,
+    UINT* pNumModes,
+    DXGI_MODE_DESC* pDesc) noexcept {
+    const HRESULT hr = g_orig_output_get_mode_list(out, fmt, flags, pNumModes, pDesc);
+    if (SUCCEEDED(hr) && !t_bypass_window_spoof && pNumModes && pDesc) {
+        for (UINT i = 0; i < *pNumModes; ++i) {
+            if (pDesc[i].Width == g_cfg.sbs_width && pDesc[i].Height == g_cfg.sbs_height) {
+                pDesc[i].Width = g_cfg.eye_width;
+            }
+        }
+    }
+    return hr;
+}
+
+D3D12_RESOURCE_DESC* STDMETHODCALLTYPE hk_resource_get_desc(
+    ID3D12Resource* res,
+    D3D12_RESOURCE_DESC* out) noexcept {
+    D3D12_RESOURCE_DESC* ret = g_orig_resource_get_desc(res, out);
+    if (ret && !t_bypass_window_spoof &&
+        ret->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        ret->Width == g_cfg.sbs_width &&
+        ret->Height == g_cfg.sbs_height) {
+        ret->Width = g_cfg.eye_width;
+    }
+    return ret;
+}
+
+bool hwnd_on_sbs_monitor(HWND hwnd) noexcept {
+    if (!hwnd) return false;
+    SpoofBypassGuard bypass;
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        return false;
+    }
+    const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+    const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    return mon_w >= static_cast<int>(g_cfg.sbs_width) && mon_h >= static_cast<int>(g_cfg.sbs_height);
+}
+
+HRESULT STDMETHODCALLTYPE hk_create_swapchain_hwnd(
+    IDXGIFactory2* factory,
+    IUnknown* pDevice,
+    HWND hWnd,
+    const DXGI_SWAP_CHAIN_DESC1* pDesc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+    IDXGIOutput* pRestrictToOutput,
+    IDXGISwapChain1** ppSwapChain) noexcept {
+    if (!t_bypass_window_spoof && pDesc && hWnd && hwnd_on_sbs_monitor(hWnd) &&
+        (pDesc->Width == g_cfg.eye_width || pDesc->Width == 0) &&
+        (pDesc->Height == g_cfg.eye_height || pDesc->Height == 0)) {
+        DXGI_SWAP_CHAIN_DESC1 widened = *pDesc;
+        widened.Width = g_cfg.sbs_width;
+        widened.Height = g_cfg.sbs_height;
+        Logger::instance().write(
+            "[flat3d-sm2] CreateSwapChainForHwnd: widened %ux%u -> %ux%u",
+            pDesc->Width, pDesc->Height, widened.Width, widened.Height);
+        return g_orig_create_swapchain_hwnd(
+            factory, pDevice, hWnd, &widened, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    }
+    return g_orig_create_swapchain_hwnd(
+        factory, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+}
+
+HRESULT STDMETHODCALLTYPE hk_resize_buffers(
+    IDXGISwapChain* swap,
+    UINT BufferCount,
+    UINT Width,
+    UINT Height,
+    DXGI_FORMAT NewFormat,
+    UINT SwapChainFlags) noexcept {
+    if (!t_bypass_window_spoof && swap &&
+        (Width == g_cfg.eye_width || Width == 0) &&
+        (Height == g_cfg.eye_height || Height == 0)) {
+        DXGI_SWAP_CHAIN_DESC sd{};
+        HRESULT sd_hr = E_FAIL;
+        {
+            SpoofBypassGuard bypass;
+            sd_hr = swap->GetDesc(&sd);
+        }
+        if (SUCCEEDED(sd_hr) && sd.OutputWindow && hwnd_on_sbs_monitor(sd.OutputWindow)) {
+            Logger::instance().write(
+                "[flat3d-sm2] ResizeBuffers: widened %ux%u -> %ux%u",
+                Width, Height, g_cfg.sbs_width, g_cfg.sbs_height);
+            Width = g_cfg.sbs_width;
+            Height = g_cfg.sbs_height;
+        }
+    }
+    return g_orig_resize_buffers(swap, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+}
+
+HRESULT STDMETHODCALLTYPE hk_get_desc(IDXGISwapChain* swap, DXGI_SWAP_CHAIN_DESC* pDesc) noexcept {
+    const HRESULT hr = g_orig_get_desc(swap, pDesc);
+    if (SUCCEEDED(hr) && !t_bypass_window_spoof && pDesc &&
+        pDesc->BufferDesc.Width == g_cfg.sbs_width &&
+        pDesc->BufferDesc.Height == g_cfg.sbs_height) {
+        pDesc->BufferDesc.Width = g_cfg.eye_width;
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE hk_get_desc1(IDXGISwapChain1* swap, DXGI_SWAP_CHAIN_DESC1* pDesc) noexcept {
+    const HRESULT hr = g_orig_get_desc1(swap, pDesc);
+    if (SUCCEEDED(hr) && !t_bypass_window_spoof && pDesc &&
+        pDesc->Width == g_cfg.sbs_width &&
+        pDesc->Height == g_cfg.sbs_height) {
+        pDesc->Width = g_cfg.eye_width;
+    }
+    return hr;
+}
+
+BOOL CALLBACK find_sbs_monitor_cb(HMONITOR mon, HDC, LPRECT, LPARAM out) noexcept {
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi) &&
+        (mi.rcMonitor.right - mi.rcMonitor.left) == static_cast<LONG>(g_cfg.sbs_width) &&
+        (mi.rcMonitor.bottom - mi.rcMonitor.top) == static_cast<LONG>(g_cfg.sbs_height)) {
+        *reinterpret_cast<RECT*>(out) = mi.rcMonitor;
+        return FALSE;
+    }
+    return TRUE;
+}
 
 void ensure_borderless_sbs_window(HWND hwnd) noexcept {
     if (!hwnd) return;
+    SpoofBypassGuard bypass;
     MONITORINFO mi{sizeof(mi)};
     if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
         return;
     }
-    const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-    const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+    int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
     if (mon_w < static_cast<int>(g_cfg.sbs_width) || mon_h < static_cast<int>(g_cfg.sbs_height)) {
-        return; // Monitor is not in 3840x1080 3D mode; do not force oversized window.
+        // The game keeps the display it last ran on (its "Displaying on monitor" setting), so a
+        // run made while the glasses were off puts the next run on the laptop panel. Move the
+        // window to the 3840x1080 SBS monitor when one is connected; otherwise leave it flat.
+        RECT sbs{};
+        EnumDisplayMonitors(nullptr, nullptr, &find_sbs_monitor_cb, reinterpret_cast<LPARAM>(&sbs));
+        if (sbs.right - sbs.left != static_cast<LONG>(g_cfg.sbs_width)) {
+            return;
+        }
+        Logger::instance().write("[flat3d-sm2] window: moving to the SBS monitor at %ld,%ld",
+                                 sbs.left, sbs.top);
+        mi.rcMonitor = sbs;
     }
     RECT cr{};
     GetClientRect(hwnd, &cr);
+    RECT wr{};
     if ((cr.right - cr.left) == static_cast<LONG>(g_cfg.sbs_width) &&
-        (cr.bottom - cr.top) == static_cast<LONG>(g_cfg.sbs_height)) {
+        (cr.bottom - cr.top) == static_cast<LONG>(g_cfg.sbs_height) &&
+        GetWindowRect(hwnd, &wr) &&
+        wr.left == mi.rcMonitor.left && wr.top == mi.rcMonitor.top) {
         return;
     }
     SetWindowPos(
@@ -696,6 +1142,9 @@ LRESULT CALLBACK sbs_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept
     if (g_msg_widen && msg == g_msg_widen) {
         ensure_borderless_sbs_window(hwnd);
         return 0;
+    }
+    if ((msg == WM_DISPLAYCHANGE || msg == WM_EXITSIZEMOVE) && g_msg_widen) {
+        PostMessageW(hwnd, g_msg_widen, 0, 0); // re-widen after a monitor or mode change
     }
     if (msg == WM_SIZE && wp != SIZE_MINIMIZED) {
         const int real_w = LOWORD(lp);
@@ -726,8 +1175,11 @@ void attach_window_spoof(IDXGISwapChain* swap) noexcept {
         return; // Never subclass exclusive fullscreen swapchains (avoids DXGI WM_SIZE loop).
     }
     DXGI_SWAP_CHAIN_DESC sd{};
-    if (FAILED(swap->GetDesc(&sd)) || !sd.OutputWindow) {
-        return;
+    {
+        SpoofBypassGuard bypass;
+        if (FAILED(swap->GetDesc(&sd)) || !sd.OutputWindow) {
+            return;
+        }
     }
     g_hwnd = sd.OutputWindow;
     if (!g_msg_widen) {
@@ -747,7 +1199,8 @@ void STDMETHODCALLTYPE hk_resource_barrier(
     UINT count,
     const D3D12_RESOURCE_BARRIER* barriers) noexcept {
     if (g_active.load(std::memory_order_relaxed) && barriers) {
-        if (g_all_tracked.load(std::memory_order_acquire)) {
+        if (g_all_tracked.load(std::memory_order_acquire) &&
+            !g_probe_active_a.load(std::memory_order_acquire)) {
             ID3D12Resource* const e0 = g_eye_ptr[0].load(std::memory_order_relaxed);
             ID3D12Resource* const e1 = g_eye_ptr[1].load(std::memory_order_relaxed);
             ID3D12Resource* const ui = g_ui_ptr.load(std::memory_order_relaxed);
@@ -770,6 +1223,7 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                 }
             }
         } else if (TryAcquireSRWLockExclusive(&g_gpu_lock)) {
+            SpoofBypassGuard bypass;
             for (UINT i = 0; i < count; ++i) {
                 if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                     const auto& t = barriers[i].Transition;
@@ -779,6 +1233,35 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                             g_eye_state_known[eye] = true;
                             g_eye_state_a[eye].store(t.StateAfter, std::memory_order_relaxed);
                             g_eye_state_known_a[eye].store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    if (g_probe_active &&
+                        t.pResource &&
+                        t.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                        (t.StateAfter & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                         D3D12_RESOURCE_STATE_GENERIC_READ |
+                                         D3D12_RESOURCE_STATE_COPY_SOURCE)) != 0) {
+                        bool known_probe = false;
+                        for (size_t k = 0; k < g_probe_count; ++k) {
+                            if (g_probe_cands[k].res.Get() == t.pResource) {
+                                g_probe_cands[k].state = t.StateAfter;
+                                known_probe = true;
+                                break;
+                            }
+                        }
+                        if (!known_probe && g_probe_count < 16) {
+                            const D3D12_RESOURCE_DESC d = t.pResource->GetDesc();
+                            if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                is_rgba8_like_fmt(d.Format) &&
+                                (d.Width == g_cfg.eye_width || d.Width == g_cfg.sbs_width) &&
+                                d.Height == g_cfg.eye_height) {
+                                g_probe_cands[g_probe_count].res = t.pResource;
+                                g_probe_cands[g_probe_count].state = t.StateAfter;
+                                g_probe_cands[g_probe_count].width = static_cast<uint32_t>(d.Width);
+                                g_probe_cands[g_probe_count].height = static_cast<uint32_t>(d.Height);
+                                g_probe_cands[g_probe_count].fmt = d.Format;
+                                ++g_probe_count;
+                            }
                         }
                     }
                     if (t.pResource &&
@@ -934,6 +1417,32 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                  next_force ? "force-2D" : "auto");
     }
 
+    const bool probe_down = (GetAsyncKeyState(VK_F9) < 0);
+    const bool prev_probe = g_prev_probe_down.exchange(probe_down, std::memory_order_relaxed);
+    bool file_probe = false;
+    static uint32_t g_probe_file_div = 0;
+    if ((++g_probe_file_div % 30u) == 0u) {
+        const std::filesystem::path trig = probe_output_dir() / L"probe.trigger";
+        if (GetFileAttributesW(trig.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(trig.c_str());
+            file_probe = true;
+        }
+    }
+    if ((probe_down && !prev_probe) || file_probe) {
+        AcquireSRWLockExclusive(&g_gpu_lock);
+        g_probe_active = true;
+        g_probe_active_a.store(true, std::memory_order_release);
+        g_probe_start_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
+        g_probe_count = 0;
+        ++g_probe_seq;
+        for (auto& c : g_probe_cands) c.res.Reset();
+        ReleaseSRWLockExclusive(&g_gpu_lock);
+        Logger::instance().write(
+            "[flat3d-sm2] probe #%u triggered (%s)",
+            g_probe_seq,
+            file_probe ? "file" : "F9");
+    }
+
     const bool menu_2d =
         g_force_2d.load(std::memory_order_acquire) ||
         g_auto_2d_mode.load(std::memory_order_acquire);
@@ -977,6 +1486,21 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
             for (size_t k = 0; k < snap_count; ++k) {
                 snap_cands[k] = g_reacquire_cands[k];
             }
+        }
+        bool do_probe_dump = false;
+        uint32_t probe_seq = g_probe_seq;
+        ReacquireCand snap_probe[16]{};
+        size_t snap_probe_count = 0;
+        if (g_probe_active && cur_frame >= g_probe_start_frame + 10) {
+            do_probe_dump = true;
+            snap_probe_count = g_probe_count;
+            for (size_t k = 0; k < snap_probe_count; ++k) {
+                snap_probe[k] = g_probe_cands[k];
+                g_probe_cands[k].res.Reset();
+            }
+            g_probe_count = 0;
+            g_probe_active = false;
+            g_probe_active_a.store(false, std::memory_order_release);
         }
         queue = g_direct_queue;
         dev = g_device;
@@ -1098,8 +1622,137 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                 const UINT bb_idx = swap3->GetCurrentBackBufferIndex();
                 ComPtr<ID3D12Resource> backbuffer;
                 if (g_ring.ready && SUCCEEDED(swap3->GetBuffer(bb_idx, IID_PPV_ARGS(&backbuffer)))) {
+                    SpoofBypassGuard bypass;
                     const D3D12_RESOURCE_DESC bb_desc = backbuffer->GetDesc();
                     const UINT half_w = static_cast<UINT>(bb_desc.Width / 2);
+
+                    if (do_probe_dump) {
+                        ReacquireCand dump_list[16]{};
+                        size_t dump_count = 0;
+                        auto add_dump = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES st) {
+                            if (!res || dump_count >= 16) return;
+                            for (size_t k = 0; k < dump_count; ++k) {
+                                if (dump_list[k].res.Get() == res) return;
+                            }
+                            const D3D12_RESOURCE_DESC d = res->GetDesc();
+                            dump_list[dump_count].res = res;
+                            dump_list[dump_count].state = st;
+                            dump_list[dump_count].width = static_cast<uint32_t>(d.Width);
+                            dump_list[dump_count].height = static_cast<uint32_t>(d.Height);
+                            dump_list[dump_count].fmt = d.Format;
+                            ++dump_count;
+                        };
+                        add_dump(eye0.Get(), st_l);
+                        add_dump(ui_tex.Get(), st_ui);
+                        add_dump(backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT);
+                        for (size_t k = 0; k < snap_probe_count; ++k) {
+                            add_dump(snap_probe[k].res.Get(), snap_probe[k].state);
+                        }
+                        RECT real_cr{}, spoof_cr{};
+                        if (g_hwnd) {
+                            {
+                                SpoofBypassGuard bypass;
+                                GetClientRect(g_hwnd, &real_cr);
+                            }
+                            GetClientRect(g_hwnd, &spoof_cr);
+                        }
+                        Logger::instance().write(
+                            "[flat3d-sm2] probe #%u summary: real_client=%ldx%ld spoof_client=%ldx%ld bb=%llux%u cands=%zu eye0=%p eye1=%p ui=%p mono=%p",
+                            probe_seq,
+                            real_cr.right - real_cr.left,
+                            real_cr.bottom - real_cr.top,
+                            spoof_cr.right - spoof_cr.left,
+                            spoof_cr.bottom - spoof_cr.top,
+                            static_cast<unsigned long long>(bb_desc.Width),
+                            static_cast<unsigned>(bb_desc.Height),
+                            dump_count,
+                            eye0.Get(),
+                            eye1.Get(),
+                            ui_tex.Get(),
+                            mono_tex.Get());
+                        const std::filesystem::path out_dir = probe_output_dir();
+                        for (size_t k = 0; k < dump_count; ++k) {
+                            ID3D12Resource* res = dump_list[k].res.Get();
+                            if (!res) continue;
+                            const char* tag = "";
+                            if (res == eye0.Get()) tag = "[eye0]";
+                            else if (res == eye1.Get()) tag = "[eye1]";
+                            else if (res == ui_tex.Get()) tag = "[ui]";
+                            else if (res == mono_tex.Get()) tag = "[mono]";
+                            else if (res == backbuffer.Get()) tag = "[bb]";
+                            const D3D12_RESOURCE_DESC desc = res->GetDesc();
+                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+                            UINT64 total_bytes = 0;
+                            dev->GetCopyableFootprints(&desc, 0, 1, 0, &fp, nullptr, nullptr, &total_bytes);
+                            if (total_bytes == 0) continue;
+                            D3D12_HEAP_PROPERTIES hp{};
+                            hp.Type = D3D12_HEAP_TYPE_READBACK;
+                            D3D12_RESOURCE_DESC rb_desc{};
+                            rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                            rb_desc.Width = total_bytes;
+                            rb_desc.Height = 1;
+                            rb_desc.DepthOrArraySize = 1;
+                            rb_desc.MipLevels = 1;
+                            rb_desc.SampleDesc.Count = 1;
+                            rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                            ComPtr<ID3D12Resource> rb;
+                            if (FAILED(dev->CreateCommittedResource(
+                                    &hp, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) {
+                                continue;
+                            }
+                            if (auto* cl = g_ring.begin()) {
+                                emit_transition(cl, res, dump_list[k].state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                D3D12_TEXTURE_COPY_LOCATION d{}, s{};
+                                d.pResource = rb.Get();
+                                d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                                d.PlacedFootprint = fp;
+                                s.pResource = res;
+                                s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                                s.SubresourceIndex = 0;
+                                cl->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+                                emit_transition(cl, res, D3D12_RESOURCE_STATE_COPY_SOURCE, dump_list[k].state);
+                                g_ring.submit(queue);
+                                g_ring.wait(g_ring.next_fence);
+                                void* mapped = nullptr;
+                                D3D12_RANGE rng{0, static_cast<SIZE_T>(total_bytes)};
+                                if (SUCCEEDED(rb->Map(0, &rng, &mapped)) && mapped) {
+                                    const auto* px_base = static_cast<const uint8_t*>(mapped) + fp.Offset;
+                                    uint32_t a0 = 0, amid = 0, a255 = 0, nb = 0;
+                                    for (uint32_t y = 0; y < dump_list[k].height; y += 4) {
+                                        const auto* row = px_base + static_cast<size_t>(y) * fp.Footprint.RowPitch;
+                                        for (uint32_t x = 0; x < dump_list[k].width; x += 4) {
+                                            const uint8_t r = row[x * 4 + 0];
+                                            const uint8_t g = row[x * 4 + 1];
+                                            const uint8_t b = row[x * 4 + 2];
+                                            const uint8_t a = row[x * 4 + 3];
+                                            if (a == 0) ++a0;
+                                            else if (a == 255) ++a255;
+                                            else ++amid;
+                                            if (r || g || b) ++nb;
+                                        }
+                                    }
+                                    char fname[96]{};
+                                    std::snprintf(
+                                        fname, sizeof(fname), "probe_%u_%zu_%ux%u.bmp",
+                                        probe_seq, k, dump_list[k].width, dump_list[k].height);
+                                    const std::filesystem::path bmp_path = out_dir / fname;
+                                    write_probe_bmp(
+                                        bmp_path, px_base, fp.Footprint.RowPitch,
+                                        dump_list[k].width, dump_list[k].height,
+                                        is_bgra_fmt(dump_list[k].fmt));
+                                    D3D12_RANGE written{0, 0};
+                                    rb->Unmap(0, &written);
+                                    Logger::instance().write(
+                                        "[flat3d-sm2] probe #%u cand[%zu]: res=%p %ux%u fmt=%u state=0x%x %s a0=%u amid=%u a255=%u nb=%u bmp=%s",
+                                        probe_seq, k, res, dump_list[k].width, dump_list[k].height,
+                                        static_cast<unsigned>(dump_list[k].fmt),
+                                        static_cast<unsigned>(dump_list[k].state), tag,
+                                        a0, amid, a255, nb, fname);
+                                }
+                            }
+                        }
+                    }
 
                     if (menu_2d && mono_tex && bb_desc.Width >= 2 * half_w && half_w > 0 && bb_desc.Height > 0) {
                         const D3D12_RESOURCE_DESC m_desc = mono_tex->GetDesc();
@@ -1353,6 +2006,48 @@ SbsCompositor& SbsCompositor::instance() noexcept {
     return comp;
 }
 
+void SbsCompositor::install_early_window_hooks(const Config& cfg) noexcept {
+    g_cfg = cfg;
+    g_self_pid = GetCurrentProcessId();
+    if (g_early_window_spoof.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) {
+        user32 = LoadLibraryW(L"user32.dll");
+    }
+    if (!user32) {
+        Logger::instance().write("[flat3d-sm2] early window spoof: user32.dll not found");
+        return;
+    }
+    auto hook_u32 = [&](const char* name, void* hk, void** orig) {
+        if (void* p = reinterpret_cast<void*>(GetProcAddress(user32, name))) {
+            return detour::install_inline(p, hk, orig);
+        }
+        return false;
+    };
+    const bool ok_miw = hook_u32("GetMonitorInfoW", reinterpret_cast<void*>(&hk_get_monitor_info_w), reinterpret_cast<void**>(&g_orig_get_monitor_info_w));
+    const bool ok_mia = hook_u32("GetMonitorInfoA", reinterpret_cast<void*>(&hk_get_monitor_info_a), reinterpret_cast<void**>(&g_orig_get_monitor_info_a));
+    const bool ok_gcr = hook_u32("GetClientRect", reinterpret_cast<void*>(&hk_get_client_rect), reinterpret_cast<void**>(&g_orig_get_client_rect));
+    const bool ok_gwr = hook_u32("GetWindowRect", reinterpret_cast<void*>(&hk_get_window_rect), reinterpret_cast<void**>(&g_orig_get_window_rect));
+    const bool ok_gsm = hook_u32("GetSystemMetrics", reinterpret_cast<void*>(&hk_get_system_metrics), reinterpret_cast<void**>(&g_orig_get_system_metrics));
+    const bool ok_edw = hook_u32("EnumDisplaySettingsW", reinterpret_cast<void*>(&hk_enum_disp_settings_w), reinterpret_cast<void**>(&g_orig_enum_disp_settings_w));
+    const bool ok_ede = hook_u32("EnumDisplaySettingsExW", reinterpret_cast<void*>(&hk_enum_disp_settings_ex_w), reinterpret_cast<void**>(&g_orig_enum_disp_settings_ex));
+    // The game's own import table: GetSystemMetrics (no inline detour under Wine) and
+    // GetDeviceCaps (physical panel size, the source of the menu UI aspect).
+    HMODULE game = GetModuleHandleW(nullptr);
+    const bool iat_gsm = patch_iat(game, "USER32.dll", "GetSystemMetrics",
+                                   reinterpret_cast<void*>(&hk_get_system_metrics),
+                                   reinterpret_cast<void**>(&g_orig_get_system_metrics));
+    const bool iat_gdc = patch_iat(game, "GDI32.dll", "GetDeviceCaps",
+                                   reinterpret_cast<void*>(&hk_get_device_caps),
+                                   reinterpret_cast<void**>(&g_orig_get_device_caps));
+    Logger::instance().write(
+        "[flat3d-sm2] early window spoof hooks: monW=%d monA=%d client=%d win=%d metrics=%d edsW=%d edsExW=%d iat_metrics=%d iat_devcaps=%d",
+        ok_miw ? 1 : 0, ok_mia ? 1 : 0, ok_gcr ? 1 : 0, ok_gwr ? 1 : 0,
+        ok_gsm ? 1 : 0, ok_edw ? 1 : 0, ok_ede ? 1 : 0, iat_gsm ? 1 : 0, iat_gdc ? 1 : 0);
+}
+
 bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_image_size) noexcept {
     if (g_active.load(std::memory_order_acquire)) {
         return true;
@@ -1360,6 +2055,7 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
     g_cfg = cfg;
     g_game_base = game_base;
     g_game_size = game_image_size;
+    SpoofBypassGuard bypass;
 
     ComPtr<IDXGIFactory4> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -1441,6 +2137,39 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
         detour::hook_vtable_slot(probe_q.Get(), 10, reinterpret_cast<void*>(&hk_execute_command_lists)));
     g_orig_present = reinterpret_cast<PresentFn>(
         detour::hook_vtable_slot(probe_swap.Get(), 8, reinterpret_cast<void*>(&hk_present)));
+    g_orig_get_desc = reinterpret_cast<GetDescFn>(
+        detour::hook_vtable_slot(probe_swap.Get(), 12, reinterpret_cast<void*>(&hk_get_desc)));
+    g_orig_resize_buffers = reinterpret_cast<ResizeBuffersFn>(
+        detour::hook_vtable_slot(probe_swap.Get(), 13, reinterpret_cast<void*>(&hk_resize_buffers)));
+    g_orig_get_desc1 = reinterpret_cast<GetDesc1Fn>(
+        detour::hook_vtable_slot(probe_swap.Get(), 18, reinterpret_cast<void*>(&hk_get_desc1)));
+    g_orig_create_swapchain_hwnd = reinterpret_cast<CreateSwapChainForHwndFn>(
+        detour::hook_vtable_slot(factory.Get(), 15, reinterpret_cast<void*>(&hk_create_swapchain_hwnd)));
+
+    ComPtr<IDXGIAdapter> probe_adapter;
+    ComPtr<IDXGIOutput> probe_output;
+    if (SUCCEEDED(factory->EnumAdapters(0, &probe_adapter)) &&
+        SUCCEEDED(probe_adapter->EnumOutputs(0, &probe_output))) {
+        g_orig_output_get_desc = reinterpret_cast<OutputGetDescFn>(
+            detour::hook_vtable_slot(probe_output.Get(), 7, reinterpret_cast<void*>(&hk_output_get_desc)));
+        g_orig_output_get_mode_list = reinterpret_cast<OutputGetModeListFn>(
+            detour::hook_vtable_slot(probe_output.Get(), 8, reinterpret_cast<void*>(&hk_output_get_mode_list)));
+        Logger::instance().write(
+            "[flat3d-sm2] IDXGIOutput hooks: get_desc=%d mode_list=%d",
+            g_orig_output_get_desc ? 1 : 0,
+            g_orig_output_get_mode_list ? 1 : 0);
+    } else {
+        Logger::instance().write("[flat3d-sm2] IDXGIOutput hooks: skipped");
+    }
+
+    ComPtr<ID3D12Resource> probe_bb;
+    if (SUCCEEDED(probe_swap->GetBuffer(0, IID_PPV_ARGS(&probe_bb)))) {
+        g_orig_resource_get_desc = reinterpret_cast<ResourceGetDescFn>(
+            detour::hook_vtable_slot(probe_bb.Get(), 10, reinterpret_cast<void*>(&hk_resource_get_desc)));
+        Logger::instance().write(
+            "[flat3d-sm2] ID3D12Resource::GetDesc hook: %s",
+            g_orig_resource_get_desc ? "installed" : "failed");
+    }
 
     probe_swap.Reset();
     if (dummy_hwnd) {
