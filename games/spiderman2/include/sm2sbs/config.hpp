@@ -42,7 +42,8 @@ struct Config {
     bool ray_tracing_eyes{false};
     bool halton_taa{false};
     bool suppress_eye_bloom{true};
-    bool eye_occlusion{false};
+    bool eye_occlusion{true};
+    bool disable_eye_flares{false};
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -166,6 +167,10 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.halton_taa = !(val == "false" || val == "0" || val == "no");
         } else if (key == "suppress_eye_bloom") {
             cfg.suppress_eye_bloom = !(val == "false" || val == "0" || val == "no");
+        } else if (key == "eye_occlusion") {
+            cfg.eye_occlusion = !(val == "false" || val == "0" || val == "no");
+        } else if (key == "disable_eye_flares") {
+            cfg.disable_eye_flares = (val == "true" || val == "1" || val == "yes");
         }
     }
     return cfg;

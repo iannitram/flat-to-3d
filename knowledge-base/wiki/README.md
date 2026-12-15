@@ -7,6 +7,7 @@ Index of verified root causes, GPU debugging playbooks, and stereo-rendering fix
 | Entry | Summary | Key Tags |
 |---|---|---|
 | [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md) | Isolating `1920x1080` Coherent Gameface UI & mono video render targets via `ResourceBarrier` + alpha-blending UI at `0 px` disparity over both 3D eyes | `insomniac-engine`, `directx-12`, `vkd3d-proton`, `coherent-gameface`, `resource-barrier-ui-probe`, `premultiplied-alpha-sbs-blend` |
+| [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md) | Raising the `kind = 2` occlusion query pool cap from `256` to `4096` across both initial creation and graphics/RT rebuilds, plus `DXGI_PRESENT_TEST` guarding | `insomniac-engine`, `directx-12`, `vkd3d-proton`, `occlusion-query-pool-cap-hook`, `reinit-pool-pointer-match`, `dxgi-present-test-guard` |
 
 ---
 
@@ -17,6 +18,8 @@ Index of verified root causes, GPU debugging playbooks, and stereo-rendering fix
 - **Menu halves swapped (`[RIGHT | LEFT]`) or clipped**: [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md)
 - **Nearby buildings/characters dedrawing out to skybox at select camera angles**: [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md#related-pitfalls--guardrails)
 - **Flat-vs-SBS frame flickering under `vkd3d-proton`**: [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md#related-pitfalls--guardrails)
+- **World light flares / coronas bleeding through geometry or blinking (especially after toggling graphics settings)**: [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md)
+- **Skybox / hair NaN corruption on `kind = 1` offscreen views or inflated `Present()` FPS from `DXGI_PRESENT_TEST`**: [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md#related-pitfalls--guardrails)
 
 ## Quick Lookup by Engine / API
 
@@ -25,3 +28,4 @@ Index of verified root causes, GPU debugging playbooks, and stereo-rendering fix
 ## Quick Lookup by Fix Pattern
 
 - **`resource-barrier-ui-probe` + `premultiplied-alpha-sbs-blend` + `fullscreen-triangle-pso`**: [DX12 Offscreen-Eye + Coherent UI Alpha Compositing](dx12-offscreen-eye-ui-compositing.md)
+- **`occlusion-query-pool-cap-hook` + `reinit-pool-pointer-match` + `dxgi-present-test-guard`**: [Offscreen Stereo Eye Flare Occlusion & Query Pool Re-init](dx12-offscreen-eye-flare-occlusion.md)

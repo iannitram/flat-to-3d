@@ -45,10 +45,13 @@ using DisplaySetupFn          = void (*)(void* view_ctx, void* arg1, void* view_
 using OcclusionQueryPoolInitFn = bool (*)(void* pool, int32_t max_queries, void* view_ctx);
 
 // Struct offsets inside Spider-Man 2's 0x1dbb0-byte ViewContext allocation.
-constexpr uintptr_t kViewRetireFlagsOffset  = 0x1dae4;
-constexpr uintptr_t kViewProfileFlagsOffset = 0x1daec;
-constexpr uintptr_t kViewTextureSlotOffset  = 0x1e28;
-constexpr LONG kProfileActiveExposureFlags  = 0x480;
+constexpr uintptr_t kViewOccPoolOffset       = 0x1c78;
+constexpr int32_t   kMinEyeOcclusionQueries  = 4096;
+constexpr uintptr_t kViewRetireFlagsOffset   = 0x1dae4;
+constexpr uintptr_t kViewProfileFlagsOffset  = 0x1daec;
+constexpr uintptr_t kViewTextureSlotOffset   = 0x1e28;
+constexpr uint32_t  kDisplayFlagWorldFlares  = 0x08u;
+constexpr LONG kProfileActiveExposureFlags   = 0x480;
 
 Config g_cfg{};
 rva::ResolvedAddresses g_addrs{};
@@ -155,30 +158,48 @@ bool hk_render_alloc_ring_create(void* alloc_global) noexcept {
 
 /**
  * @brief Per-eye `display_setup` (`0x2d016d0`) hook zeroing mono-lens bloom, dirt, and flare
- *        fields on our two off-screen stereo views (`HEROVR` v0.0.83 `view_gates.hpp`).
+ *        fields on our two off-screen stereo views (`HEROVR` v0.0.83 `view_gates.hpp`),
+ *        and optionally gating world flares per eye.
  */
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
-    if (g_running.load(std::memory_order_relaxed) && g_cfg.suppress_eye_bloom && view_desc) {
-        if (view_ctx == g_eye_views[0].load(std::memory_order_relaxed) ||
-            view_ctx == g_eye_views[1].load(std::memory_order_relaxed)) {
-            bloom_gates::suppress_mono_lens_fx(view_desc, sizeof(Descriptor));
+    if (g_running.load(std::memory_order_relaxed) && view_ctx) {
+        void* eye0 = g_eye_views[0].load(std::memory_order_relaxed);
+        void* eye1 = g_eye_views[1].load(std::memory_order_relaxed);
+        if (view_ctx == eye0 || view_ctx == eye1) {
+            if (g_cfg.suppress_eye_bloom && view_desc) {
+                bloom_gates::suppress_mono_lens_fx(view_desc, sizeof(Descriptor));
+            }
+            if (g_cfg.disable_eye_flares) {
+                flags &= ~kDisplayFlagWorldFlares;
+            }
         }
     }
     g_orig_display_setup(view_ctx, arg1, view_desc, flags, arg4);
 }
 
 /**
- * @brief Raises the `kind == 2` off-screen view occlusion-query pool cap (`0x100` -> `2048`)
- *        when creating our stereo eye views so dense city light/flare queries don't overflow.
+ * @brief Raises the `kind == 2` off-screen view occlusion-query pool cap (`0x100` -> `4096`)
+ *        both during initial eye view creation and whenever settings/RT rebuilds re-initialize
+ *        our stereo eye views so dense city light/flare queries don't overflow.
  */
 bool hk_occlusion_query_pool_init(void* pool, int32_t max_queries, void* view_ctx) noexcept {
-    if (g_creating_eye_view && max_queries > 0 && max_queries < 2048) {
+    void* eye0 = g_eye_views[0].load(std::memory_order_acquire);
+    void* eye1 = g_eye_views[1].load(std::memory_order_acquire);
+    const auto pool_addr = reinterpret_cast<uintptr_t>(pool);
+    const bool matches_existing_eye =
+        (view_ctx != nullptr && (view_ctx == eye0 || view_ctx == eye1)) ||
+        (eye0 != nullptr && pool_addr == reinterpret_cast<uintptr_t>(eye0) + kViewOccPoolOffset) ||
+        (eye1 != nullptr && pool_addr == reinterpret_cast<uintptr_t>(eye1) + kViewOccPoolOffset);
+    const bool is_eye = g_creating_eye_view || matches_existing_eye;
+
+    if (is_eye && max_queries > 0 && max_queries < kMinEyeOcclusionQueries) {
         Logger::instance().write(
-            "[flat3d-sm2] occlusion_query_pool_init: raised eye query cap %d -> %d (view=%p)",
+            "[flat3d-sm2] occlusion_query_pool_init: raised eye query cap %d -> %d (view=%p reinit=%d)",
             max_queries,
-            2048,
-            view_ctx);
-        return g_orig_occ_query_pool_init(pool, 2048, view_ctx);
+            kMinEyeOcclusionQueries,
+            view_ctx,
+            matches_existing_eye ? 1 : 0);
+        return g_orig_occ_query_pool_init(pool, kMinEyeOcclusionQueries, view_ctx);
     }
     return g_orig_occ_query_pool_init(pool, max_queries, view_ctx);
 }
