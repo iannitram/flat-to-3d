@@ -48,6 +48,7 @@ struct Config {
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
     bool rest_main_view{false};
+    bool compositor_fxaa{true};
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -183,6 +184,8 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.view_diag = (val == "true" || val == "1" || val == "yes");
         } else if (key == "rest_main_view") {
             cfg.rest_main_view = (val == "true" || val == "1" || val == "yes");
+        } else if (key == "compositor_fxaa") {
+            cfg.compositor_fxaa = !(val == "false" || val == "0" || val == "no");
 
 
         }

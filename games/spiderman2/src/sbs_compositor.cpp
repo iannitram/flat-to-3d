@@ -366,6 +366,7 @@ struct UiBlendPass {
             "}\n"
             "Texture2D<float4> eye_tex : register(t0);\n"
             "Texture2D<float4> ui_tex  : register(t1);\n"
+            "cbuffer BlendFlags : register(b0) { uint use_fxaa; };\n"
             "SamplerState samp_lin : register(s0);\n"
             "SamplerState samp_pt  : register(s1);\n"
             "float fxaa_luma(float3 rgb) { return dot(rgb, float3(0.299, 0.587, 0.114)); }\n"
@@ -473,7 +474,8 @@ struct UiBlendPass {
             "float4 ps_main(VSOut i) : SV_Target {\n"
             "    uint w = 1, h = 1;\n"
             "    eye_tex.GetDimensions(w, h);\n"
-            "    float3 aa_rgb = fxaa311(i.uv, float2(1.0 / max(w, 1u), 1.0 / max(h, 1u)));\n"
+            "    float3 aa_rgb = use_fxaa != 0 ? fxaa311(i.uv, float2(1.0 / max(w, 1u), 1.0 / max(h, 1u)))\n"
+            "                                  : eye_tex.SampleLevel(samp_pt, i.uv, 0).rgb;\n"
             "    float4 u = ui_tex.SampleLevel(samp_pt, i.uv, 0);\n"
             "    return float4(aa_rgb * (1.0 - u.a) + u.rgb, 1.0);\n"
             "}\n";
@@ -504,11 +506,15 @@ struct UiBlendPass {
         range.BaseShaderRegister = 0;
         range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER param{};
-        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        param.DescriptorTable.NumDescriptorRanges = 1;
-        param.DescriptorTable.pDescriptorRanges = &range;
-        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable.NumDescriptorRanges = 1;
+        params[0].DescriptorTable.pDescriptorRanges = &range;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants.ShaderRegister = 0;
+        params[1].Constants.Num32BitValues = 1;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_STATIC_SAMPLER_DESC samps[2]{};
         samps[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -525,8 +531,8 @@ struct UiBlendPass {
         samps[1].ShaderRegister = 1;
 
         D3D12_ROOT_SIGNATURE_DESC rsd{};
-        rsd.NumParameters = 1;
-        rsd.pParameters = &param;
+        rsd.NumParameters = 2;
+        rsd.pParameters = params;
         rsd.NumStaticSamplers = 2;
         rsd.pStaticSamplers = samps;
         rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
@@ -1881,6 +1887,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                 cl->SetPipelineState(g_ui_blend.pso.Get());
                                 cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                                 cl->OMSetRenderTargets(1, &rtv_cpu, FALSE, nullptr);
+                                cl->SetGraphicsRoot32BitConstant(1, g_cfg.compositor_fxaa ? 1u : 0u, 0);
 
                                 const D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu =
                                     g_ui_blend.srv_heap->GetGPUDescriptorHandleForHeapStart();
