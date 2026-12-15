@@ -40,6 +40,13 @@ constexpr std::size_t kAbsJmpBytes = 14;
 constexpr const char* kSigStreamingManagerStore =
     "48 89 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 D2 41 B8 F8 0A 00 00 48 8B C8 48 8B D8 E8";
 
+// `CameraState::SetFromViewFrustumInfo(CameraState* dst, const ViewFrustumInfo* src)`
+// Unique `.text` pattern (`count == 1` required by Ruling 52); first 16 bytes have zero
+// RIP-relative operands (`mov [rsp+18h], rbx; push rsi; push rdi; push r14; sub rsp, 0F0h`).
+constexpr const char* kSigCameraStateSetFromFrustum =
+    "48 89 5C 24 18 56 57 41 56 48 81 EC F0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 E0 00 00 00 C5 FC 10 02";
+constexpr std::size_t kCameraStatePrologueCopyBytes = 16;
+
 std::uintptr_t g_module_base = 0;
 std::uintptr_t g_module_end = 0;
 
@@ -218,6 +225,73 @@ void* StreamingManagerCtorHook(void* manager) {
     return result;
 }
 
+using CameraStateSetFromFrustumFn = bool (*)(decima::CameraState*, const decima::ViewFrustumInfo*);
+CameraStateSetFromFrustumFn g_orig_camera_state_set_from_frustum = nullptr;
+std::atomic<std::uint64_t> g_frustum_calls{0};
+std::atomic<std::uint64_t> g_frustum_shifts{0};
+
+bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewFrustumInfo* src) {
+    if (dst == nullptr || src == nullptr) {
+        return g_orig_camera_state_set_from_frustum(dst, src);
+    }
+
+    const std::uint64_t call_n = g_frustum_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call_n <= 8) {
+        Log("frustum-probe[%llu]: mode=%u near=%.4f far=%.1f L=%.4f R=%.4f T=%.4f B=%.4f",
+            static_cast<unsigned long long>(call_n),
+            static_cast<unsigned>(src->projection_mode),
+            src->near_plane,
+            src->far_plane,
+            src->left,
+            src->right,
+            src->top,
+            src->bottom);
+    }
+
+    const bool is_main_perspective =
+        static_cast<std::int32_t>(src->projection_mode) == 0 &&
+        src->near_plane > 0.0f &&
+        src->near_plane < 5.0f &&
+        src->far_plane > 50.0f &&
+        (src->right - src->left) > 0.01f;
+
+    auto& rig = GlobalRig();
+    if (is_main_perspective && rig.Mode() != stereo::DebugViewMode::FlatCenter) {
+        const stereo::Eye eye = ActiveRenderEye();
+        const float sign = rig.EyeSign(eye);
+        const stereo::StereoParams& params = rig.Params();
+
+        decima::ViewFrustumInfo shifted = *src;
+        const double half_ipd = 0.5 * static_cast<double>(params.ipd_metres()) * static_cast<double>(sign);
+        const auto& right_vec = shifted.world_transform.orientation.col0;
+        shifted.world_transform.position.x += static_cast<double>(right_vec.x) * half_ipd;
+        shifted.world_transform.position.y += static_cast<double>(right_vec.y) * half_ipd;
+        shifted.world_transform.position.z += static_cast<double>(right_vec.z) * half_ipd;
+
+        const float frustum_shift =
+            -static_cast<float>(half_ipd) * (shifted.near_plane / params.convergence_m);
+        shifted.left += frustum_shift;
+        shifted.right += frustum_shift;
+
+        const std::uint64_t shift_n = g_frustum_shifts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (shift_n == 1 || (shift_n % 12000ULL) == 0ULL) {
+            Log("camera-shift: shift_n=%llu mode=%s eye=%s dpos=(%.4f, %.4f, %.4f) fshift=%.5f near=%.3f far=%.1f",
+                static_cast<unsigned long long>(shift_n),
+                stereo::DebugViewModeName(rig.Mode()),
+                eye == stereo::Eye::Left ? "L" : "R",
+                shifted.world_transform.position.x - src->world_transform.position.x,
+                shifted.world_transform.position.y - src->world_transform.position.y,
+                shifted.world_transform.position.z - src->world_transform.position.z,
+                frustum_shift,
+                shifted.near_plane,
+                shifted.far_plane);
+        }
+        return g_orig_camera_state_set_from_frustum(dst, &shifted);
+    }
+
+    return g_orig_camera_state_set_from_frustum(dst, src);
+}
+
 bool InstallPrologueTrampoline(std::uintptr_t target_fn,
                                const std::uint8_t* expected_prefix,
                                std::size_t copy_len,
@@ -323,26 +397,57 @@ bool InstallDecimaCameraHooks() {
         static_cast<unsigned long long>(singleton_slot - g_module_base));
 
     void* existing_manager = *reinterpret_cast<void* const*>(singleton_slot);
+    bool streaming_ok = false;
     if (existing_manager != nullptr) {
         Log("streaming: gStreamingManager already constructed (%p); registering directly",
             existing_manager);
-        return RegisterStreamingListener(existing_manager, "existing gStreamingManager");
+        streaming_ok = RegisterStreamingListener(existing_manager, "existing gStreamingManager");
+    } else {
+        static constexpr std::uint8_t kExpectedPrologue[kCtorPrologueCopyBytes] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08,  // mov [rsp+08h], rbx
+            0x48, 0x89, 0x6C, 0x24, 0x10,  // mov [rsp+10h], rbp
+            0x48, 0x89, 0x74, 0x24, 0x18,  // mov [rsp+18h], rsi
+            0x48, 0x89, 0x7C, 0x24, 0x20,  // mov [rsp+20h], rdi
+        };
+        if (!InstallPrologueTrampoline(ctor_match.address, kExpectedPrologue, kCtorPrologueCopyBytes,
+                                       reinterpret_cast<void*>(&StreamingManagerCtorHook),
+                                       reinterpret_cast<void**>(&g_orig_streaming_ctor))) {
+            Log("streaming: failed to install StreamingManager ctor trampoline; aborting to flat");
+            return false;
+        }
+        Log("streaming: installed StreamingManager ctor hook cleanly");
+        streaming_ok = true;
     }
 
-    static constexpr std::uint8_t kExpectedPrologue[kCtorPrologueCopyBytes] = {
-        0x48, 0x89, 0x5C, 0x24, 0x08,  // mov [rsp+08h], rbx
-        0x48, 0x89, 0x6C, 0x24, 0x10,  // mov [rsp+10h], rbp
-        0x48, 0x89, 0x74, 0x24, 0x18,  // mov [rsp+18h], rsi
-        0x48, 0x89, 0x7C, 0x24, 0x20,  // mov [rsp+20h], rdi
-    };
-    if (!InstallPrologueTrampoline(ctor_match.address, kExpectedPrologue, kCtorPrologueCopyBytes,
-                                   reinterpret_cast<void*>(&StreamingManagerCtorHook),
-                                   reinterpret_cast<void**>(&g_orig_streaming_ctor))) {
-        Log("streaming: failed to install StreamingManager ctor trampoline; aborting to flat");
-        return false;
+    if (streaming_ok) {
+        const pattern::UniqueMatch cam_match =
+            pattern::FindUniqueInSpan(*text_span, kSigCameraStateSetFromFrustum);
+        if (!cam_match.ok()) {
+            Log("ruling-52: CameraState::SetFromViewFrustumInfo signature matched %zu time(s) (expected 1, status=%u); camera shift disabled",
+                cam_match.match_count, static_cast<unsigned>(cam_match.status));
+        } else {
+            Log("ruling-52: CameraState::SetFromViewFrustumInfo unique match (1) at DS2.exe+0x%llX",
+                static_cast<unsigned long long>(cam_match.rva));
+            static constexpr std::uint8_t kExpectedCameraPrologue[kCameraStatePrologueCopyBytes] = {
+                0x48, 0x89, 0x5C, 0x24, 0x18,  // mov [rsp+18h], rbx
+                0x56,                          // push rsi
+                0x57,                          // push rdi
+                0x41, 0x56,                    // push r14
+                0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00,  // sub rsp, 0F0h
+            };
+            if (InstallPrologueTrampoline(
+                    cam_match.address,
+                    kExpectedCameraPrologue,
+                    kCameraStatePrologueCopyBytes,
+                    reinterpret_cast<void*>(&CameraStateSetFromFrustumHook),
+                    reinterpret_cast<void**>(&g_orig_camera_state_set_from_frustum))) {
+                Log("camera: installed CameraState::SetFromViewFrustumInfo hook cleanly");
+            } else {
+                Log("camera: failed to install CameraState::SetFromViewFrustumInfo trampoline; camera shift disabled");
+            }
+        }
     }
-    Log("streaming: installed StreamingManager ctor hook cleanly");
-    return true;
+    return streaming_ok;
 }
 
 }  // namespace ds2sbs

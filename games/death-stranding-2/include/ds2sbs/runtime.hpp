@@ -34,4 +34,10 @@ void PollStereoHotkeys();
 /// Applies the active stereo shift to a live `decima::CameraState` instance.
 void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye);
 
+/// Returns the active eye (`Left` or `Right`) currently being rendered for AER submission.
+[[nodiscard]] stereo::Eye ActiveRenderEye() noexcept;
+
+/// Updates the active eye (`Left` or `Right`) for the next rendered frame.
+void SetActiveRenderEye(stereo::Eye eye) noexcept;
+
 }  // namespace ds2sbs
