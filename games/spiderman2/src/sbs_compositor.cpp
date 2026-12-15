@@ -1121,8 +1121,11 @@ void ensure_borderless_sbs_window(HWND hwnd) noexcept {
     }
     RECT cr{};
     GetClientRect(hwnd, &cr);
+    RECT wr{};
     if ((cr.right - cr.left) == static_cast<LONG>(g_cfg.sbs_width) &&
-        (cr.bottom - cr.top) == static_cast<LONG>(g_cfg.sbs_height)) {
+        (cr.bottom - cr.top) == static_cast<LONG>(g_cfg.sbs_height) &&
+        GetWindowRect(hwnd, &wr) &&
+        wr.left == mi.rcMonitor.left && wr.top == mi.rcMonitor.top) {
         return;
     }
     SetWindowPos(
