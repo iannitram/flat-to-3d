@@ -81,6 +81,8 @@ using EnqueueCmdFn = void (*)(void* bucket, uint32_t cmd, uint64_t order, void* 
 using ToneFn       = uint64_t (*)(void*, void*, void*, void* view, void*, uint64_t generic_view);
 constexpr uintptr_t kEnqueueCmdRva = 0x2c77810;
 constexpr uintptr_t kToneRva       = 0x2c32a70;
+// #488 diagnostic: SubmitScene's ColorVolumes (render cmd 0x79) setup, (view_ctx, volumes, settings, flags).
+constexpr uintptr_t kColorVolumesRva = 0x2e02ee0;
 constexpr uintptr_t kViewOwnerOff  = 0x1dc8;
 constexpr uintptr_t kViewIndexOff  = 0xf94;
 constexpr uintptr_t kSrgbBucketOff = 0x1850;
@@ -225,6 +227,36 @@ void dump_views(uintptr_t primary) noexcept {
     }
 }
 
+using ColorVolumesFn = void (*)(void* view_ctx, void* volumes, void* settings, uint32_t flags);
+ColorVolumesFn g_orig_color_volumes = nullptr;
+struct CvSeen { void* ctx; void* volumes; uint32_t flags; uint32_t n; };
+CvSeen g_cv_seen[16]{};
+std::atomic<uint32_t> g_cv_calls{0};
+
+void hk_color_volumes(void* view_ctx, void* volumes, void* settings, uint32_t flags) noexcept {
+    g_cv_calls.fetch_add(1, std::memory_order_relaxed);
+    for (auto& c : g_cv_seen) {
+        if (c.ctx == view_ctx || c.ctx == nullptr) {
+            c.ctx = view_ctx; c.volumes = volumes; c.flags = flags; ++c.n;
+            break;
+        }
+    }
+    // #488: handing the eyes the primary's map-time volume set here crashed the game when the map opened
+    // (live test 2026-12-15), so this hook only logs.
+    g_orig_color_volumes(view_ctx, volumes, settings, flags);
+}
+
+void dump_color_volumes() noexcept {
+    Logger::instance().write("[flat3d-sm2] cv-diag: %u ColorVolumes calls", g_cv_calls.exchange(0, std::memory_order_relaxed));
+    for (auto& c : g_cv_seen) {
+        if (!c.ctx) break;
+        int32_t idx = 0;
+        rva::safe_read_bytes(reinterpret_cast<uintptr_t>(c.ctx) + kViewIndexOff, &idx, sizeof(idx));
+        Logger::instance().write("[flat3d-sm2] cv-diag   ctx=%p idx=%d volumes=%p flags=0x%x n=%u", c.ctx, idx, c.volumes, c.flags, c.n);
+        c = CvSeen{};
+    }
+}
+
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
     if (g_cfg.view_diag && view_ctx) {
         record_view(view_ctx, view_desc, flags);
@@ -352,7 +384,7 @@ void place_eyes() noexcept {
     }
     if (g_cfg.view_diag) {
         static uint32_t vd = 0;
-        if ((++vd % 120u) == 0u) dump_views(primary_view);
+        if ((++vd % 120u) == 0u) { dump_views(primary_view); if (g_orig_color_volumes) dump_color_volumes(); }
     }
     const bool map_camera = cur_pose[13] > kMapCameraMinHeightM && cur_pose[9] < kMapCameraMaxForwardY;
     const bool auto_2d = !g_ever_moved || map_camera;
@@ -633,6 +665,14 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
             reinterpret_cast<void**>(&g_orig_display_setup))) {
         Logger::instance().write("[flat3d-sm2] refused: could not detour display_setup");
         return false;
+    }
+    if (g_cfg.view_diag) {
+        static constexpr uint8_t kCvEntry[] = {0x48, 0x8b, 0xc4, 0x44, 0x89, 0x48, 0x20, 0x4c, 0x89, 0x40, 0x18};
+        auto* cvf = reinterpret_cast<uint8_t*>(g_addrs.module_base + kColorVolumesRva);
+        const bool cv_ok = std::memcmp(cvf, kCvEntry, sizeof(kCvEntry)) == 0 &&
+            detour::install_inline(cvf, reinterpret_cast<void*>(&hk_color_volumes),
+                                   reinterpret_cast<void**>(&g_orig_color_volumes));
+        Logger::instance().write("[flat3d-sm2] cv-diag hook=%d", cv_ok ? 1 : 0);
     }
     if (g_addrs.occlusion_query_pool_init &&
         !detour::install_inline(
