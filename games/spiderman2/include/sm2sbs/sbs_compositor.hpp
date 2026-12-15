@@ -34,6 +34,9 @@ class SbsCompositor {
 public:
     static SbsCompositor& instance() noexcept;
 
+    /** @brief Installs synchronous early Win32 monitor/window spoofs before window/DXGI init. */
+    void install_early_window_hooks(const Config& cfg) noexcept;
+
     /** @brief Discovers D3D12/DXGI vtables (Proton-compatible) and installs Present/queue hooks. */
     bool start(const Config& cfg, uintptr_t game_base, size_t game_image_size) noexcept;
 
