@@ -287,6 +287,21 @@ BOOL CALLBACK InitializeGlacierPluginCallback(PINIT_ONCE /*once*/,
     return TRUE;
 }
 
+DWORD WINAPI EarlyInitThread(LPVOID) {
+    // Only the flag is read here; the full ini is loaded by the init callback.
+    const std::wstring path = g_retail_dir + kConfigFileName;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (f == nullptr) return 0;
+    char buf[4096]{};
+    const std::size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    if (std::strstr(buf, "early_init=1") == nullptr) return 0;
+    Log("init: early_init=1, arming hooks from the attach thread");
+    InitOnceExecuteOnce(&g_plugin_init_once, InitializeGlacierPluginCallback, nullptr, nullptr);
+    return 0;
+}
+
 FARPROC ResolveDinput8Export(const char* symbol) noexcept {
     if (g_is_007_process.load(std::memory_order_acquire)) {
         InitOnceExecuteOnce(&g_plugin_init_once, InitializeGlacierPluginCallback, nullptr, nullptr);
@@ -658,6 +673,9 @@ BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         glaciersbs::Log(
             "flat3d-glacier: attached to 007FirstLight.exe (zero loader-lock LoadLibraryW; "
             "hooks arm on first dinput8 call)");
+        // Test runs only (ini line early_init=1): arm everything from a thread as soon as the loader lock is free,
+        // before the game creates its D3D12 device and pipelines, so the draw probe sees every pipeline.
+        if (HANDLE th = CreateThread(nullptr, 0, glaciersbs::EarlyInitThread, nullptr, 0, nullptr)) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
         glaciersbs::RestoreDummyVtableHooks();
         glaciersbs::detour::Shutdown();
