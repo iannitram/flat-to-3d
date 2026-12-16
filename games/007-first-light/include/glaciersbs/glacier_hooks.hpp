@@ -12,8 +12,8 @@
  * - **Independent Binary Verification (`FR`, `#288`, Ruling 52)**: Every RVA, struct byte
  *   offset, vtable slot offset, and masked `.text` byte signature in this header comes
  *   strictly from the 17 `verified` rows in `docs/hooks/3768760-007-first-light.md`
- *   on `007FirstLight.exe` v`1.3.2.0` (Steam build `26430236`, `65,055,112` bytes,
- *   SHA-256 `f92c0e8600aa3b692a437f2c0795068f509db1a73a4794b619e6d60bd5d35c43`).
+ *   on `007FirstLight.exe` v`1.4.0.0` (Steam build `27297822`, `66,098,568` bytes,
+ *   SHA-256 `1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25`).
  *   Zero `lead` rows or unverified Hitman 3 peer offsets appear anywhere in active code.
  */
 
@@ -33,82 +33,82 @@ namespace glaciersbs::hooks {
  * @brief Target `007FirstLight.exe` binary metadata from `docs/hooks/3768760-007-first-light.md`.
  */
 inline constexpr std::string_view kCheckedExeName = "007FirstLight.exe";
-inline constexpr std::string_view kCheckedFileVersion = "1.3.2.0";
-inline constexpr std::string_view kCheckedSteamBuildId = "26430236";
-inline constexpr std::uint64_t kCheckedExeSizeBytes = 65055112ULL;
+inline constexpr std::string_view kCheckedFileVersion = "1.4.0.0";
+inline constexpr std::string_view kCheckedSteamBuildId = "27297822";
+inline constexpr std::uint64_t kCheckedExeSizeBytes = 66098568ULL;
 inline constexpr std::string_view kCheckedExeSha256 =
-    "f92c0e8600aa3b692a437f2c0795068f509db1a73a4794b619e6d60bd5d35c43";
+    "1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25";
 
-/** @brief Expected `.text` section RVA and virtual size on build `26430236`. */
+/** @brief Expected `.text` section RVA and virtual size on build `27297822`. */
 inline constexpr std::size_t kCheckedTextRva = 0x1000;
-inline constexpr std::size_t kCheckedTextSize = 0x2b1c8fc;
+inline constexpr std::size_t kCheckedTextSize = 0x2bc17fc;
 
 // ---------------------------------------------------------------------------
 // Verified RVAs (strictly from `verified` rows in docs/hooks/3768760-007-first-light.md)
 // ---------------------------------------------------------------------------
 
 /** @brief Row 1 (verified): `ZRenderVRDeviceDummy` `.rdata` vtable, COL, and RTTI type descriptor. */
-inline constexpr std::size_t kRvaDummyVtable = 0x2dce588;
-inline constexpr std::size_t kRvaDummyCol = 0x30aebe0;
-inline constexpr std::size_t kRvaDummyTypeDesc = 0x3a16268;
+inline constexpr std::size_t kRvaDummyVtable = 0x2e79748;
+inline constexpr std::size_t kRvaDummyCol = 0x316fb40;
+inline constexpr std::size_t kRvaDummyTypeDesc = 0x3b032a8;
 inline constexpr std::string_view kDummyRttiName = ".?AVZRenderVRDeviceDummy@@";
 
 /** @brief Row 1b (verified): `ZRenderVRDeviceBase` `.rdata` vtable and COL. */
-inline constexpr std::size_t kRvaBaseVtable = 0x2dce7f8;
-inline constexpr std::size_t kRvaBaseCol = 0x30af478;
+inline constexpr std::size_t kRvaBaseVtable = 0x2e799b8;
+inline constexpr std::size_t kRvaBaseCol = 0x316faa0;
 inline constexpr std::string_view kBaseRttiName = ".?AVZRenderVRDeviceBase@@";
 
 /** @brief Row 2 (verified): `ZRenderVRDeviceDummy::Activate` (vtable slot 44, `+0x160`). */
-inline constexpr std::size_t kRvaDummyActivate = 0xed9c60;
+inline constexpr std::size_t kRvaDummyActivate = 0xf123d0;
 
 /** @brief Row 3 (verified): `ZRenderVRDeviceDummy::Deactivate` (vtable slot 45, `+0x168`). */
-inline constexpr std::size_t kRvaDummyDeactivate = 0xed9d10;
+inline constexpr std::size_t kRvaDummyDeactivate = 0xf12480;
 
 /** @brief Row 4 (verified): `ZRenderVRDeviceDummy::SetMode` (vtable slot 12, `+0x60`). */
-inline constexpr std::size_t kRvaDummySetMode = 0xed8920;
+inline constexpr std::size_t kRvaDummySetMode = 0xf11090;
 
 /** @brief Row 4 (verified): `ZRenderVRDeviceDummy::GetMode` (vtable slot 13, `+0x68`). */
-inline constexpr std::size_t kRvaDummyGetMode = 0xed8a40;
+inline constexpr std::size_t kRvaDummyGetMode = 0xf111b0;
 
 /** @brief Row 2 & Row 4 (verified): `ZRenderVRDeviceDummy::GetViewCount` (vtable slot 14, `+0x70`). */
-inline constexpr std::size_t kRvaDummyGetViewCount = 0xed8a50;
+inline constexpr std::size_t kRvaDummyGetViewCount = 0xf111c0;
 
 /** @brief Row 6 (verified): `ZRenderVRDeviceBase::GetIpd` (vtable slot 7, `+0x38`). */
-inline constexpr std::size_t kRvaDummyGetIpd = 0xec14d0;
+inline constexpr std::size_t kRvaDummyGetIpd = 0xef99f0;
 
 /** @brief Row 7 (verified): `ZRenderVRDeviceDummy::IsHmdPresent` (vtable slot 61, `+0x1e8`). */
-inline constexpr std::size_t kRvaDummyIsHmdPresent = 0xed9260;
+inline constexpr std::size_t kRvaDummyIsHmdPresent = 0xf119d0;
 
-/** @brief Row 9 (verified): `ZRenderDevice::GetVRDeviceDummy` (`mov rax, [rcx + 0x17cc0]; ret`). */
-inline constexpr std::size_t kRvaRenderDeviceGetDummy = 0xe66bf0;
+/** @brief Row 9 (verified): `ZRenderDevice::GetVRDeviceDummy` (`mov rax, [rcx + 0x17cc8]; ret`). */
+inline constexpr std::size_t kRvaRenderDeviceGetDummy = 0xe9eca0;
 
 /** @brief Row 10 (verified): `ZRenderDevice` start-up creator of `ZRenderVRDeviceDummy`. */
-inline constexpr std::size_t kRvaRenderDeviceCreateDummy = 0xe64d00;
+inline constexpr std::size_t kRvaRenderDeviceCreateDummy = 0xe9de6b;
 
 /** @brief Row 11 (verified): `ZRenderVRDeviceDummy` constructor. */
-inline constexpr std::size_t kRvaDummyCtor = 0xed9060;
+inline constexpr std::size_t kRvaDummyCtor = 0xf117d0;
 
 /** @brief Row 11b (verified): `ZRenderVRDeviceBase` constructor. */
-inline constexpr std::size_t kRvaBaseCtor = 0xed4d10;
+inline constexpr std::size_t kRvaBaseCtor = 0xf0d480;
 
 /** @brief Row 12 (verified): VR device debug status formatter (vtable slot 42, `+0x150`). */
-inline constexpr std::size_t kRvaDummyFormatLog = 0xed5d20;
+inline constexpr std::size_t kRvaDummyFormatLog = 0xf0e490;
 
 /** @brief Row 13 (verified): `GetApplicationOptionBool(const ZString&, bool)`. */
-inline constexpr std::size_t kRvaGetApplicationOptionBool = 0x3b950;
+inline constexpr std::size_t kRvaGetApplicationOptionBool = 0x3ca90;
 
 /** @brief Row 14 (verified): `ZRenderDevice::Present` (engine-level D3D12 frame present). */
-inline constexpr std::size_t kRvaRenderDevicePresent = 0xd021c0;
+inline constexpr std::size_t kRvaRenderDevicePresent = 0xd3d0e0;
 
 /** @brief Row 16 (verified): `SRenderCameraData` per-view camera constant receiver. */
-inline constexpr std::size_t kRvaCameraDataReceiver = 0xd19580;
+inline constexpr std::size_t kRvaCameraDataReceiver = 0xfac130;
 
 // ---------------------------------------------------------------------------
 // Verified Object Field & Vtable Offsets (`docs/hooks/3768760-007-first-light.md`)
 // ---------------------------------------------------------------------------
 
-/** @brief Row 9 (verified): `ZRenderVRDeviceDummy*` qword inside `ZRenderDevice` (`+0x17cc0`). */
-inline constexpr std::size_t kOffsetRenderDeviceDummyPtr = 0x17cc0;
+/** @brief Row 9 (verified): `ZRenderVRDeviceDummy*` qword inside `ZRenderDevice` (`+0x17cc8`). */
+inline constexpr std::size_t kOffsetRenderDeviceDummyPtr = 0x17cc8;
 
 /** @brief Row 10 (verified): Allocation size of `ZRenderVRDeviceDummy` (`0x790` bytes). */
 inline constexpr std::size_t kDummyAllocationSize = 0x790;
@@ -166,7 +166,7 @@ static_assert(kVtableSlotActivate * 8 == kVtableOffsetActivate);
 static_assert(kVtableSlotDeactivate * 8 == kVtableOffsetDeactivate);
 static_assert(kVtableSlotIsHmdPresent * 8 == kVtableOffsetIsHmdPresent);
 
-/** @brief Row 16 (verified): Matrix/vector offsets read by `SRenderCameraData` receiver (`0xd19580`). */
+/** @brief Row 16 (verified): Matrix/vector offsets read by `SRenderCameraData` receiver (`0xfac130`). */
 inline constexpr std::size_t kOffsetCameraVec70 = 0x70;
 inline constexpr std::size_t kOffsetCameraVec90 = 0x90;
 inline constexpr std::size_t kOffsetCameraVecA0 = 0xa0;
@@ -180,7 +180,7 @@ inline constexpr std::size_t kOffsetCameraMatF0 = 0xf0;
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Describes one verified executable signature and its expected RVA on build `26430236`.
+ * @brief Describes one verified executable signature and its expected RVA on build `27297822`.
  *
  * When `rva_matches_entry` is `true`, `pattern` describes the bytes directly at `rva` (so runtime
  * resolution checks `base + rva` first and falls back to a unique `.text` scan). When
@@ -251,11 +251,11 @@ inline constexpr HookSpec kSpecDummyIsHmdPresent{
     true,
 };
 
-/** @brief Row 9 (verified): `ZRenderDevice::GetVRDeviceDummy` (`+0x17cc0` getter). */
+/** @brief Row 9 (verified): `ZRenderDevice::GetVRDeviceDummy` (`+0x17cc8` getter). */
 inline constexpr HookSpec kSpecRenderDeviceGetDummy{
     "ZRenderDevice::GetVRDeviceDummy",
     kRvaRenderDeviceGetDummy,
-    "48 8B 81 C0 7C 01 00 C3",
+    "48 8B 81 C8 7C 01 00 C3",
     true,
 };
 
@@ -365,6 +365,7 @@ struct ResolvedGlacierHooks {
     ResolvedHook dummy_get_mode{};
     ResolvedHook dummy_get_ipd{};
     ResolvedHook dummy_is_hmd_present{};
+    ResolvedHook dummy_ctor{};
     ResolvedHook render_device_get_dummy{};
 };
 

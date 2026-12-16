@@ -30,8 +30,8 @@ namespace glaciersbs {
 struct GlacierConfig {
     /** @brief Interpupillary distance in millimetres (`40.0..=85.0`, default `64.0`). */
     float ipd_mm = 64.0f;
-    /** @brief Expected Steam build ID recorded by the recipe (e.g. `"26430236"`). */
-    std::string checked_build = "26430236";
+    /** @brief Expected Steam build ID recorded by the recipe (e.g. `"27297822"`). */
+    std::string checked_build = "27297822";
     /** @brief Block non-loopback WinSock `connect`/`WSAConnect` calls (`#290` offline mode). */
     bool offline = true;
     /** @brief Full-SBS swapchain width in pixels (`3840` on Xreal One Pro 3D mode). */
@@ -54,6 +54,9 @@ struct GlacierConfig {
  */
 void Log(const char* fmt, ...);
 
+/** @brief Restores every `ZRenderVRDeviceDummy` vtable slot the DLL patched (rollback and unload). */
+bool RestoreDummyVtableHooks() noexcept;
+
 /**
  * @brief Returns the active immutable configuration loaded from `Retail/flat3d-glacier.ini`.
  */
@@ -71,7 +74,7 @@ void Log(const char* fmt, ...);
 void SetStereo3DActive(bool active) noexcept;
 
 /**
- * @brief Returns the number of `SRenderCameraData` (`0xd19580`) invocations observed for `eye_idx`
+ * @brief Returns the number of `SRenderCameraData` (`0xfac130`) invocations observed for `eye_idx`
  *        (`0` = left eye, `1` = right eye) during the most recently completed engine frame.
  */
 [[nodiscard]] std::uint32_t LastFrameEyeCameraCount(std::uint32_t eye_idx) noexcept;

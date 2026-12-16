@@ -1,9 +1,9 @@
 # 007 First Light (Steam appid 3768760, store key steam:3768760)
 #
 # Target binary & runtime (`docs/hooks/3768760-007-first-light.md`, FR #288):
-#   - Executable: `Retail/007FirstLight.exe` v1.3.2.0 (Steam build `26430236`,
-#     size `65,055,112` bytes, SHA-256
-#     `f92c0e8600aa3b692a437f2c0795068f509db1a73a4794b619e6d60bd5d35c43`)
+#   - Executable: `Retail/007FirstLight.exe` v1.4.0.0 (Steam build `27297822`,
+#     size `66,098,568` bytes, SHA-256
+#     `1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25`)
 #   - Engine / API: IO Interactive Glacier Engine (project code name KNT), Direct3D 12
 #     under Proton (`vkd3d-proton`)
 #   - Safety (ruling 7, #290): single-player only, no anti-cheat, Denuvo removed
@@ -39,5 +39,5 @@ stereo-safe: yes
 stereo-checked: 2026-12-13
 glacier-exe-dir: Retail
 glacier-ipd-mm: 64.0
-glacier-checked-build: 26430236
+glacier-checked-build: 27297822
 glacier-offline: yes

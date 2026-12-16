@@ -33,9 +33,14 @@ GAME_DIR = ROOT / "games" / "007-first-light"
 BUILD_WIN_SH = ROOT / "tools" / "build-win.sh"
 
 
+# The re-found addresses for Steam build 27297822 (1.4.0.0); same row format, counted apart.
+MAP_27297822 = "Map for build 27297822 (1.4.0.0)"
+
 def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
     """Mechanically parses `docs/hooks/3768760-007-first-light.md` into verified vs lead sets."""
     verified_hex: set[int] = set()
+    current_build_hex: set[int] = set()
+    current_build_offsets: set[int] = set()
     verified_offsets: set[int] = set()
     verified_patterns: set[str] = set()
     lead_rvas: set[int] = set()
@@ -62,13 +67,19 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
         if not line.startswith("|") or line.startswith("|---"):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
-        if section == "Map" and len(cells) >= 7:
+        if section in ("Map", MAP_27297822) and len(cells) >= 7:
             if cells[0] == "#":
                 continue
             status_cell = cells[5].lower()
             is_verified = status_cell.startswith("verified")
             if is_verified:
-                verified_row_count += 1
+                if section == "Map":
+                    verified_row_count += 1
+                else:
+                    for tok in hex_re.findall(line):
+                        current_build_hex.add(int(tok, 16))
+                    for off_hex in plus_off_re.findall(line):
+                        current_build_offsets.add(int(off_hex, 16))
                 # Exclude the 4 non-dummy scan mentions in row 7 ("four in functions outside the
                 # device code: 0xf53096 ...").
                 row_scan_part = line.split("four in functions outside the device code:", 1)[0]
@@ -110,6 +121,8 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
                 verified_hex.add(vt_off)
 
     return {
+        "current_build_hex": current_build_hex,
+        "current_build_offsets": current_build_offsets,
         "verified_row_count": verified_row_count,
         "verified_hex": verified_hex,
         "verified_offsets": verified_offsets,
@@ -175,6 +188,15 @@ class Glacier007Tests(unittest.TestCase):
                 )
                 # Every hex literal >= 0x100 in games/007-first-light/ must be a verified RVA,
                 # `.text` section bound, or verified Glacier struct/vtable offset.
+                # RVAs and other large values must be ones re-found on the current build (27297822),
+                # so an old-build address cannot pass because the original map still lists it.
+                if val >= 0x10000 and val != 0x3D83126F:
+                    self.assertIn(
+                        val,
+                        parsed["current_build_hex"],
+                        f"{path.relative_to(ROOT)} contains {token}, absent from the build 27297822 section "
+                        f"of docs/hooks/3768760-007-first-light.md",
+                    )
                 if val >= 0x100:
                     self.assertIn(
                         val,
@@ -214,22 +236,32 @@ class Glacier007Tests(unittest.TestCase):
             )
 
         # Confirm all required verified RVAs from the specification are wired in glacier_hooks.hpp.
+        # Every struct offset constant must be one the build 27297822 section lists as `+0x...`.
+        for name, value in re.findall(r"inline constexpr std::size_t (kOffset\w+) = (0x[0-9a-fA-F]+);", hooks_hpp):
+            self.assertIn(
+                int(value, 16),
+                parsed["current_build_offsets"],
+                f"{name} = {value} is not an offset listed in the build 27297822 section of the hook map",
+            )
+
+        # (build 27297822 values; see "Map for build 27297822 (1.4.0.0)" in the hook map)
         required_rvas = {
-            0x2DCE588,  # Row 1: ZRenderVRDeviceDummy vtable
-            0xED9C60,   # Row 2: Activate
-            0xED9D10,   # Row 3: Deactivate
-            0xED8920,   # Row 4: SetMode
-            0xED8A40,   # Row 4: GetMode
-            0xED8A50,   # Row 2 & 4: GetViewCount
-            0xEC14D0,   # Row 6: GetIpd
-            0xED9260,   # Row 7: IsHmdPresent
-            0xE66BF0,   # Row 9: GetVRDeviceDummy
-            0xE64D00,   # Row 10: CreateVRDeviceDummy
-            0x3B950,    # Row 13: GetApplicationOptionBool
-            0xD021C0,   # Row 14: ZRenderDevice::Present
-            0xD19580,   # Row 16: SRenderCameraData receiver
+            0x2E79748,  # Row 1: ZRenderVRDeviceDummy vtable
+            0xF123D0,   # Row 2: Activate
+            0xF12480,   # Row 3: Deactivate
+            0xF11090,   # Row 4: SetMode
+            0xF111B0,   # Row 4: GetMode
+            0xF111C0,   # Row 4: GetViewCount
+            0xEF99F0,   # Row 6: GetIpd
+            0xF119D0,   # Row 7: IsHmdPresent
+            0xE9ECA0,   # Row 9: GetVRDeviceDummy
+            0xE9DE6B,   # Row 10: CreateVRDeviceDummy (pattern site inside 0xe9cd80)
+            0x3CA90,    # Row 13: GetApplicationOptionBool
+            0xD3D0E0,   # Row 14: ZRenderDevice::Present
+            0xFAC130,   # Row 16: SRenderCameraData receiver
         }
-        self.assertTrue(required_rvas.issubset(seen_hex))
+        missing = sorted(hex(v) for v in required_rvas - seen_hex)
+        self.assertEqual(missing, [], f"required RVAs not wired in the 007 sources: {missing}")
 
         # Verify `dinput8.def` exports all 5 standard DirectInput 8 symbols.
         def_text = (GAME_DIR / "dinput8.def").read_text(encoding="utf-8")
@@ -402,6 +434,73 @@ int main() {
             self.assertIn("dist/games/007-first-light/dinput8.dll", dry_target.stdout)
             self.assertNotIn("install -Dm755", dry_target.stdout)
 
+
+
+class VtablePatchSetHostTests(unittest.TestCase):
+    """Builds games/007-first-light/include/glaciersbs/vtable_patch.hpp on the host with a fake writer."""
+
+    def test_patch_and_restore_failure_paths(self) -> None:
+        cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+        if cxx is None:
+            self.skipTest("no host C++ compiler")
+        source = r"""
+#include <cstdio>
+#include "glaciersbs/vtable_patch.hpp"
+static int g_fail_on = -1, g_calls = 0, g_published_late = 0;
+static void** g_orig_slot = nullptr;
+static int h = 0;
+static bool Write(void** e, void* v) {
+    // When a hook is written, its original must already be published.
+    if (v == &h && g_orig_slot != nullptr && *g_orig_slot == nullptr) g_published_late++;
+    if (g_calls++ == g_fail_on) return false;
+    *e = v;
+    return true;
+}
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d\n", __LINE__); return 1; } } while (0)
+int main() {
+    int a = 0, b = 0;
+    void* table[3] = {&a, &b, &a};
+    glaciersbs::VtablePatchSet<2> set;
+    void* orig = nullptr;
+    g_orig_slot = &orig;
+    // A failed write records nothing and leaves the slot alone.
+    g_calls = 0; g_fail_on = 0;
+    CHECK(!set.Patch(&table[0], &h, &orig, Write));
+    CHECK(set.Count() == 0 && table[0] == &a && orig == nullptr);
+    // Two good patches; the third is over capacity and refused.
+    g_calls = 0; g_fail_on = -1;
+    orig = nullptr;
+    CHECK(set.Patch(&table[0], &h, &orig, Write) && orig == &a);
+    orig = nullptr;
+    CHECK(set.Patch(&table[1], &h, &orig, Write) && orig == &b);
+    CHECK(!set.Patch(&table[2], &h, &orig, Write) && table[2] == &a);
+    // A failed restore keeps that record and reports false; the other slot is restored.
+    g_calls = 0; g_fail_on = 0;  // first restore write (newest record, table[1]) fails
+    CHECK(!set.RestoreAll(Write));
+    CHECK(set.Count() == 1 && table[1] == &h && table[0] == &a);
+    // A retry restores the kept record.
+    g_calls = 0; g_fail_on = -1;
+    CHECK(set.RestoreAll(Write));
+    CHECK(set.Count() == 0 && table[1] == &b);
+    CHECK(g_published_late == 0);
+    std::printf("ok\n");
+    return 0;
+}
+"""
+        include_dir = GAME_DIR / "include"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "t.cpp"
+            exe = pathlib.Path(tmp) / "t"
+            src.write_text(source, encoding="utf-8")
+            build = subprocess.run(
+                [cxx, "-std=c++20", "-Wall", "-Werror", f"-I{include_dir}", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), "ok")
 
 if __name__ == "__main__":
     unittest.main()

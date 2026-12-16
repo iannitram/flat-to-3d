@@ -508,7 +508,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* effective_fs = fullscreen_desc;
     if (desc != nullptr && IsStereo3DActive()) {
         const GlacierConfig& cfg = ActiveConfig();
-        if (desc->Width == cfg.eye_width && desc->Height == cfg.eye_height) {
+        if (desc->Width == cfg.eye_width &&
+            (desc->Height == cfg.eye_height || desc->Height <= 1200U)) {
             patched = *desc;
             patched.Width = cfg.sbs_width;
             patched.Height = cfg.sbs_height;
