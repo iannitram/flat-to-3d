@@ -107,6 +107,16 @@ void LoadIniConfig() {
             if (parsed >= 720UL && parsed <= 8192UL) {
                 g_config.sbs_height = static_cast<std::uint32_t>(parsed);
             }
+        } else if (key == "gate_stage") {
+            const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
+            if (parsed <= 3UL) {
+                g_config.gate_stage = static_cast<std::uint32_t>(parsed);
+            }
+        } else if (key == "smoke_shift_m") {
+            const float parsed = std::strtof(val.c_str(), nullptr);
+            if (parsed >= -2.0f && parsed <= 2.0f) {
+                g_config.smoke_shift_m = parsed;
+            }
         } else if (key == "eye_width") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
             if (parsed >= 640UL && parsed <= 8192UL) {
@@ -121,7 +131,8 @@ void LoadIniConfig() {
     }
     std::fclose(f);
 
-    Log("config: loaded ipd_mm=%.2f (%.4f m) checked_build=%s offline=%d sbs=%ux%u eye=%ux%u",
+    Log("config: loaded ipd_mm=%.2f (%.4f m) checked_build=%s offline=%d sbs=%ux%u eye=%ux%u "
+        "gate_stage=%u smoke_shift_m=%.3f",
         g_config.ipd_mm,
         g_config.ipd_metres(),
         g_config.checked_build.c_str(),
@@ -129,7 +140,9 @@ void LoadIniConfig() {
         g_config.sbs_width,
         g_config.sbs_height,
         g_config.eye_width,
-        g_config.eye_height);
+        g_config.eye_height,
+        g_config.gate_stage,
+        g_config.smoke_shift_m);
 }
 
 BOOL CALLBACK LoadRealDinput8Callback(PINIT_ONCE /*once*/, PVOID /*param*/, PVOID* /*ctx*/) {

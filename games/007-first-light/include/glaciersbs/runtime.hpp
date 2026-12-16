@@ -43,6 +43,15 @@ struct GlacierConfig {
     /** @brief Single-eye render height in pixels (`1080`). */
     std::uint32_t eye_height = 1080U;
 
+    /**
+     * @brief Live stereo-gate step (#294): 0 = read-only gate log, 1 = layer-1 render gate writes,
+     *        2 = also camera nodes for both eyes and the scene view bound to the 2-slice swapchain,
+     *        3 = also shift eye 1 by `smoke_shift_m` for a parallax smoke test.
+     */
+    std::uint32_t gate_stage = 0U;
+    /** @brief Eye-1 shift in metres used only by gate step 3 (smoke test; default 0.30). */
+    float smoke_shift_m = 0.30f;
+
     /** @brief Converts `ipd_mm` into Glacier's metres representation (`0.0640f` for `64.0 mm`). */
     [[nodiscard]] constexpr float ipd_metres() const noexcept {
         return ipd_mm * 0.001f;

@@ -18,10 +18,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
+
+#include <intrin.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 
@@ -301,10 +305,11 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
     const auto is_hmd = VtableEntry<DummyIsHmdPresentFn>(dummy, hooks::kVtableSlotIsHmdPresent);
 
     if (enable_stereo3d) {
-        // Row 7: set HMD-present gate byte `+0x780 = 1` and `view_count (+0x1e0) = 2` before
-        // calling `Activate` (slot 44) so it allocates dual 1920x1080 eye surfaces.
+        // Row 7: set HMD-present gate byte `+0x780 = 1` and the render-thread mode `+0x1e0 = 1` (stereo3d)
+        // before calling `Activate` (slot 44): slot 55 then creates the 2-slice swapchain. (`+0x1e0` is the
+        // render-thread copy of the mode, not a view count; 2 made slot 55 build a 1-slice target.)
         WriteField<std::uint8_t>(dummy, hooks::kOffsetDummyHmdPresentByte, 1U);
-        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, 2U);
+        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, hooks::kGlacierVrModeStereo3D);
         set_mode(dummy, hooks::kGlacierVrModeStereo3D, 0U);
 
         bool act_ret = true;
@@ -320,7 +325,8 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
         const std::uint8_t hmd_present = is_hmd(dummy);
 
         const bool verified_active =
-            (active_byte == 1U && view_count == 2U && mode_val == hooks::kGlacierVrModeStereo3D);
+            (active_byte == 1U && view_count == hooks::kGlacierVrModeStereo3D &&
+             mode_val == hooks::kGlacierVrModeStereo3D);
         SetStereo3DActive(verified_active);
 
         Log("dummy-vr: Activate(stereo3d) ret=%d active(+0x2ae)=%u view_count(slot14/+0x1e0)=%u "
@@ -334,7 +340,7 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
             static_cast<unsigned>(hmd_present));
     } else {
         set_mode(dummy, hooks::kGlacierVrModeCinema, 0U);
-        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, 1U);
+        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, hooks::kGlacierVrModeCinema);
         if (ReadField<std::uint8_t>(dummy, hooks::kOffsetDummyActiveByte) != 0U) {
             deactivate(dummy);
         }
@@ -374,7 +380,7 @@ std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
         g_desired_stereo3d.load(std::memory_order_relaxed)) {
         auto* mut = const_cast<void*>(dummy);
         WriteField<std::uint8_t>(mut, hooks::kOffsetDummyHmdPresentByte, 1U);
-        WriteField<std::uint32_t>(mut, hooks::kOffsetDummyViewCount, 2U);
+        WriteField<std::uint32_t>(mut, hooks::kOffsetDummyViewCount, hooks::kGlacierVrModeStereo3D);
     }
     return g_orig_dummy_slot61 != nullptr ? g_orig_dummy_slot61(dummy) : 0U;
 }
@@ -388,7 +394,7 @@ bool WriteVtableSlot(void** entry, void* value) noexcept {
     return true;
 }
 
-VtablePatchSet<4> g_vtable_patches;
+VtablePatchSet<8> g_vtable_patches;
 
 }  // namespace
 
@@ -474,6 +480,604 @@ void InspectAndDriveDummyDevice(void* render_device) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stereo render gates (#294 live gates step). The engine's own single-pass instanced stereo path:
+// layer 1 only (render device gate, render-thread mode), never `+0x2a9` or the ZVRManager globals.
+// ---------------------------------------------------------------------------
+
+using RenderViewportsFn = std::uintptr_t(__fastcall*)(void* render_manager, void* arg2);
+using SceneViewSetupFn = void*(__fastcall*)(void* out_rect, void* arg2, void* viewport, void* camera,
+                                            std::uint64_t arg5, void* render_view, std::uint64_t flags,
+                                            std::uint64_t arg8, std::uint64_t bind_dest, std::uint64_t arg10);
+using ViewCbBuildFn = std::uintptr_t(__fastcall*)(void* render_view, void* arg2, void* arg3, void* arg4);
+using ViewMatricesFn = std::uintptr_t(__fastcall*)(void* render_view, void* camera, void* arg3, void* arg4);
+using SceneTraverseFn = std::uintptr_t(__fastcall*)(void* arg1, void* arg2, void* camera, void* arg4, void* render_view);
+using FrameGraphExecuteFn = std::uintptr_t(__fastcall*)(void* a1, void* a2, void* a3, void* a4);
+using RenderMirrorFn = std::uintptr_t(__fastcall*)(void* vr, void* ctx, void* rtv, std::uint64_t flag, std::uint64_t a5);
+using VrSlot33Fn = void*(__fastcall*)(const void* vr_device, int eye);
+
+std::uintptr_t g_exe_base = 0;
+RenderViewportsFn g_orig_render_viewports = nullptr;
+SceneViewSetupFn g_orig_scene_view_setup = nullptr;
+ViewCbBuildFn g_orig_view_cb_build = nullptr;
+VrSlot33Fn g_orig_vr_slot33 = nullptr;
+ViewMatricesFn g_orig_view_matrices = nullptr;
+SceneTraverseFn g_orig_scene_traverse = nullptr;
+FrameGraphExecuteFn g_orig_frame_graph_execute = nullptr;
+FrameGraphExecuteFn g_orig_frame_graph_step2 = nullptr;
+RenderMirrorFn g_orig_render_mirror = nullptr;
+std::uintptr_t g_ret_scene_traverse = 0;  // return address of the scene view setup's call to the scene traversal
+thread_local bool t_scene_setup_ours = false;
+std::uintptr_t g_ret_view_matrices_rv = 0;  // return address of RenderViewports' call to the view-matrix function
+std::atomic<std::uint32_t> g_vm_debug_logs{0};
+std::atomic<std::uint32_t> g_trace_logs{0};
+
+std::atomic<std::uint32_t> g_vm_stereo_preset{0};
+
+std::uintptr_t g_ret_slot33_first = 0;   // return address of RenderViewports' first slot 33 call
+std::uintptr_t g_ret_scene_setup = 0;    // return address of RenderViewports' call to the scene view setup
+std::uintptr_t g_ret_cb_build = 0;       // return address of the view-matrix function's call to the CB builder
+std::uint32_t* g_subframe_count = nullptr;
+void* const* g_render_device_global = nullptr;
+void* const* g_vr_device_global = nullptr;
+
+std::atomic<bool> g_gates_on{false};
+std::atomic<void*> g_cam0{nullptr};
+std::atomic<std::uint64_t> g_rv_calls{0};
+std::atomic<std::uint32_t> g_slot33_captures{0};
+std::atomic<std::uint32_t> g_slot33_null_cam{0};
+std::atomic<std::uint32_t> g_scene_binds{0};
+std::atomic<std::uint32_t> g_cb_stereo{0};
+std::atomic<std::uint32_t> g_cb_mono{0};
+bool g_bind_logged = false;
+std::atomic<void*> g_bound_view{nullptr};
+std::atomic<std::uint32_t> g_cb_debug_logs{0};
+bool g_matrices_logged = false;
+bool g_gates_logged_open = false;
+// First stereo frames only: marks how far the frame got (to find where a silent exit happens).
+void Trace(const char* where) noexcept {
+    if (g_scene_binds.load(std::memory_order_relaxed) > 0U && g_trace_logs.fetch_add(1, std::memory_order_relaxed) < 40U) {
+        ULONG_PTR lo = 0;
+        ULONG_PTR hi = 0;
+        GetCurrentThreadStackLimits(&lo, &hi);
+        const auto sp = reinterpret_cast<std::uintptr_t>(&lo);
+        Log("trace: %s (binds=%u) thread=%lu stack free=%llu KiB of %llu KiB", where,
+            g_scene_binds.load(std::memory_order_relaxed), GetCurrentThreadId(),
+            static_cast<unsigned long long>((sp - lo) / 1024U), static_cast<unsigned long long>((hi - lo) / 1024U));
+    }
+}
+
+[[nodiscard]] std::uint32_t GateStage() noexcept { return ActiveConfig().gate_stage; }
+
+template <typename T>
+[[nodiscard]] T Rd(std::uintptr_t addr) noexcept {
+    T out{};
+    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+    return out;
+}
+
+void LogGateState(void* render_manager, const char* tag) noexcept {
+    const auto mgr = reinterpret_cast<std::uintptr_t>(render_manager);
+    __try {
+        const auto rd = Rd<std::uintptr_t>(mgr + hooks::kOffsetRenderManagerRenderDevice);
+        const auto vr = Rd<std::uintptr_t>(mgr + hooks::kOffsetRenderDeviceDummyPtr);
+        const auto rd_g = g_render_device_global != nullptr ? reinterpret_cast<std::uintptr_t>(*g_render_device_global) : 0;
+        const auto vr_g = g_vr_device_global != nullptr ? reinterpret_cast<std::uintptr_t>(*g_vr_device_global) : 0;
+        Log("gate[%s] rv#%llu mgr=base+%llx rd=%p [global]=%p | vr=%p [global]=%p captured=%p | rd+0x4c=%u "
+            "+0x1e0=%u +0x298=%u +0x2a9=%u +0x2ab=%u +0x2ae=%u +0x464=%u +0x468=%u subframes=%u",
+            tag, static_cast<unsigned long long>(g_rv_calls.load()),
+            static_cast<unsigned long long>(mgr - g_exe_base), reinterpret_cast<void*>(rd),
+            reinterpret_cast<void*>(rd_g), reinterpret_cast<void*>(vr), reinterpret_cast<void*>(vr_g),
+            g_captured_dummy.load(), rd != 0 ? Rd<std::uint8_t>(rd + hooks::kOffsetRenderDeviceStereoGate) : 0U,
+            vr != 0 ? Rd<std::uint32_t>(vr + hooks::kOffsetDummyViewCount) : 0U,
+            vr != 0 ? Rd<std::uint32_t>(vr + hooks::kOffsetDummyMode) : 0U,
+            vr != 0 ? Rd<std::uint8_t>(vr + 0x2a9) : 0U,
+            vr != 0 ? Rd<std::uint8_t>(vr + hooks::kOffsetVrMultiViewQuad) : 0U,
+            vr != 0 ? Rd<std::uint8_t>(vr + hooks::kOffsetDummyActiveByte) : 0U,
+            vr != 0 ? Rd<std::uint32_t>(vr + hooks::kOffsetVrDeviceType) : 0U,
+            vr != 0 ? Rd<std::uint32_t>(vr + hooks::kOffsetVrStateMachine) : 0U,
+            g_subframe_count != nullptr ? *g_subframe_count : 0U);
+        if (vr == 0) return;
+        const auto sc = Rd<std::uintptr_t>(vr + hooks::kOffsetVrSwapChain);
+        const auto idx = Rd<std::uint32_t>(vr + hooks::kOffsetVrSwapChainIndex);
+        const auto cam_n0 = Rd<std::uintptr_t>(vr + hooks::kOffsetVrCameraNodes);
+        const auto cam_n1 = Rd<std::uintptr_t>(vr + hooks::kOffsetVrCameraNodes + 8);
+        Log("gate[%s] swapchain=%p idx=%u vr cam nodes [%p %p] cam0(probe)=%p slot33 captures=%u null=%u "
+            "scene binds=%u cb stereo=%u mono=%u vm preset=%u gates_on=%d",
+            tag, reinterpret_cast<void*>(sc), idx, reinterpret_cast<void*>(cam_n0),
+            reinterpret_cast<void*>(cam_n1), g_cam0.load(), g_slot33_captures.load(), g_slot33_null_cam.load(),
+            g_scene_binds.load(), g_cb_stereo.load(), g_cb_mono.load(), g_vm_stereo_preset.load(),
+            g_gates_on.load() ? 1 : 0);
+        if (sc == 0) return;
+        for (std::uint32_t i = 0; i < 2; ++i) {
+            const auto tex = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainTextures + i * 8);
+            const auto rtv = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainArrayRtvs + i * 8);
+            const auto srv = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainArraySrvs + i * 8);
+            const auto srv1 = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainSlice1Srvs + i * 8);
+            const auto rtv_tex = rtv != 0 ? Rd<std::uintptr_t>(rtv + hooks::kOffsetViewTexture) : 0;
+            Log("gate[%s]  sc[%u] tex=%p rtv=%p (rtv->tex=%p) srv=%p slice1_srv=%p tex %ux%u arraySize=%u",
+                tag, i, reinterpret_cast<void*>(tex), reinterpret_cast<void*>(rtv),
+                reinterpret_cast<void*>(rtv_tex), reinterpret_cast<void*>(srv), reinterpret_cast<void*>(srv1),
+                tex != 0 ? Rd<std::uint32_t>(tex + hooks::kOffsetTextureWidth) : 0U,
+                tex != 0 ? Rd<std::uint32_t>(tex + hooks::kOffsetTextureHeight) : 0U,
+                tex != 0 ? static_cast<unsigned>(Rd<std::uint16_t>(tex + hooks::kOffsetTextureArraySize)) : 0U);
+        }
+        const auto cam0 = reinterpret_cast<std::uintptr_t>(g_cam0.load());
+        if (cam0 != 0) {
+            Log("gate[%s]  cam0=%p kind(+0x2e)=%u flags(+0x2cc)=%08x", tag, reinterpret_cast<void*>(cam0),
+                Rd<std::uint8_t>(cam0 + hooks::kOffsetCameraKind), Rd<std::uint32_t>(cam0 + hooks::kOffsetCameraStereoFlags));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("gate[%s] read faulted", tag);
+    }
+}
+
+// Layer-1 writes, on the render thread at the start of RenderViewports (after RenderFrame set the
+// sub-frame count to 2). Only when the dummy is active and its swapchain exists.
+void ApplyLayer1Gates(void* render_manager) noexcept {
+    const auto mgr = reinterpret_cast<std::uintptr_t>(render_manager);
+    const auto rd = Rd<std::uintptr_t>(mgr + hooks::kOffsetRenderManagerRenderDevice);
+    const auto vr = Rd<std::uintptr_t>(mgr + hooks::kOffsetRenderDeviceDummyPtr);
+    if (rd == 0 || vr == 0 || reinterpret_cast<void*>(vr) != g_captured_dummy.load(std::memory_order_acquire) ||
+        !g_desired_stereo3d.load(std::memory_order_relaxed) ||
+        Rd<std::uint8_t>(vr + hooks::kOffsetDummyActiveByte) == 0U ||
+        Rd<std::uintptr_t>(vr + hooks::kOffsetVrSwapChain) == 0) {
+        g_gates_on.store(false, std::memory_order_release);
+        return;
+    }
+    auto* v = reinterpret_cast<void*>(vr);
+    WriteField<std::uint32_t>(v, hooks::kOffsetDummyViewCount, hooks::kGlacierVrModeStereo3D);
+    WriteField<std::uint32_t>(v, hooks::kOffsetDummyMode, hooks::kGlacierVrModeStereo3D);
+    WriteField<std::uint8_t>(v, hooks::kOffsetVrMultiViewQuad, 0U);
+    WriteField<std::uint32_t>(v, hooks::kOffsetVrStateMachine, 3U);
+    if (g_subframe_count != nullptr) *g_subframe_count = 1U;
+    WriteField<std::uint8_t>(reinterpret_cast<void*>(rd), hooks::kOffsetRenderDeviceStereoGate, 1U);
+    g_gates_on.store(true, std::memory_order_release);
+    if (!g_gates_logged_open) {
+        g_gates_logged_open = true;
+        Log("gate: layer-1 gates opened (stage %u): rd+0x4c=1 +0x1e0=1 +0x298=1 +0x2ab=0 +0x468=3 subframes=1",
+            GateStage());
+    }
+}
+
+std::uintptr_t __fastcall HookedRenderViewports(void* render_manager, void* arg2) {
+    const std::uint64_t n = g_rv_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (g_install_complete.load(std::memory_order_acquire)) {
+        if (GateStage() >= 1U) {
+            __try {
+                ApplyLayer1Gates(render_manager);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                g_gates_on.store(false, std::memory_order_release);
+                Log("gate: layer-1 write faulted; gates off");
+            }
+        }
+        if (n <= 3ULL || (n % 300ULL) == 0ULL) {
+            LogGateState(render_manager, "rv");
+        }
+    }
+    const std::uintptr_t r = g_orig_render_viewports(render_manager, arg2);
+    Trace("RenderViewports returned");
+    return r;
+}
+
+// Slot 33 (`GetRenderCameraNode(eye)`) through a stub that passes the return address and the
+// caller's r14. At RenderViewports' first slot 33 call, r14 holds the viewport's flat camera node.
+void* __fastcall VrSlot33Impl(const void* vr_device, int eye, std::uintptr_t ret, void* caller_r14) {
+    if (g_gates_on.load(std::memory_order_acquire) && GateStage() >= 2U) {
+        if (ret == g_ret_slot33_first) {
+            if (caller_r14 != nullptr) {
+                __try {
+                    auto* flags = static_cast<std::uint8_t*>(caller_r14) + hooks::kOffsetCameraStereoFlags;
+                    *flags = static_cast<std::uint8_t>(*flags | 2U);
+                    g_cam0.store(caller_r14, std::memory_order_release);
+                    g_slot33_captures.fetch_add(1, std::memory_order_relaxed);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    g_cam0.store(nullptr, std::memory_order_release);
+                }
+            } else {
+                g_cam0.store(nullptr, std::memory_order_release);
+                g_slot33_null_cam.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        void* const cam = g_cam0.load(std::memory_order_acquire);
+        if (cam != nullptr && (eye == 0 || eye == 1)) return cam;
+    }
+    return g_orig_vr_slot33(vr_device, eye);
+}
+
+void BindViewToSwapChain(void* render_view) noexcept {
+    const auto vr = reinterpret_cast<std::uintptr_t>(g_captured_dummy.load(std::memory_order_acquire));
+    const auto view = reinterpret_cast<std::uintptr_t>(render_view);
+    if (vr == 0 || view == 0) return;
+    const auto sc = Rd<std::uintptr_t>(vr + hooks::kOffsetVrSwapChain);
+    if (sc == 0) return;
+    const std::uint32_t idx = Rd<std::uint32_t>(vr + hooks::kOffsetVrSwapChainIndex) & 1U;
+    const auto rtv = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainArrayRtvs + idx * 8);
+    const auto tex = rtv != 0 ? Rd<std::uintptr_t>(rtv + hooks::kOffsetViewTexture) : 0;
+    if (tex == 0) return;
+    const std::uint32_t w = Rd<std::uint32_t>(tex + hooks::kOffsetTextureWidth);
+    const std::uint32_t h = Rd<std::uint32_t>(tex + hooks::kOffsetTextureHeight);
+    const std::uint32_t slices = Rd<std::uint16_t>(tex + hooks::kOffsetTextureArraySize);
+    if (!g_bind_logged) {
+        g_bind_logged = true;
+        Log("gate: scene view %p before bind: dest=%p %ux%u views=%u -> swapchain rtv=%p %ux%u slices=%u",
+            render_view, Rd<void*>(view + hooks::kOffsetRenderViewDestRtv),
+            Rd<std::uint32_t>(view + hooks::kOffsetRenderViewWidth),
+            Rd<std::uint32_t>(view + hooks::kOffsetRenderViewHeight),
+            Rd<std::uint32_t>(view + hooks::kOffsetRenderViewViewCount), reinterpret_cast<void*>(rtv), w, h, slices);
+    }
+    WriteField<std::uintptr_t>(render_view, hooks::kOffsetRenderViewDestRtv, rtv);
+    WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewWidth, w);
+    WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewHeight, h);
+    WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewViewCount, slices);
+    g_bound_view.store(render_view, std::memory_order_release);
+    g_scene_binds.fetch_add(1, std::memory_order_relaxed);
+}
+
+void* __fastcall HookedSceneViewSetup(void* out_rect, void* arg2, void* viewport, void* camera, std::uint64_t arg5,
+                                      void* render_view, std::uint64_t flags, std::uint64_t arg8,
+                                      std::uint64_t bind_dest, std::uint64_t arg10) {
+    const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    const bool ours = g_gates_on.load(std::memory_order_acquire) && GateStage() >= 2U && ret == g_ret_scene_setup;
+    if (ours) {
+        bind_dest = 1U;  // trap 4: device type 0 cleared the bind flag
+        if (camera != nullptr) {
+            __try {
+                auto* f = static_cast<std::uint8_t*>(camera) + hooks::kOffsetCameraStereoFlags;
+                *f = static_cast<std::uint8_t>(*f | 2U);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    t_scene_setup_ours = ours;
+    void* const r = g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8,
+                                            bind_dest, arg10);
+    t_scene_setup_ours = false;
+    if (ours) Trace("scene view setup returned");
+    return r;
+}
+
+// The scene view setup calls the traversal right after writing the view's dest fields; bind the view to the
+// 2-slice swapchain here, before RenderTraverseCamera and its view-matrix call read them.
+std::uintptr_t __fastcall HookedSceneTraverse(void* arg1, void* arg2, void* camera, void* arg4, void* render_view) {
+    const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    if (t_scene_setup_ours && ret == g_ret_scene_traverse && render_view != nullptr) {
+        __try {
+            BindViewToSwapChain(render_view);
+            static std::atomic<std::uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 2U) {
+                const auto v = reinterpret_cast<std::uintptr_t>(render_view);
+                Log("gate: traversal pre-hook view=%p after bind: dest=%p %ux%u views=%u",
+                    render_view, Rd<void*>(v + hooks::kOffsetRenderViewDestRtv),
+                    Rd<std::uint32_t>(v + hooks::kOffsetRenderViewWidth),
+                    Rd<std::uint32_t>(v + hooks::kOffsetRenderViewHeight),
+                    Rd<std::uint32_t>(v + hooks::kOffsetRenderViewViewCount));
+            }
+            if (camera != nullptr) {
+                auto* f = static_cast<std::uint8_t*>(camera) + hooks::kOffsetCameraStereoFlags;
+                *f = static_cast<std::uint8_t>(*f | 2U);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("gate: scene view bind faulted");
+        }
+    }
+    const bool traced = t_scene_setup_ours;
+    const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+    if (traced) Trace("scene traversal returned");
+    return r;
+}
+
+void LogMatrix(const char* name, std::uintptr_t m) noexcept {
+    float f[16];
+    std::memcpy(f, reinterpret_cast<const void*>(m), sizeof(f));
+    Log("gate:   %s [%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]", name,
+        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+}
+
+void LogViewMatrices(std::uintptr_t v, const char* when) noexcept {
+    Log("gate: view %p matrices (%s), views=%u", reinterpret_cast<void*>(v), when,
+        Rd<std::uint32_t>(v + hooks::kOffsetRenderViewViewCount));
+    LogMatrix("world0", v + hooks::kOffsetRenderViewWorldEye0);
+    LogMatrix("world1", v + hooks::kOffsetRenderViewWorldEye1);
+    LogMatrix("m_e70 ", v + hooks::kOffsetRenderViewMatE70);
+    LogMatrix("m_eb0 ", v + hooks::kOffsetRenderViewMatEb0);
+    LogMatrix("view0 ", v + hooks::kOffsetRenderViewViewEye0);
+    LogMatrix("view1 ", v + hooks::kOffsetRenderViewViewEye1);
+    LogMatrix("m_f70 ", v + hooks::kOffsetRenderViewMatF70);
+    LogMatrix("m_fb0 ", v + hooks::kOffsetRenderViewMatFb0);
+    LogMatrix("proj0 ", v + hooks::kOffsetRenderViewProjEye0);
+    LogMatrix("proj1 ", v + hooks::kOffsetRenderViewProjEye1);
+}
+
+// Smoke test only: move eye 1 sideways by `d` metres (row-vector layout: row 0 = right, row 3 = position).
+void ShiftEye1(std::uintptr_t v, float d) noexcept {
+    float w[16];
+    float vm[16];
+    std::memcpy(w, reinterpret_cast<const void*>(v + hooks::kOffsetRenderViewWorldEye1), sizeof(w));
+    std::memcpy(vm, reinterpret_cast<const void*>(v + hooks::kOffsetRenderViewViewEye1), sizeof(vm));
+    w[12] += d * w[0];
+    w[13] += d * w[1];
+    w[14] += d * w[2];
+    vm[12] -= d;
+    std::memcpy(reinterpret_cast<void*>(v + hooks::kOffsetRenderViewWorldEye1), w, sizeof(w));
+    std::memcpy(reinterpret_cast<void*>(v + hooks::kOffsetRenderViewViewEye1), vm, sizeof(vm));
+}
+
+std::uintptr_t __fastcall HookedViewCbBuild(void* render_view, void* arg2, void* arg3, void* arg4) {
+    const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    if (render_view != nullptr && ret == g_ret_cb_build && g_gates_on.load(std::memory_order_acquire) &&
+        GateStage() >= 2U) {
+        __try {
+            const auto v = reinterpret_cast<std::uintptr_t>(render_view);
+            if (g_cb_debug_logs.fetch_add(1, std::memory_order_relaxed) < 6U) {
+                Log("gate: CB build view=%p (bound view=%p) views=%u dest=%p cam0 flags=%02x",
+                    render_view, g_bound_view.load(), Rd<std::uint32_t>(v + hooks::kOffsetRenderViewViewCount),
+                    Rd<void*>(v + hooks::kOffsetRenderViewDestRtv),
+                    g_cam0.load() != nullptr ? Rd<std::uint8_t>(reinterpret_cast<std::uintptr_t>(g_cam0.load()) +
+                                                                hooks::kOffsetCameraStereoFlags)
+                                             : 0U);
+            }
+            if (Rd<std::uint32_t>(v + hooks::kOffsetRenderViewViewCount) > 1U) {
+                g_cb_stereo.fetch_add(1, std::memory_order_relaxed);
+                const bool first = !g_matrices_logged;
+                if (first) LogViewMatrices(v, "engine");
+                if (GateStage() >= 3U) {
+                    ShiftEye1(v, ActiveConfig().smoke_shift_m);
+                    if (first) LogViewMatrices(v, "after eye-1 shift");
+                }
+                g_matrices_logged = true;
+            } else {
+                g_cb_mono.fetch_add(1, std::memory_order_relaxed);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("gate: view CB hook read faulted");
+        }
+    }
+    const std::uintptr_t r = g_orig_view_cb_build(render_view, arg2, arg3, arg4);
+    Trace("view CB build returned");
+    return r;
+}
+
+// RenderViewports builds the view constants (eye 0 and eye 1) here, before the scene view setup sets the view count:
+// set the view count to the swapchain slice count and the camera's stereo bit first.
+std::uintptr_t __fastcall HookedViewMatrices(void* render_view, void* camera, void* arg3, void* arg4) {
+    const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    if (render_view != nullptr && g_gates_on.load(std::memory_order_acquire) && GateStage() >= 2U) {
+        __try {
+            const auto v = reinterpret_cast<std::uintptr_t>(render_view);
+            if (g_vm_debug_logs.fetch_add(1, std::memory_order_relaxed) < 6U) {
+                Log("gate: view matrices caller=base+%llx view=%p cam=%p views=%u dest=%p",
+                    static_cast<unsigned long long>(ret - g_exe_base), render_view, camera,
+                    Rd<std::uint32_t>(v + hooks::kOffsetRenderViewViewCount),
+                    Rd<void*>(v + hooks::kOffsetRenderViewDestRtv));
+            }
+            if (ret == g_ret_view_matrices_rv && camera != nullptr) {
+                auto* f = static_cast<std::uint8_t*>(camera) + hooks::kOffsetCameraStereoFlags;
+                *f = static_cast<std::uint8_t>(*f | 2U);
+                g_vm_stereo_preset.fetch_add(1, std::memory_order_relaxed);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("gate: view matrices pre-hook faulted");
+        }
+    }
+    return g_orig_view_matrices(render_view, camera, arg3, arg4);
+}
+
+std::uintptr_t __fastcall HookedFrameGraphExecute(void* a1, void* a2, void* a3, void* a4) {
+    Trace("frame graph execute entry");
+    const std::uintptr_t r = g_orig_frame_graph_execute(a1, a2, a3, a4);
+    Trace("frame graph execute returned");
+    return r;
+}
+
+std::uintptr_t __fastcall HookedFrameGraphStep2(void* a1, void* a2, void* a3, void* a4) {
+    Trace("frame graph step 2 (0xe1cb50) entry");
+    const std::uintptr_t r = g_orig_frame_graph_step2(a1, a2, a3, a4);
+    Trace("frame graph step 2 (0xe1cb50) returned");
+    return r;
+}
+
+std::uintptr_t __fastcall HookedRenderMirror(void* vr, void* ctx, void* rtv, std::uint64_t flag, std::uint64_t a5) {
+    Trace("RenderMirrorTexture entry");
+    const std::uintptr_t r = g_orig_render_mirror(vr, ctx, rtv, flag, a5);
+    Trace("RenderMirrorTexture returned");
+    return r;
+}
+
+// mov r8, [rsp]; mov r9, r14; mov rax, imm64; jmp rax
+void* BuildSlot33Stub() noexcept {
+    auto* mem = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (mem == nullptr) return nullptr;
+    const std::uint8_t head[] = {0x4C, 0x8B, 0x04, 0x24, 0x4D, 0x8B, 0xCE, 0x48, 0xB8};
+    std::memcpy(mem, head, sizeof(head));
+    const auto impl = reinterpret_cast<std::uint64_t>(&VrSlot33Impl);
+    std::memcpy(mem + sizeof(head), &impl, sizeof(impl));
+    mem[sizeof(head) + 8] = 0xFF;
+    mem[sizeof(head) + 9] = 0xE0;
+    FlushInstructionCache(GetCurrentProcess(), mem, 64);
+    return mem;
+}
+
+[[nodiscard]] bool CallTargets(std::uintptr_t ret, std::uintptr_t target) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(ret - 5);
+    if (p[0] != 0xE8U) return false;
+    std::int32_t rel = 0;
+    std::memcpy(&rel, p + 1, sizeof(rel));
+    return ret + static_cast<std::intptr_t>(rel) == target;
+}
+
+[[nodiscard]] std::uintptr_t RipTarget(std::uintptr_t insn, std::size_t disp_off, std::size_t len) noexcept {
+    std::int32_t rel = 0;
+    std::memcpy(&rel, reinterpret_cast<const void*>(insn + disp_off), sizeof(rel));
+    return insn + len + static_cast<std::intptr_t>(rel);
+}
+
+// Crash finder for the gate steps: logs the first few access violations / fatal exceptions with the
+// faulting address, registers and the exe return addresses found on the stack.
+std::atomic<std::uint32_t> g_veh_logs{0};
+constexpr unsigned long MS_VC_EXCEPTION_THREAD_NAME = 1080890248UL;  // the documented SetThreadName code
+
+using TerminateProcessFn = BOOL(WINAPI*)(HANDLE process, UINT exit_code);
+using ExitProcessFn = void(WINAPI*)(UINT exit_code);
+TerminateProcessFn g_orig_terminate_process = nullptr;
+ExitProcessFn g_orig_exit_process = nullptr;
+
+BOOL WINAPI HookedTerminateProcess(HANDLE process, UINT exit_code);
+void WINAPI HookedExitProcess(UINT exit_code);
+
+void LogExitCaller(const char* what, UINT exit_code, std::uintptr_t ret) noexcept {
+    HMODULE caller_mod = nullptr;
+    wchar_t name[MAX_PATH]{};
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(ret), &caller_mod);
+    if (caller_mod != nullptr) GetModuleFileNameW(caller_mod, name, MAX_PATH);
+    Log("exit: %s(code=%u) called from %p (%ls +%llx) thread=%lu", what, exit_code, reinterpret_cast<void*>(ret), name,
+        static_cast<unsigned long long>(ret - reinterpret_cast<std::uintptr_t>(caller_mod)), GetCurrentThreadId());
+    char buf[600];
+    int n = 0;
+    int found = 0;
+    const auto* sp = reinterpret_cast<const std::uintptr_t*>(&name[0]);
+    __try {
+        for (int i = 0; i < 8192 && found < 20; ++i) {
+            const std::uintptr_t v = sp[i];
+            if (v >= g_exe_base + hooks::kCheckedTextRva && v < g_exe_base + hooks::kCheckedTextRva + hooks::kCheckedTextSize) {
+                n += std::snprintf(buf + n, sizeof(buf) - n, " %llx", static_cast<unsigned long long>(v - g_exe_base));
+                ++found;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (found > 0) Log("exit: exe values on stack:%s", buf);
+}
+
+void HookExitInAllModules() noexcept {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    int hooked = 0;
+    const char* const dlls[] = {"KERNEL32.dll", "api-ms-win-core-processthreads-l1-1-0.dll",
+                                "api-ms-win-core-processthreads-l1-1-1.dll", "KERNELBASE.dll"};
+    for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
+        for (const char* dll : dlls) {
+            void* orig = nullptr;
+            if (detour::HookModuleIat(me.hModule, dll, "TerminateProcess",
+                                      reinterpret_cast<void*>(&HookedTerminateProcess), &orig)) {
+                if (g_orig_terminate_process == nullptr) g_orig_terminate_process = reinterpret_cast<TerminateProcessFn>(orig);
+                ++hooked;
+            }
+            orig = nullptr;
+            if (detour::HookModuleIat(me.hModule, dll, "ExitProcess",
+                                      reinterpret_cast<void*>(&HookedExitProcess), &orig)) {
+                if (g_orig_exit_process == nullptr) g_orig_exit_process = reinterpret_cast<ExitProcessFn>(orig);
+                ++hooked;
+            }
+        }
+    }
+    CloseHandle(snap);
+    Log("gate: exit hooks in %d import tables", hooked);
+}
+
+BOOL WINAPI HookedTerminateProcess(HANDLE process, UINT exit_code) {
+    LogExitCaller("TerminateProcess", exit_code, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return g_orig_terminate_process(process, exit_code);
+}
+
+void WINAPI HookedExitProcess(UINT exit_code) {
+    LogExitCaller("ExitProcess", exit_code, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    g_orig_exit_process(exit_code);
+}
+LONG CALLBACK GateCrashLogger(EXCEPTION_POINTERS* info) {
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    // Skip the benign ones: debug strings, thread names, breakpoints.
+    if (code == DBG_PRINTEXCEPTION_C || code == DBG_PRINTEXCEPTION_WIDE_C || code == EXCEPTION_BREAKPOINT ||
+        code == static_cast<DWORD>(MS_VC_EXCEPTION_THREAD_NAME)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_veh_logs.fetch_add(1, std::memory_order_relaxed) >= 16U) return EXCEPTION_CONTINUE_SEARCH;
+    const CONTEXT* c = info->ContextRecord;
+    const auto in_exe = [](std::uintptr_t a) {
+        return a >= g_exe_base + hooks::kCheckedTextRva &&
+               a < g_exe_base + hooks::kCheckedTextRva + hooks::kCheckedTextSize;
+    };
+    Log("crash: code=%08lx rip=%p (exe+%llx) fault_addr=%p write=%llu", code, reinterpret_cast<void*>(c->Rip),
+        in_exe(c->Rip) ? static_cast<unsigned long long>(c->Rip - g_exe_base) : 0ULL,
+        info->ExceptionRecord->NumberParameters >= 2 ? reinterpret_cast<void*>(info->ExceptionRecord->ExceptionInformation[1]) : nullptr,
+        info->ExceptionRecord->NumberParameters >= 1 ? static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[0]) : 0ULL);
+    Log("crash: rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx",
+        c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp);
+    Log("crash: r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx",
+        c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
+    __try {
+        char buf[512];
+        int n = 0;
+        const auto* sp = reinterpret_cast<const std::uintptr_t*>(c->Rsp);
+        int found = 0;
+        for (int i = 0; i < 2048 && found < 14; ++i) {
+            if (in_exe(sp[i])) {
+                n += std::snprintf(buf + n, sizeof(buf) - n, " %llx", static_cast<unsigned long long>(sp[i] - g_exe_base));
+                ++found;
+            }
+        }
+        Log("crash: exe values on stack:%s", found > 0 ? buf : " none");
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct GateHooks {
+    hooks::ResolvedHook viewports, cam_check, trap, scene_setup, cb_build, subframe, eye1_gate, slot33, view_matrices,
+        scene_traverse, frame_graph_execute, render_mirror, frame_graph_step2;
+};
+GateHooks g_gate{};
+
+// Resolves the gate sites (each pattern once in .text) and the return addresses / globals they give.
+[[nodiscard]] bool ResolveGateSites(const hooks::ImageView& img) {
+    g_exe_base = reinterpret_cast<std::uintptr_t>(img.image_base);
+    if (!(ResolveAndLog(img, hooks::kSpecRenderViewports, g_gate.viewports) &&
+          ResolveAndLog(img, hooks::kSpecRvStereoCamCheck, g_gate.cam_check) &&
+          ResolveAndLog(img, hooks::kSpecRvDeviceTypeTrap, g_gate.trap) &&
+          ResolveAndLog(img, hooks::kSpecSceneViewSetup, g_gate.scene_setup) &&
+          ResolveAndLog(img, hooks::kSpecViewCbBuild, g_gate.cb_build) &&
+          ResolveAndLog(img, hooks::kSpecSubFrameCountRead, g_gate.subframe) &&
+          ResolveAndLog(img, hooks::kSpecEye1ViewGate, g_gate.eye1_gate) &&
+          ResolveAndLog(img, hooks::kSpecVrSlot33, g_gate.slot33) &&
+          ResolveAndLog(img, hooks::kSpecViewMatrices, g_gate.view_matrices) &&
+          ResolveAndLog(img, hooks::kSpecSceneTraverse, g_gate.scene_traverse) &&
+          ResolveAndLog(img, hooks::kSpecFrameGraphExecute, g_gate.frame_graph_execute) &&
+          ResolveAndLog(img, hooks::kSpecRenderMirrorTexture, g_gate.render_mirror) &&
+          ResolveAndLog(img, hooks::kSpecFrameGraphStep2, g_gate.frame_graph_step2))) {
+        return false;
+    }
+    g_ret_slot33_first = g_gate.cam_check.address + (hooks::kRvaRvSlot33FirstCallRet - hooks::kRvaRvStereoCamCheck);
+    g_ret_scene_setup = g_gate.trap.address + (hooks::kRvaRvSceneSetupCallRet - hooks::kRvaRvDeviceTypeTrap);
+    g_ret_cb_build = g_gate.eye1_gate.address + (hooks::kRvaViewCbBuildRetInViewMatrices - hooks::kRvaEye1ViewGate);
+    const std::uint8_t slot33_call[] = {0xFF, 0x90, 0x08, 0x01, 0x00, 0x00};  // call [rax + slot 33]
+    const bool ok_slot33_site = std::memcmp(reinterpret_cast<const void*>(g_ret_slot33_first - 6), slot33_call, 6) == 0;
+    const bool ok_scene_call = CallTargets(g_ret_scene_setup, g_gate.scene_setup.address);
+    g_ret_view_matrices_rv =
+        g_gate.cam_check.address + (hooks::kRvaRvViewMatricesCallRet - hooks::kRvaRvStereoCamCheck);
+    const bool ok_cb_call = CallTargets(g_ret_cb_build, g_gate.cb_build.address) &&
+                            CallTargets(g_ret_view_matrices_rv, g_gate.view_matrices.address);
+    g_ret_scene_traverse =
+        g_gate.scene_setup.address + (hooks::kRvaSceneTraverseCallRet - hooks::kRvaSceneViewSetup);
+    const bool ok_traverse_call = CallTargets(g_ret_scene_traverse, g_gate.scene_traverse.address);
+    const std::uintptr_t subframe = RipTarget(g_gate.subframe.address, 2, 6);
+    const std::uintptr_t rd_global = RipTarget(g_gate.eye1_gate.address, 3, 7);
+    const bool ok_globals = subframe - g_exe_base == hooks::kRvaSubFrameCountGlobal &&
+                            rd_global - g_exe_base == hooks::kRvaRenderDeviceGlobal;
+    Log("gate: sites slot33-ret=%d scene-call=%d cb-call=%d globals=%d (subframes=base+%llx rd=base+%llx)",
+        ok_slot33_site ? 1 : 0, ok_scene_call ? 1 : 0, ok_cb_call ? 1 : 0, ok_globals ? 1 : 0,
+        static_cast<unsigned long long>(subframe - g_exe_base),
+        static_cast<unsigned long long>(rd_global - g_exe_base));
+    if (!(ok_slot33_site && ok_scene_call && ok_cb_call && ok_traverse_call && ok_globals)) return false;
+    g_subframe_count = reinterpret_cast<std::uint32_t*>(subframe);
+    g_render_device_global = reinterpret_cast<void* const*>(rd_global);
+    g_vr_device_global = reinterpret_cast<void* const*>(g_exe_base + hooks::kRvaVrDeviceGlobal);
+    return true;
+}
+
 void __fastcall HookedRenderDevicePresent(void* render_device) {
     if (g_install_complete.load(std::memory_order_acquire)) {
         PollGlacierHotkeys();
@@ -517,7 +1121,9 @@ void __fastcall HookedRenderDevicePresent(void* render_device) {
         }
     }
 
+    Trace("ZRenderDevice::Present entry");
     g_orig_render_present(render_device);
+    Trace("ZRenderDevice::Present returned");
 }
 
 void __fastcall HookedCameraDataReceiver(const void* camera_data, std::uint32_t view_index) {
@@ -661,6 +1267,52 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         return false;
     }
 
+    // Stereo gate hooks (#294 live gates step). RenderViewports is hooked at every stage (stage 0 only logs);
+    // the scene view setup, CB builder and slot 33 only from stage 2.
+    const std::uint32_t stage = GateStage();
+    const bool gate_sites = ResolveGateSites(img);
+    if (!gate_sites) {
+        Log("gate: gate sites not verified; gate steps disabled (stage %u ignored)", stage);
+    } else {
+        bool ok = detour::InstallInline(reinterpret_cast<void*>(g_gate.viewports.address),
+                                        reinterpret_cast<void*>(&HookedRenderViewports),
+                                        reinterpret_cast<void**>(&g_orig_render_viewports));
+        if (ok && stage >= 2U) {
+            ok = detour::InstallInline(reinterpret_cast<void*>(g_gate.scene_setup.address),
+                                       reinterpret_cast<void*>(&HookedSceneViewSetup),
+                                       reinterpret_cast<void**>(&g_orig_scene_view_setup)) &&
+                 detour::InstallInline(reinterpret_cast<void*>(g_gate.cb_build.address),
+                                       reinterpret_cast<void*>(&HookedViewCbBuild),
+                                       reinterpret_cast<void**>(&g_orig_view_cb_build)) &&
+                 detour::InstallInline(reinterpret_cast<void*>(g_gate.view_matrices.address),
+                                       reinterpret_cast<void*>(&HookedViewMatrices),
+                                       reinterpret_cast<void**>(&g_orig_view_matrices)) &&
+                 detour::InstallInline(reinterpret_cast<void*>(g_gate.scene_traverse.address),
+                                       reinterpret_cast<void*>(&HookedSceneTraverse),
+                                       reinterpret_cast<void**>(&g_orig_scene_traverse)) &&
+                 detour::InstallInline(reinterpret_cast<void*>(g_gate.frame_graph_execute.address),
+                                       reinterpret_cast<void*>(&HookedFrameGraphExecute),
+                                       reinterpret_cast<void**>(&g_orig_frame_graph_execute)) &&
+                 detour::InstallInline(reinterpret_cast<void*>(g_gate.frame_graph_step2.address),
+                                       reinterpret_cast<void*>(&HookedFrameGraphStep2),
+                                       reinterpret_cast<void**>(&g_orig_frame_graph_step2)) &&
+                 detour::InstallInline(reinterpret_cast<void*>(g_gate.render_mirror.address),
+                                       reinterpret_cast<void*>(&HookedRenderMirror),
+                                       reinterpret_cast<void**>(&g_orig_render_mirror));
+        }
+        if (!ok) {
+            Log("detour: failed to hook a stereo gate site; rolling back to flat");
+            detour::Shutdown();
+            return false;
+        }
+        if (stage >= 1U) {
+            AddVectoredExceptionHandler(0, &GateCrashLogger);
+            HookExitInAllModules();
+        }
+        Log("gate: stage %u hooks in (RenderViewports%s)", stage,
+            stage >= 2U ? ", scene view setup, scene traversal, view CB builder, view matrices" : "");
+    }
+
     // Vtable capture hooks go in last, after every inline hook succeeded, so no later failure can leave them behind.
     if (g_resolved.dummy_vtable.ok()) {
         auto** vtable = reinterpret_cast<void**>(g_resolved.dummy_vtable.address);
@@ -673,9 +1325,17 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         const bool ok61 = HookDummyVtableSlot(
             vtable, 61, reinterpret_cast<void*>(&HookedDummySlot61),
             reinterpret_cast<void**>(&g_orig_dummy_slot61));
-        Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 61=%d]",
-            ok13 ? 1 : 0, ok14 ? 1 : 0, ok61 ? 1 : 0);
-        if (!(ok13 && ok14 && ok61)) {
+        bool ok33 = true;
+        if (gate_sites && stage >= 2U) {
+            void* const stub = BuildSlot33Stub();
+            ok33 = stub != nullptr &&
+                   reinterpret_cast<std::uintptr_t>(vtable[hooks::kVtableSlotRenderCameraNode]) == g_gate.slot33.address &&
+                   HookDummyVtableSlot(vtable, hooks::kVtableSlotRenderCameraNode, stub,
+                                       reinterpret_cast<void**>(&g_orig_vr_slot33));
+        }
+        Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 61=%d 33=%d]",
+            ok13 ? 1 : 0, ok14 ? 1 : 0, ok61 ? 1 : 0, (gate_sites && stage >= 2U) ? (ok33 ? 1 : 0) : -1);
+        if (!(ok13 && ok14 && ok61 && ok33)) {
             // Roll the whole install back: vtable slots, inline hooks and captured state.
             const bool restored = RestoreDummyVtableHooks();
             detour::Shutdown();

@@ -316,6 +316,167 @@ inline constexpr HookSpec kSpecCameraDataReceiver{
 };
 
 // ---------------------------------------------------------------------------
+// Stereo render gates (#294 live gates step; build 27297822 map rows 18 to 27)
+// ---------------------------------------------------------------------------
+
+/** @brief Row 18: `ZRenderManager::RenderViewports` entry (`rcx` = render manager). */
+inline constexpr std::size_t kRvaRenderViewports = 0xea25d0;
+/** @brief Row 19: stereo camera check inside RenderViewports; its first slot 33 call returns to `0xea2c8c`. */
+inline constexpr std::size_t kRvaRvStereoCamCheck = 0xea2c53;
+inline constexpr std::size_t kRvaRvSlot33FirstCallRet = 0xea2c8c;
+/** @brief Row 20: RenderViewports device-type trap (`slot1() != 2` clears the bind flag). */
+inline constexpr std::size_t kRvaRvDeviceTypeTrap = 0xea3d49;
+/** @brief Row 20: RenderViewports scene setup call to `0xef9fd0`, return address `0xea3e5e`. */
+inline constexpr std::size_t kRvaRvSceneSetupCallRet = 0xea3e5e;
+/** @brief Row 21: scene view setup (`RenderTraverseRGN` dest/view-count setup) entry; arg 9 is the bind flag. */
+inline constexpr std::size_t kRvaSceneViewSetup = 0xef9fd0;
+/** @brief Row 22: per-view constant-buffer builder `0xd788e0` (`rcx` = ZRenderView); called from `0xefa460`, return `0xefabff`. */
+inline constexpr std::size_t kRvaViewCbBuild = 0xd788e0;
+inline constexpr std::size_t kRvaViewCbBuildRetInViewMatrices = 0xefabff;
+/** @brief Row 28: view-matrix function `0xefa460` (`rcx` = ZRenderView, `rdx` = camera node); RenderViewports calls it
+ *         at `0xea2f43` (return `0xea2f48`) before the scene view setup, so the view count must be 2 already there. */
+inline constexpr std::size_t kRvaViewMatrices = 0xefa460;
+inline constexpr std::size_t kRvaRvViewMatricesCallRet = 0xea2f48;
+/** @brief Row 29: scene traversal entry `0xef9b20`, called only from the scene view setup (at `0xefa1aa`, return `0xefa1af`)
+ *         after it wrote the view's dest fields; it reaches `RenderTraverseCamera` `0xefb400` (via `0xef9e70`). Arg 5 = ZRenderView. */
+inline constexpr std::size_t kRvaSceneTraverse = 0xef9b20;
+inline constexpr std::size_t kRvaSceneTraverseCallRet = 0xefa1af;
+/** @brief Row 23: read of the reprojection sub-frame count global (`mov ebx, [rip+disp32]`). */
+inline constexpr std::size_t kRvaSubFrameCountRead = 0xea2846;
+inline constexpr std::size_t kRvaSubFrameCountGlobal = 0x6832990;
+/** @brief Row 24: Eye-1 view gate (`mov rcx, [rip+disp32]` loads the render device global). */
+inline constexpr std::size_t kRvaEye1ViewGate = 0xefa70c;
+inline constexpr std::size_t kRvaRenderDeviceGlobal = 0x5fbdde8;
+inline constexpr std::size_t kRvaVrDeviceGlobal = 0x5fbde08;
+inline constexpr std::size_t kRvaRenderManagerSingleton = 0x5fa6140;
+/** @brief Row 25: `ZRenderVRDeviceBase` slot 33 (`GetRenderCameraNode(eye)`) and slot 1 (`GetDeviceType`). */
+inline constexpr std::size_t kRvaVrSlot33 = 0xef9a00;
+inline constexpr std::size_t kVtableSlotRenderCameraNode = 33;
+inline constexpr std::size_t kVtableOffsetRenderCameraNode = 0x108;
+static_assert(kVtableSlotRenderCameraNode * 8 == kVtableOffsetRenderCameraNode);
+
+/** @brief Row 26: field offsets used by the gate steps. */
+inline constexpr std::size_t kOffsetRenderManagerRenderDevice = 0x17ca8;
+inline constexpr std::size_t kOffsetRenderDeviceStereoGate = 0x4c;
+inline constexpr std::size_t kOffsetVrMultiViewQuad = 0x2ab;
+inline constexpr std::size_t kOffsetVrDeviceType = 0x464;
+inline constexpr std::size_t kOffsetVrStateMachine = 0x468;
+inline constexpr std::size_t kOffsetVrSwapChain = 0x200;
+inline constexpr std::size_t kOffsetVrSwapChainIndex = 0x784;
+inline constexpr std::size_t kOffsetVrCameraNodes = 0x1f0;
+inline constexpr std::size_t kOffsetCameraStereoFlags = 0x2cc;
+inline constexpr std::size_t kOffsetCameraKind = 0x2e;
+inline constexpr std::size_t kOffsetSwapChainTextures = 0x10;
+inline constexpr std::size_t kOffsetSwapChainArrayRtvs = 0x20;
+inline constexpr std::size_t kOffsetSwapChainArraySrvs = 0x40;
+inline constexpr std::size_t kOffsetSwapChainSlice1Srvs = 0x50;
+inline constexpr std::size_t kOffsetViewTexture = 0x28;
+inline constexpr std::size_t kOffsetTextureWidth = 0x38;
+inline constexpr std::size_t kOffsetTextureHeight = 0x3c;
+inline constexpr std::size_t kOffsetTextureArraySize = 0x52;
+/** @brief Row 27: ZRenderView fields: dest RTV, size, view count, and the per-eye matrices. */
+inline constexpr std::size_t kOffsetRenderViewDestRtv = 0x70;
+inline constexpr std::size_t kOffsetRenderViewWidth = 0x88;
+inline constexpr std::size_t kOffsetRenderViewHeight = 0x8c;
+inline constexpr std::size_t kOffsetRenderViewViewCount = 0x90;
+inline constexpr std::size_t kOffsetRenderViewWorldEye0 = 0xdf0;
+inline constexpr std::size_t kOffsetRenderViewWorldEye1 = 0xe30;
+inline constexpr std::size_t kOffsetRenderViewMatE70 = 0xe70;
+inline constexpr std::size_t kOffsetRenderViewMatEb0 = 0xeb0;
+inline constexpr std::size_t kOffsetRenderViewViewEye0 = 0xef0;
+inline constexpr std::size_t kOffsetRenderViewViewEye1 = 0xf30;
+inline constexpr std::size_t kOffsetRenderViewMatF70 = 0xf70;
+inline constexpr std::size_t kOffsetRenderViewMatFb0 = 0xfb0;
+inline constexpr std::size_t kOffsetRenderViewProjEye0 = 0xff0;
+inline constexpr std::size_t kOffsetRenderViewProjEye1 = 0x1030;
+
+inline constexpr HookSpec kSpecRenderViewports{
+    "ZRenderManager::RenderViewports",
+    kRvaRenderViewports,
+    "48 89 54 24 10 48 89 4C 24 08 41 54 41 56 41 57 48 81 EC B0 02 00 00 4C 8B E1 4C 8B F2",
+    true,
+};
+inline constexpr HookSpec kSpecRvStereoCamCheck{
+    "RenderViewports stereo camera check",
+    kRvaRvStereoCamCheck,
+    "49 8D 9C 24 C8 7C 01 00 80 78 4C 00 0F 84 ?? ?? ?? ?? 48 8B 0B",
+    true,
+};
+inline constexpr HookSpec kSpecRvDeviceTypeTrap{
+    "RenderViewports device-type trap",
+    kRvaRvDeviceTypeTrap,
+    "48 8B 86 A8 7C 01 00 80 78 4C 00 74 72 48 8B 9E C8 7C 01 00",
+    true,
+};
+inline constexpr HookSpec kSpecSceneViewSetup{
+    "SceneViewSetup (0xef9fd0)",
+    kRvaSceneViewSetup,
+    "40 53 55 48 83 EC 58 48 8B D9 49 8B 48 58 4D 8B D1",
+    true,
+};
+inline constexpr HookSpec kSpecViewCbBuild{
+    "ViewConstantBufferBuild (0xd788e0)",
+    kRvaViewCbBuild,
+    "40 53 48 81 EC 20 0D 00 00 44 8B 89 8C 00 00 00 48 8D 54 24 20",
+    true,
+};
+inline constexpr HookSpec kSpecViewMatrices{
+    "ViewMatrices (0xefa460)",
+    kRvaViewMatrices,
+    "48 8B C4 48 89 58 08 57 48 81 EC C0 02 00 00 C5 FC 10 42 30",
+    true,
+};
+inline constexpr HookSpec kSpecSceneTraverse{
+    "SceneTraverse (0xef9b20)",
+    kRvaSceneTraverse,
+    "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 56 41 57 48 8B EC 48 83 EC 70 48 8B D9 4D 8B F9",
+    true,
+};
+/** @brief Row 30: frame graph execute `0xe1f470` (called by RenderViewports at `0xea3f17`) and
+ *         `ZRenderVRDeviceBase::RenderMirrorTexture` `0xf0f280` (called at `0xea4146`); trace hooks only. */
+inline constexpr std::size_t kRvaFrameGraphExecute = 0xe1f470;
+inline constexpr std::size_t kRvaRenderMirrorTexture = 0xf0f280;
+inline constexpr HookSpec kSpecFrameGraphExecute{
+    "FrameGraphExecute (0xe1f470)",
+    kRvaFrameGraphExecute,
+    "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B B1 00 04 00 00 48 8B D9",
+    true,
+};
+inline constexpr HookSpec kSpecRenderMirrorTexture{
+    "ZRenderVRDeviceBase::RenderMirrorTexture",
+    kRvaRenderMirrorTexture,
+    "48 8B C4 44 88 48 20 4C 89 40 18 41 55",
+    true,
+};
+/** @brief Row 31: frame graph step `0xe1cb50` (RenderViewports sets the graph state to 2 and calls it at `0xea3ef3`,
+ *         then state 3 and `0xe28810`, then the execute `0xe1f470`); trace hook only. */
+inline constexpr std::size_t kRvaFrameGraphStep2 = 0xe1cb50;
+inline constexpr HookSpec kSpecFrameGraphStep2{
+    "FrameGraphStep2 (0xe1cb50)",
+    kRvaFrameGraphStep2,
+    "48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 78 4C 8B E1 45",
+    true,
+};
+inline constexpr HookSpec kSpecSubFrameCountRead{
+    "RenderViewports sub-frame count read",
+    kRvaSubFrameCountRead,
+    "8B 1D ?? ?? ?? ?? 4C 8B 84 24 A8 00 00 00 49 8B 8C 24 F8 25 02 00",
+    true,
+};
+inline constexpr HookSpec kSpecEye1ViewGate{
+    "Eye-1 view gate",
+    kRvaEye1ViewGate,
+    "48 8B 0D ?? ?? ?? ?? 80 79 4C 00 0F 84 ?? ?? ?? ?? 48 8B 89 10 07 00 00",
+    true,
+};
+inline constexpr HookSpec kSpecVrSlot33{
+    "ZRenderVRDeviceBase::GetRenderCameraNode (slot 33)",
+    kRvaVrSlot33,
+    "48 63 C2 48 8B 84 C1 F0 01 00 00 C3",
+    true,
+};
+
+// ---------------------------------------------------------------------------
 // Portable Masked Byte-Pattern Scanner & RVA-First / `.text`-Fallback Resolver
 // ---------------------------------------------------------------------------
 
