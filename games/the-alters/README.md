@@ -29,9 +29,9 @@ stays the engine's own.
    When called from `ULocalPlayer::GetProjectionData`, it records the game camera's FOV
    (`FMinimalViewInfo.FOV`, the float 0x18 bytes after the rotation) for that eye.
 5. **Slot 12, `GetStereoProjectionMatrix`:** calls the original (reversed-Z, infinite far), then,
-   if a usable game FOV (finite, 20 to 170 degrees) was recorded, rebuilds `M00 = 1/tan(fov/2)`
-   and `M11 = M00 · W/H` (W/H taken from the original as `M11 / M00`), and sets the off-axis
-   convergence term `M[2][0] = ∓M00 · (ipd/2) / convergence` (left minus, right plus). The
+   if a usable game FOV (finite, 20 to 170 degrees) was recorded, rebuilds `M[0][0] = 1/tan(fov/2)`
+   and `M[1][1] = M[0][0] · W/H` (W/H taken from the original as `M[1][1] / M[0][0]`), and sets the off-axis
+   convergence term `M[2][0] = ∓M[0][0] · (ipd/2) / convergence` (left minus, right plus). The
    original ignores the view index; ours uses it.
 
 The GEngine RVA (`0x9d26990`) and the `GetProjectionData` return RVA (`0x3a38905`) are fixed
@@ -100,5 +100,5 @@ explicit. To uninstall, delete `dxgi.dll` from the game folder.
 ## Log (`flat3d-alters.log`, beside the exe)
 
 Attach, ini values, the GEngine wait, the device found, the vtable and slot RVAs, the patch,
-the first eight calls to each slot (view index, location delta, FOV used, `M00`/`M11`/`M20`),
+the first eight calls to each slot (view index, location delta, FOV used, `M[0][0]`/`M[1][1]`/`M[2][0]`),
 then a summary every 600 projection calls.
