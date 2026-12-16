@@ -478,6 +478,7 @@ std::uint64_t HookSetViews(void* self, void* views, void* count, void* a4, void*
         bool ok = false;
         __try {
             std::memcpy(rec1, game[0].rec, sizeof(rec1));
+            *reinterpret_cast<std::int32_t*>(rec1 + 0x89c) = 1;  // the record's own view index (ChatGPT trace): view 1
             list2[0] = game[0];
             list2[1] = Entry{game[0].rs, rec1};
             ok = true;
