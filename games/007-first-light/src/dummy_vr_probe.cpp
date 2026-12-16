@@ -1096,9 +1096,20 @@ std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg
                 saved_proj[8], proj[8], c);
         }
     }
+    // Stage 6 TAA test (ini eye_view_reset=1): set the view's byte +0xab for the eye pass (when set, the view-matrix
+    // function takes the previous-frame world from its own current values instead of camera +0x210; candidate
+    // "history reset" flag). Restored after the pass. (Ruled out first: camera +0x210 is not a matrix on this camera.)
+    std::uint8_t* reset_flag = nullptr;
+    std::uint8_t saved_flag = 0;
+    if (GateStage() >= 6U && ActiveConfig().eye_view_reset && render_view != nullptr) {
+        reset_flag = static_cast<std::uint8_t*>(render_view) + hooks::kOffsetRenderViewAb;
+        saved_flag = *reset_flag;
+        *reset_flag = 1U;
+    }
     t_pass_view = render_view;
     const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
     t_pass_view = nullptr;
+    if (reset_flag != nullptr) *reset_flag = saved_flag;
     if (proj != nullptr) std::memcpy(proj, saved_proj, sizeof(saved_proj));
     if (pos != nullptr) std::memcpy(pos, saved, sizeof(saved));
     return r;
@@ -1108,6 +1119,22 @@ std::uintptr_t __fastcall HookedSceneTraverse(void* arg1, void* arg2, void* came
     const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     if (t_two_pass == 1 && ret == g_ret_scene_traverse) {
         return ExtraPassTraverse(arg1, arg2, camera, arg4, render_view);
+    }
+    if (t_two_pass == 2 && ret == g_ret_scene_traverse && GateStage() >= 6U) {
+        // The normal pass: either run it (and keep its 0x18-byte result for later) or, with skip_normal_scene,
+        // skip its scene traversal and hand back the last result.
+        static std::uint8_t s_last_rect[0x18];
+        static bool s_have_rect = false;
+        if (ActiveConfig().skip_normal_scene && s_have_rect && arg1 != nullptr) {
+            std::memcpy(arg1, s_last_rect, sizeof(s_last_rect));
+            return reinterpret_cast<std::uintptr_t>(arg1);
+        }
+        const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+        if (r != 0) {
+            std::memcpy(s_last_rect, reinterpret_cast<const void*>(r), sizeof(s_last_rect));
+            s_have_rect = true;
+        }
+        return r;
     }
     if (t_scene_setup_ours && ret == g_ret_scene_traverse && render_view != nullptr) {
         __try {

@@ -63,6 +63,14 @@ struct GlacierConfig {
     bool test_keep_focus = false;
     /** @brief Stage 6: distance (metres) with zero disparity (off-axis projection shift). */
     float convergence_m = 2.0f;
+    /** @brief Stage 6 test: skip the normal pass's scene traversal (the HUD-only frame experiment). */
+    bool skip_normal_scene = false;
+    /** @brief Stage 6: draw the eye pair over the backbuffer (0 shows the game's own frame). */
+    bool pair_composite = true;
+    /** @brief Stage 6: composite with a pixel shader (eye + HUD layer) instead of plain copies. */
+    bool composite_shader = false;
+    /** @brief Stage 6 TAA test: set view byte +0xab during the eye passes. */
+    bool eye_view_reset = false;
 
     /** @brief Converts `ipd_mm` into Glacier's metres representation (`0.0640f` for `64.0 mm`). */
     [[nodiscard]] constexpr float ipd_metres() const noexcept {
@@ -151,6 +159,9 @@ void RequestStereoModeToggle() noexcept;
 
 /** @brief Test input for live runs without focus: hold `vk` (0 = release) on the DI keyboard and GetAsyncKeyState. */
 void SetInjectedTestKey(UINT vk) noexcept;
+
+/** @brief Test input: hold pad 0's right stick X at `rx` (0 = release) through XInputGetState. */
+void SetInjectedTurn(int rx) noexcept;
 
 [[nodiscard]] ID3D12Device* CapturedD3D12Device() noexcept;
 

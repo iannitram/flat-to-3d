@@ -115,6 +115,14 @@ void LoadIniConfig() {
         } else if (key == "convergence_m") {
             const float parsed = std::strtof(val.c_str(), nullptr);
             if (parsed >= 0.0f && parsed <= 1000.0f) g_config.convergence_m = parsed;
+        } else if (key == "skip_normal_scene") {
+            g_config.skip_normal_scene = (val == "1");
+        } else if (key == "eye_view_reset") {
+            g_config.eye_view_reset = (val == "1");
+        } else if (key == "composite_shader") {
+            g_config.composite_shader = (val == "1");
+        } else if (key == "pair_composite") {
+            g_config.pair_composite = (val != "0");
         } else if (key == "test_keep_focus") {
             g_config.test_keep_focus = (val == "1");
         } else if (key == "two_pass_order") {
@@ -357,6 +365,54 @@ HRESULT STDMETHODCALLTYPE HkCreateDevice(void* di, REFGUID guid, void** out, IUn
 }
 
 }  // namespace
+
+// Test turning without a controller: the exe's XInputGetState reports a connected pad 0 with the right stick held.
+struct XiState {  // XINPUT_STATE
+    DWORD dwPacketNumber;
+    WORD wButtons;
+    BYTE bLeftTrigger;
+    BYTE bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XiState*);
+XInputGetStateFn g_orig_xigs = nullptr;
+std::atomic<int> g_turn_rx{0};
+std::atomic<bool> g_turn_hooked{false};
+DWORD g_xi_packet = 1;
+
+DWORD WINAPI HkXInputGetState(DWORD idx, XiState* st) {
+    const DWORD r = g_orig_xigs(idx, st);
+    const int rx = g_turn_rx.load();
+    if (idx == 0 && st != nullptr && rx != 0) {
+        if (r != ERROR_SUCCESS) std::memset(st, 0, sizeof(*st));
+        st->sThumbRX = static_cast<SHORT>(rx);
+        st->dwPacketNumber = ++g_xi_packet;
+        return ERROR_SUCCESS;
+    }
+    return r;
+}
+
+void SetInjectedTurn(int rx) noexcept {
+    if (!g_turn_hooked.exchange(true)) {
+        const char* const dlls[] = {"XINPUT1_4.dll", "XINPUT1_3.dll", "XINPUT9_1_0.dll", "xinput1_4.dll"};
+        bool ok = false;
+        for (const char* dll : dlls) {
+            void* orig = nullptr;
+            if (detour::HookModuleIat(GetModuleHandleW(nullptr), dll, "XInputGetState",
+                                      reinterpret_cast<void*>(&HkXInputGetState), &orig)) {
+                g_orig_xigs = reinterpret_cast<XInputGetStateFn>(orig);
+                ok = true;
+                Log("keys: XInputGetState hooked via %s", dll);
+                break;
+            }
+        }
+        if (!ok) Log("keys: XInputGetState import not found");
+    }
+    if (g_orig_xigs != nullptr) g_turn_rx.store(rx);
+}
 
 void SetInjectedTestKey(UINT vk) noexcept {
     if (!g_inject_mode.exchange(true)) {

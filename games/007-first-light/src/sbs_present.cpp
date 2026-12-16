@@ -507,9 +507,31 @@ struct PendingKey {
 PendingKey g_keys[16];
 std::size_t g_key_count = 0;
 std::size_t g_key_next = 0;
+std::uint64_t g_turn_until = 0;
+
+// Frame time: presents per 5 s window, logged with the gate stage.
+std::uint64_t g_fps_window_start = 0;
+std::uint64_t g_fps_window_presents = 0;
+void LogFrameRate() noexcept {
+    const std::uint64_t now = GetTickCount64();
+    if (g_fps_window_start == 0) g_fps_window_start = now;
+    ++g_fps_window_presents;
+    if (now - g_fps_window_start >= 5000U) {
+        const double secs = static_cast<double>(now - g_fps_window_start) / 1000.0;
+        Log("perf: stage %u %.1f fps (%.2f ms/frame) over %.1f s", ActiveConfig().gate_stage,
+            static_cast<double>(g_fps_window_presents) / secs, secs * 1000.0 / static_cast<double>(g_fps_window_presents), secs);
+        g_fps_window_start = now;
+        g_fps_window_presents = 0;
+    }
+}
 
 void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
     if (hwnd == nullptr) return;
+    if (g_turn_until != 0 && present_no >= g_turn_until) {
+        g_turn_until = 0;
+        SetInjectedTurn(0);
+        Log("keys: turning stopped");
+    }
     if (g_key_next >= g_key_count && present_no % 30U == 0U) {
         const std::wstring path = RetailFilePath(L"flat3d-keys.txt");
         FILE* f = _wfopen(path.c_str(), L"rb");
@@ -518,6 +540,15 @@ void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
             g_key_count = 0;
             g_key_next = 0;
             while (g_key_count < 16 && std::fgets(line, sizeof(line), f) != nullptr) {
+                if (line[0] == 'T') {  // "T <stick value> <presents>": turn with the right stick
+                    char* end = nullptr;
+                    const long v = std::strtol(line + 1, &end, 10);
+                    const long n = std::strtol(end, nullptr, 10);
+                    g_turn_until = present_no + static_cast<std::uint64_t>(n > 0 ? n : 300);
+                    SetInjectedTurn(static_cast<int>(v));
+                    Log("keys: turning rx=%ld for %ld presents", v, n);
+                    continue;
+                }
                 const unsigned long vk = std::strtoul(line, nullptr, 0);
                 if (vk > 0 && vk < 256) g_keys[g_key_count++] = PendingKey{static_cast<UINT>(vk), 0};
             }
@@ -549,7 +580,10 @@ void* g_eye_tex_seen[2]{nullptr, nullptr};
 ID3D12Resource* g_eye_res[2]{nullptr, nullptr};
 std::atomic<std::uint32_t> g_pair_logs{0};
 
+bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept;
+
 void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
+    if (!ActiveConfig().pair_composite) return;
     void* tex[2]{StereoEyeTexture(0), StereoEyeTexture(1)};
     if (tex[0] == nullptr || tex[1] == nullptr || g_direct_queue == nullptr) return;
     ComPtr<IDXGISwapChain3> sc3;
@@ -572,6 +606,14 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
     if (g_eye_res[0] == nullptr || g_eye_res[1] == nullptr || g_eye_res[0] == g_eye_res[1] ||
         g_d3d12_device == nullptr || !g_ring.Init(g_d3d12_device)) {
         ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+    if (ActiveConfig().composite_shader && ShaderCompositePair(backbuffer.Get(), g_eye_res[0], g_eye_res[1])) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        if (g_pair_logs.fetch_add(1) < 1U) {
+            Log("stereo: shader composite (HUD layer %s), convergence shift %d px per eye",
+                ActiveConfig().skip_normal_scene ? "on" : "off", StereoConvergenceShiftPx());
+        }
         return;
     }
     const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
@@ -625,6 +667,233 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
     }
 }
 
+// Stage 6 shader composite (#294 live gates step 5): each half = its eye (with the convergence shift) and the
+// game's HUD layer over it. With skip_normal_scene the game's own frame is only the HUD over black, so the HUD is
+// taken from the backbuffer (copied first), squeezed into each half and laid over the eye with an alpha estimated
+// from its brightness (screen depth: same position in both halves).
+constexpr char kCompositeHlsl[] = R"(
+Texture2DArray eyeL : register(t0);
+Texture2DArray eyeR : register(t1);
+Texture2D hud : register(t2);
+SamplerState smp : register(s0);
+cbuffer C : register(b0) { float shift_uv; float hud_on; float pad0; float pad1; };
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    V o; float2 t = float2((id << 1) & 2, id & 2);
+    o.uv = t; o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1); return o;
+}
+float4 ps(V i) : SV_Target {
+    float x = i.uv.x * 2.0; bool right = x >= 1.0; float u = right ? x - 1.0 : x;
+    float ue = right ? u - shift_uv : u + shift_uv;
+    float3 c = float3(0, 0, 0);
+    if (ue >= 0.0 && ue <= 1.0) {
+        c = right ? eyeR.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb : eyeL.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb;
+    }
+    float3 h = hud.SampleLevel(smp, float2(u, i.uv.y), 0).rgb * hud_on;
+    float a = saturate(max(h.r, max(h.g, h.b)) * 1.5);
+    return float4(c * (1.0 - a) + h, 1.0);
+}
+)";
+
+using D3DCompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*,
+                                      UINT, UINT, ID3DBlob**, ID3DBlob**);
+using SerializeRootSigFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**,
+                                            ID3DBlob**);
+struct ShaderComposite {
+    bool tried = false;
+    bool ready = false;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> srv_heap;  // 4 ring slots x 3 SRVs
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;  // 4 ring slots x 1 RTV
+    UINT srv_inc = 0;
+    UINT rtv_inc = 0;
+    ComPtr<ID3D12Resource> hud_tex;
+    D3D12_RESOURCE_STATES hud_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    UINT64 hud_w = 0;
+    UINT hud_h = 0;
+
+    bool Init(ID3D12Device* dev, DXGI_FORMAT fmt) noexcept {
+        if (tried) return ready;
+        tried = true;
+        HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+        HMODULE d12 = GetModuleHandleW(L"d3d12.dll");
+        auto compile = dc != nullptr ? reinterpret_cast<D3DCompileFn>(GetProcAddress(dc, "D3DCompile")) : nullptr;
+        auto serialize = d12 != nullptr ? reinterpret_cast<SerializeRootSigFn>(GetProcAddress(d12, "D3D12SerializeRootSignature")) : nullptr;
+        if (compile == nullptr || serialize == nullptr) {
+            Log("composite: D3DCompile=%p D3D12SerializeRootSignature=%p missing", reinterpret_cast<void*>(compile),
+                reinterpret_cast<void*>(serialize));
+            return false;
+        }
+        ComPtr<ID3DBlob> vs, ps, err;
+        if (FAILED(compile(kCompositeHlsl, sizeof(kCompositeHlsl) - 1, "composite", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, &err)) ||
+            FAILED(compile(kCompositeHlsl, sizeof(kCompositeHlsl) - 1, "composite", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, &err))) {
+            Log("composite: shader compile failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+            return false;
+        }
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable.NumDescriptorRanges = 1;
+        params[0].DescriptorTable.pDescriptorRanges = &range;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants.Num32BitValues = 4;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC samp{};
+        samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samp.MaxLOD = D3D12_FLOAT32_MAX;
+        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rsd{2, params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> rs_blob;
+        if (FAILED(serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &err)) ||
+            FAILED(dev->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), IID_PPV_ARGS(&root)))) {
+            Log("composite: root signature failed");
+            return false;
+        }
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = root.Get();
+        pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = fmt;
+        pd.SampleDesc.Count = 1;
+        if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
+            Log("composite: pipeline state failed");
+            return false;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap))) ||
+            FAILED(dev->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtv_heap)))) {
+            Log("composite: descriptor heaps failed");
+            return false;
+        }
+        srv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        rtv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        ready = true;
+        Log("composite: shader composite ready");
+        return true;
+    }
+
+    bool EnsureHud(ID3D12Device* dev, const D3D12_RESOURCE_DESC& bd) noexcept {
+        if (hud_tex && hud_w == bd.Width && hud_h == bd.Height) return true;
+        hud_tex.Reset();
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = bd.Width;
+        d.Height = bd.Height;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = bd.Format;
+        d.SampleDesc.Count = 1;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&hud_tex)))) {
+            return false;
+        }
+        hud_state = D3D12_RESOURCE_STATE_COPY_DEST;
+        hud_w = bd.Width;
+        hud_h = bd.Height;
+        return true;
+    }
+};
+ShaderComposite g_shader_comp;
+
+void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES a,
+             D3D12_RESOURCE_STATES b) noexcept {
+    if (a == b) return;
+    D3D12_RESOURCE_BARRIER x{};
+    x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    x.Transition.pResource = r;
+    x.Transition.Subresource = sub;
+    x.Transition.StateBefore = a;
+    x.Transition.StateAfter = b;
+    cl->ResourceBarrier(1, &x);
+}
+
+// Returns true if it drew; false to fall back to the copy composite.
+bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept {
+    const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
+    if (!g_shader_comp.Init(g_d3d12_device, bd.Format) || !g_shader_comp.EnsureHud(g_d3d12_device, bd)) return false;
+    ID3D12GraphicsCommandList* cl = g_ring.Begin();
+    if (cl == nullptr) return false;
+    const std::size_t slot = g_ring.active_slot;
+    ShaderComposite& sc = g_shader_comp;
+    const bool hud_on = ActiveConfig().skip_normal_scene;
+    const auto eye_state = static_cast<D3D12_RESOURCE_STATES>(ActiveConfig().debug_src_state);
+
+    // 1. HUD layer: copy the game's frame out of the backbuffer.
+    Barrier(cl, sc.hud_tex.Get(), 0, sc.hud_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->CopyResource(sc.hud_tex.Get(), backbuffer);
+    Barrier(cl, sc.hud_tex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    sc.hud_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Barrier(cl, eye_l, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Barrier(cl, eye_r, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    // 2. Descriptors for this ring slot.
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = sc.srv_heap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += slot * 3U * sc.srv_inc;
+    for (int e = 0; e < 2; ++e) {
+        ID3D12Resource* r = e == 0 ? eye_l : eye_r;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = r->GetDesc().Format;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2DArray.MipLevels = 1;
+        v.Texture2DArray.ArraySize = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE h{cpu.ptr + static_cast<SIZE_T>(e) * sc.srv_inc};
+        g_d3d12_device->CreateShaderResourceView(r, &v, h);
+    }
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = bd.Format;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE h{cpu.ptr + 2U * sc.srv_inc};
+        g_d3d12_device->CreateShaderResourceView(sc.hud_tex.Get(), &v, h);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = sc.rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += slot * sc.rtv_inc;
+    g_d3d12_device->CreateRenderTargetView(backbuffer, nullptr, rtv);
+
+    // 3. Draw.
+    ID3D12DescriptorHeap* heaps[] = {sc.srv_heap.Get()};
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetGraphicsRootSignature(sc.root.Get());
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = sc.srv_heap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += slot * 3U * sc.srv_inc;
+    cl->SetGraphicsRootDescriptorTable(0, gpu);
+    const D3D12_RESOURCE_DESC ed = eye_l->GetDesc();
+    const float consts[4]{static_cast<float>(StereoConvergenceShiftPx()) / static_cast<float>(ed.Width),
+                          hud_on ? 1.0f : 0.0f, 0.0f, 0.0f};
+    cl->SetGraphicsRoot32BitConstants(1, 4, consts, 0);
+    cl->SetPipelineState(sc.pso.Get());
+    const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(bd.Width), static_cast<float>(bd.Height), 0.0f, 1.0f};
+    const D3D12_RECT sr{0, 0, static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height)};
+    cl->RSSetViewports(1, &vp);
+    cl->RSSetScissorRects(1, &sr);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->DrawInstanced(3, 1, 0, 0);
+
+    Barrier(cl, eye_l, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
+    Barrier(cl, eye_r, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
+    Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    g_ring.Submit(g_direct_queue);
+    return true;
+}
+
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
                                         UINT sync_interval,
                                         UINT flags) {
@@ -632,6 +901,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
     CompositeEyesIntoBackbuffer(swap_chain);
     CompositeExtraPass(swap_chain);
     CompositeStereoPair(swap_chain);
+    LogFrameRate();
     {
         DXGI_SWAP_CHAIN_DESC kd{};
         if (SUCCEEDED(swap_chain->GetDesc(&kd))) {

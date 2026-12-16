@@ -481,6 +481,8 @@ inline constexpr std::size_t kRvaSwapChainSetDesc = 0xf13000;
 inline constexpr std::size_t kVtableSlotSwapChainSetDesc = 10;
 /** @brief Row 35: camera node projection matrix (row-vector 4x4, read by `0xefa460` from `rdx + 0x30`). */
 inline constexpr std::size_t kOffsetCameraProjection = 0x30;
+/** @brief Row 36: ZRenderView byte `+0xab`: when set, `0xefa460` skips camera `+0x210` (prev-world source). */
+inline constexpr std::size_t kOffsetRenderViewAb = 0xab;
 inline constexpr HookSpec kSpecSubFrameCountRead{
     "RenderViewports sub-frame count read",
     kRvaSubFrameCountRead,
