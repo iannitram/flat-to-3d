@@ -7,6 +7,8 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,87 @@ DECIMA_THIRD_PARTY = ROOT / "third_party" / "ds2-decima"
 TYPES_JSON = DECIMA_THIRD_PARTY / "odradek_ds2_camera_types.json"
 CHECK_PATTERNS_PY = DECIMA_THIRD_PARTY / "check_patterns.py"
 BUILD_WIN_SH = ROOT / "tools" / "build-win.sh"
+TWO_VIEWS_HPP = DS2_DIR / "include" / "ds2sbs" / "two_views.hpp"
+HOOKS_DOC = ROOT / "docs" / "hooks" / "3280350-death-stranding-2.md"
+# A local copy of the game's executable for research (never committed); tests that need it skip.
+DS2_EXE = ROOT / ".re" / "DS2.exe"
+
+SITE_RE = re.compile(
+    r'\{"(\w+)",\s*SiteGroup::(\w+),\s*SiteKind::(\w+),\s*"([^"]*)",\s*(\d+),\s*"([^"]*)",\s*"([^"]*)"\}'
+)
+
+
+def two_view_sites():
+    """(name, group, kind, pattern, offset, old, new) for every entry of two_views::kSites."""
+    text = TWO_VIEWS_HPP.read_text(encoding="utf-8")
+    body = text[text.index("kSites[] = {"):text.index("// clang-format on")]
+    return [(n, g, k, p, int(o), old, new) for n, g, k, p, o, old, new in SITE_RE.findall(body)]
+
+
+def pattern_regex(pattern: str):
+    out = b""
+    for tok in pattern.split():
+        out += b"." if tok.startswith("?") else re.escape(bytes([int(tok, 16)]))
+    return re.compile(out, re.DOTALL)
+
+
+def text_section(path: pathlib.Path) -> bytes:
+    """The raw bytes of a PE file's .text section."""
+    data = path.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe + 20)[0]
+    sec = pe + 24 + opt_size
+    for i in range(nsec):
+        off = sec + 40 * i
+        if data[off:off + 8].rstrip(b"\0") == b".text":
+            vsize, _, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+            return data[raw_ptr:raw_ptr + min(vsize, raw_size)]
+    raise AssertionError(".text not found")
+
+
+TWO_VIEW_MATH_HARNESS = r"""
+#include <cmath>
+#include <cstdio>
+#include "ds2sbs/two_views.hpp"
+using namespace ds2sbs;
+static bool near_eq(double a, double b) { return std::fabs(a - b) < 1e-5; }
+int main() {
+    two_views::ViewRect full{0, 0, 3840, 1080}, l{}, r{};
+    if (!two_views::SplitSideBySide(full, l, r)) return 1;
+    if (l.x0 != 0 || l.x1 != 1920 || r.x0 != 1920 || r.x1 != 3840 || l.y1 != 1080 || r.y0 != 0) return 2;
+    two_views::ViewRect odd{10, 4, 1931, 900};  // half = 960 & ~7 = 960
+    if (!two_views::SplitSideBySide(odd, l, r) || l.x1 != 970 || r.x0 != 970 || r.x1 != 1931) return 3;
+    two_views::ViewRect tiny{0, 0, 100, 100};
+    if (two_views::SplitSideBySide(tiny, l, r)) return 4;
+
+    decima::ViewFrustumInfo vf{};
+    vf.world_transform.position = {10.0, 20.0, 30.0};
+    vf.world_transform.orientation.col0 = {0.0f, 1.0f, 0.0f};  // right vector along +y
+    vf.near_plane = 0.1f; vf.far_plane = 1000.0f;
+    vf.left = -0.2f; vf.right = 0.2f; vf.top = 0.1f; vf.bottom = -0.1f;
+    decima::ViewFrustumInfo le = vf, re = vf;
+    two_views::OffsetEyeFrustum(le, -0.032, 3.0);
+    two_views::OffsetEyeFrustum(re, +0.032, 3.0);
+    if (!near_eq(le.world_transform.position.y, 19.968) || !near_eq(re.world_transform.position.y, 20.032)) return 5;
+    if (!near_eq(le.world_transform.position.x, 10.0) || !near_eq(re.world_transform.position.z, 30.0)) return 6;
+    // Half the width, shifted off-axis by -d * near / convergence.
+    const double s = 0.032 * 0.1 / 3.0;
+    if (!near_eq(le.right - le.left, 0.2) || !near_eq(re.right - re.left, 0.2)) return 7;
+    if (!near_eq(le.left, -0.1 + s) || !near_eq(le.right, 0.1 + s)) return 8;
+    if (!near_eq(re.left, -0.1 - s) || !near_eq(re.right, 0.1 - s)) return 9;
+    if (le.top != vf.top || le.near_plane != vf.near_plane) return 10;
+    // A point on the axis at the convergence distance projects to the same place in both eyes:
+    // camera-space x of the point is -d, the frustum centre at that depth is shift * conv / near.
+    const double zc = 3.0;
+    const double lx = 0.032, rx = -0.032;
+    const double lc = 0.5 * (le.left + le.right) * zc / le.near_plane;
+    const double rc = 0.5 * (re.left + re.right) * zc / re.near_plane;
+    if (!near_eq(lx - lc, 0.0) || !near_eq(rx - rc, 0.0)) return 11;
+    std::puts("ok");
+    return 0;
+}
+"""
 
 
 def _load_check_patterns():
@@ -240,6 +323,62 @@ class Ds2DecimaTests(unittest.TestCase):
             self.assertEqual(res_dup.returncode, 1)
             self.assertIn("2 match(es)", res_dup.stdout)
             self.assertIn("NOT OK", res_dup.stdout)
+
+    def test_two_view_site_table_is_well_formed(self):
+        sites = two_view_sites()
+        self.assertEqual(len(sites), 48)
+        names = [s[0] for s in sites]
+        self.assertEqual(len(names), len(set(names)))
+        kinds = {s[0]: s[2] for s in sites}
+        self.assertEqual(kinds["SourceSetConsumer"], "Hook")
+        self.assertEqual(kinds["CameraStateSetFromFrustum"], "Function")
+        self.assertEqual(kinds["RecordFromCamera"], "Function")
+        self.assertEqual(kinds["ViewModeArrayRead"], "RipRead")
+        self.assertEqual(sum(1 for s in sites if s[2] == "Patch"), 44)
+        self.assertEqual(sum(1 for s in sites if s[1] == "AntiAliasOff"), 4)
+        doc = HOOKS_DOC.read_text(encoding="utf-8")
+        for name, _group, kind, pattern, offset, old, new in sites:
+            toks = pattern.split()
+            old_b = old.split()
+            self.assertTrue(old_b, name)
+            # The checked bytes lie inside the pattern and agree with its fixed bytes.
+            self.assertLessEqual(offset + len(old_b), len(toks), name)
+            for i, b in enumerate(old_b):
+                t = toks[offset + i]
+                self.assertTrue(t.startswith("?") or t == b, f"{name}: byte {i}")
+            if kind == "Patch":
+                self.assertEqual(len(new.split()), len(old_b), name)
+            else:
+                self.assertEqual(new, "", name)
+            self.assertTrue(name in doc, f"{name} missing from the hook map")
+            self.assertTrue(f"`{pattern}`" in doc, f"{name}: pattern missing from the hook map")
+
+    @unittest.skipUnless(DS2_EXE.exists(), "no local DS2.exe in .re/ (research copy, never committed)")
+    def test_two_view_sites_match_once_in_ds2_exe(self):
+        text = text_section(DS2_EXE)
+        for name, _group, _kind, pattern, offset, old, _new in two_view_sites():
+            hits = [m.start() for m in pattern_regex(pattern).finditer(text)]
+            self.assertEqual(len(hits), 1, f"{name}: {len(hits)} matches in .text")
+            at = hits[0] + offset
+            self.assertEqual(text[at:at + len(old.split())], bytes.fromhex(old.replace(" ", "")), name)
+
+    def test_two_view_math_host_cxx20(self):
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++20 compiler (clang++/g++) found")
+        with tempfile.TemporaryDirectory() as td:
+            tdir = pathlib.Path(td)
+            cpp = tdir / "two_view_math.cpp"
+            exe = tdir / "two_view_math"
+            cpp.write_text(TWO_VIEW_MATH_HARNESS, encoding="utf-8")
+            comp = subprocess.run(
+                [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                 f"-I{DS2_DIR / 'include'}", str(cpp), "-o", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr + comp.stdout)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, f"two-view math check #{run.returncode} failed")
 
     def test_build_win_dry_run_default_uevr_and_ds2_install(self):
         with tempfile.TemporaryDirectory() as td:

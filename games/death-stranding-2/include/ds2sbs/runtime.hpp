@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "ds2sbs/decima_types.hpp"
+#include "ds2sbs/pattern_scan.hpp"
 #include "ds2sbs/stereo_camera.hpp"
 
 #ifdef _WIN32
@@ -33,5 +35,19 @@ void PollStereoHotkeys();
 
 /// Applies the active stereo shift to a live `decima::CameraState` instance.
 void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye);
+
+/// Copies the `copy_len`-byte prologue at `target_fn` (checked against `expected_prefix`) into a
+/// trampoline, then writes a 14-byte absolute jump to `hook_fn` over it. `copy_len` must cover
+/// whole instructions with no RIP-relative operand and be at least 14.
+bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix,
+                               std::size_t copy_len, void* hook_fn, void** out_orig_fn);
+
+/// Two real views in one frame (#446). Finds every site in `two_views::kSites` (exactly one match
+/// each, ruling 52) and checks its bytes; only when all are present does it patch and hook. If
+/// any is missing it logs which, changes nothing and returns false: the game runs flat.
+bool InstallTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module_end);
+
+/// True while the game is drawing two views side by side in its own frame.
+[[nodiscard]] bool TwoViewsActive() noexcept;
 
 }  // namespace ds2sbs

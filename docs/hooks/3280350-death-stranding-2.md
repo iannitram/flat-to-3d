@@ -35,6 +35,102 @@ Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; r
 | 10 | DXGI / D3D12 swapchain `Present` & `ExecuteCommandLists` | no `.exe` RVA required (`dxgi.dll` `CreateDXGIFactory1` / `CreateDXGIFactory2` export & COM vtable slots: `IDXGISwapChain::Present` slot 8, `ID3D12CommandQueue::ExecuteCommandLists` slot 10, `ID3D12GraphicsCommandList::RSSetViewports` slot 21, `RSSetScissorRects` slot 22) | none (`GetModuleHandleW(L"dxgi.dll")` / `GetProcAddress` + COM interface vtable wrap) | import / COM vtable architecture from `third_party/threshold-sbs/gpu.h` & `window.h`, 2026-12-13 | lead | `threshold-sbs` (`gpu_attach`, `window_present`) & `3768760-007-first-light.md` row 15 |
 | 11 | Decima 2D UI / HUD render pass boundary | `pending on-device RenderDoc / command-list viewport probe` (screen-depth `~0 px` disparity pass after world post-process and before `IDXGISwapChain::Present`) | `pending on-device pass boundary or draw-duplication arm point` | D3D12 command-list viewport/draw inspection plan (`threshold-sbs` `gpu_dup_arm(+1920)` HUD draw replay into `[0..1920)` and `[1920..3840)`), 2026-12-13 | lead | `threshold-sbs/gpu.h` (`gpu_dup_install`, `gpu_dup_arm`) for `D4` (`#447`) |
 
+## Two real views (#446)
+
+Ruling 78: stereo is two real views in one frame, never alternate-eye. The release DLL
+(`games/death-stranding-2/src/two_views.cpp`, table `include/ds2sbs/two_views.hpp`) ports the live
+probe of 2026-12-15, which rendered gameplay with both eyes side by side in one frame, each with its
+own camera, lighting and fog matching, at about 34 fps with no hang.
+
+| Exe identity | Value |
+|---|---|
+| File | `DS2.exe` |
+| SHA-256 | `bf3d1c665545930bc850d8f5df486f7395885bb729d4fd408fdb03390de0765b` |
+| Size | `117851944` bytes |
+| File version | `1.10.89.0` (`tools/re/exe_id.py` PE version resource) |
+| Researched | 2026-12-15, static (`tools/xmatch/probe.py` on a local copy) and the live probe on the same build |
+
+**How the route works.** `stereo_mode=dual` in `flat3d-decima.ini` turns it on (`ipd_mm`,
+`convergence_m` from the same file). After 300 single-view frames, the hook on the RenderSystem
+source-set consumer replaces the game's one-record view set by a 0x18-byte set of two 0xA60-byte
+records: a copy of the game's record and a copy with view index `+0x89c = 1`; flags are the OR of
+both records' `+0x898`. Each record gets half of the original rect (`+0x200` current, `+0x210`
+previous; half width rounded down to a multiple of 8) and `+0x18 = {0,0}`. Each eye's camera is
+rebuilt from the record's `ViewFrustumInfo` (`+0x20`): moved `-IPD/2` (left) or `+IPD/2` (right)
+along `orientation.col0`, horizontal frustum halved around its centre and shifted by
+`-d * near / convergence`, then `CameraStateSetFromFrustum` builds the camera, `RecordFromCamera`
+writes it into the record, and the CamSnap at `+0x430` (0x90 bytes) is copied to `+0x4c0`. Each
+frame the view-mode array (global pointer at RVA `0x6f38b30`, read by `ViewModeArrayRead`) gets
+`[1] = 1` so view 1 is post-processed. The game draws the side-by-side frame itself, so `Present`
+passes it through unchanged. Two views from the very first scene frame hung the game (cause
+unknown); hence the 300-frame warm-up.
+
+**Ruling 52.** Every site below is found by its pattern, which must match exactly once in `.text`;
+the bytes at the site are then checked (`old`). Only when every site of the enabled groups is
+found and checked does the DLL write anything; otherwise it logs each missing site
+(`ruling-52: two-views site ...`) and the game runs flat with nothing changed. `AntiAliasOff`
+sites are needed only with `ds2_aa_off=1` (the default). Matches were counted in `.text` of the
+build above with `probe.py count` and `tools/re/test_ds2_decima.py`.
+
+| Site | Group | Kind | RVA | Pattern | Site offset | Bytes | Matches | How found |
+|---|---|---|---|---|---|---|---|---|
+| SourceSetConsumer | Core | Hook | `0x25d3150` | `48 8B C4 56 41 56 48 81 EC 48 01 00 00 48 83 B9 A8 00 00 00 00` | +0 | checks `48 8B C4 56 41 56 48 81 EC 48 01 00 00 48 83 B9 A8 00 00 00 00` | 1 | live probe 2026-12-15 (RenderSystem source-set consumer, called from RepresentationManagerGame); prologue pattern |
+| CameraStateSetFromFrustum | Core | Function | `0x2731730` | `48 89 5C 24 18 56 57 41 56 48 81 EC F0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 E0 00 00 00 C5 FC 10 02` | +0 | checks `48 89 5C 24 18 56 57 41 56 48 81 EC F0 00 00 00` | 1 | peer-style prologue pattern from the probe build; probe.py count |
+| RecordFromCamera | Core | Function | `0x263e310` | `48 8B C4 48 89 58 10 48 89 70 18 57 41 56 41 57 48 81 EC A0 00 00 00` | +0 | checks `48 8B C4 48 89 58 10 48 89 70 18` | 1 | live probe 2026-12-15 (fills record +0x20..+0x1ff, +0x2f0, +0x430, +0x570, +0x7f0); prologue pattern |
+| ViewModeArrayRead | Core | RipRead | `0x2509e70` | `48 8B 05 ?? ?? ?? ?? 41 80 3C 06 01 0F 87 ?? ?? ?? ?? C5 FC 10 85 B0 00 00 00` | +0 | checks `48 8B 05` | 1 | probe.py callers of the view-mode array pointer; the read in PostProcessingJobID; disp32 at +3, next at +7 |
+| PrioritizeLightsViewLoop | Core | Patch | `0x2600af5` | `48 63 35 ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 33 DB 89 75 9F` | +0 | `48 63 35 5C 5D C6 03` -> `48 63 32 48 FF CE 90` | 1 | live probe 2026-12-15: view 1's light list was never built; `movsxd rsi,[rip+X]` -> `movsxd rsi,[rdx]; dec rsi; nop` |
+| ApplyColorizeMainView | Core | Patch | `0x2603978` | `3B F2 75 04 33 C9 EB 05 B9 01 00 00 00` | +2 | `75 04` -> `90 90` | 1 | live probe 2026-12-15: non-main views got a raw copy; pattern starts 2 bytes before at `cmp esi, edx` |
+| WaterSurfaceDepth | Core | Patch | `0x26013c6` | `0F 85 ?? ?? ?? ?? 48 8B 3D ?? ?? ?? ?? 8B DE 83 E3 03` | +0 | `0F 85 ED 00 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| VolumeLightAmount | Core | Patch | `0x2601a00` | `0F 85 ?? ?? ?? ?? 4C 8B 3D ?? ?? ?? ?? 8B DF 83 E3 03` | +0 | `0F 85 19 03 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightComposeMirrorSkip | Core | Patch | `0x2603429` | `74 19 E8 ?? ?? ?? ?? 48 85 C0 74 0F E8 ?? ?? ?? ?? 80 78 63 00 0F 85 ?? ?? ?? ?? 48 8B 8F 80 00 00 00` | +0 | `74 19` -> `EB 19` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightComposeDdgiPass0 | Core | Patch | `0x2603569` | `0F 85 ?? ?? ?? ?? 4C 8B 35 ?? ?? ?? ?? 8B DE B9 10 12 00 00` | +0 | `0F 85 B8 00 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| FullResCustomForward | Core | Patch | `0x26043f6` | `0F 85 ?? ?? ?? ?? 48 8B 35 ?? ?? ?? ?? 8B DF 83 E3 03` | +0 | `0F 85 C3 01 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ForwardBgFgOutlineBg | Core | Patch | `0x2604f95` | `75 76 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8B 85 80 00 00 00` | +0 | `75 76` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ForwardBgFgOutlineFg | Core | Patch | `0x2604fd4` | `75 37 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8B 85 80 00 00 00` | +0 | `75 37` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| GBufferFinalizeMirrorFlag | Core | Patch | `0x2601f2b` | `74 1A E8 ?? ?? ?? ?? 48 85 C0 74 10 E8 ?? ?? ?? ?? 80 78 63 00` | +0 | `74 1A` -> `EB 1A` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| GBufferFinalizeFull | Core | Patch | `0x2601fa1` | `0F 85 ?? ?? ?? ?? 4C 8B C6 48 8B D3 49 8B CE` | +0 | `0F 85 F9 01 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| SsaoJob | Core | Patch | `0x2602486` | `0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 78 62 00` | +0 | `0F 84 88 00 00 00` -> `E9 89 00 00 00 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| SsaoMainPath | Core | Patch | `0x25f668d` | `0F 95 C3 88 5C 24 68 E8 ?? ?? ?? ?? 48 85 C0` | +0 | `0F 95 C3` -> `30 DB 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ColorizeVolumetricFog | Core | Patch | `0x258d440` | `74 03 44 8B F9 4C 8B AA 38 01 00 00 C4 41 78 10 B6 00 02 00 00` | +0 | `74 03` -> `EB 03` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ColorizeRealSrv | Core | Patch | `0x258d68a` | `74 32 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8B 15 ?? ?? ?? ??` | +0 | `74 32` -> `EB 32` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ComposeMainFlag | Core | Patch | `0x255bc26` | `0F 94 C3 88 5C 24 40 E8 ?? ?? ?? ?? 48 85 C0` | +0 | `0F 94 C3` -> `B3 01 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ComposePipeline | Core | Patch | `0x255d34b` | `8B 05 ?? ?? ?? ?? C5 78 28 8C 24 50 4E 00 00 41 39 85 9C 08 00 00 75 1B` | +22 | `75 1B` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ComposeSubPass | Core | Patch | `0x255d53d` | `75 0B 48 8B D6 49 8B CE E8 ?? ?? ?? ?? 41 B9 C6 D3 D7 59` | +0 | `75 0B` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ComposeRealTexture | Core | Patch | `0x255d5e3` | `75 14 48 8B 0D ?? ?? ?? ?? 4C 8D 84 24 E0 06 00 00 E8 ?? ?? ?? ??` | +0 | `75 14` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| DdgiSampling | Core | Patch | `0x2598a94` | `75 25 41 0F B7 50 04 BE 01 00 00 00 0F B6 C2` | +0 | `75 25` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ForwardDrawMainPath | Core | Patch | `0x2545614` | `75 39 8B 53 20 8D 0C 89 48 8B 05 ?? ?? ?? ??` | +0 | `75 39` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ForwardRealSrv | Core | Patch | `0x2543e3e` | `74 36 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 84 24 9C 00 00 00 00` | +0 | `74 36` -> `EB 36` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ForwardMode | Core | Patch | `0x2542ffa` | `41 0F 44 C7 89 44 24 28 48 89 7C 24 20 E8 ?? ?? ?? ??` | +0 | `41 0F 44 C7` -> `44 89 F8 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| ForwardMaterialBind | Core | Patch | `0x25442c8` | `0F 85 ?? ?? ?? ?? 8B 17 8B C2 C1 E8 0E` | +0 | `0F 85 C0 00 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| OutlineDrawMode | Core | Patch | `0x221457b` | `0F 44 C1 48 8D 8C 24 C0 00 00 00 89 44 24 28 48 8D 44 24 50` | +0 | `0F 44 C1` -> `31 C0 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| OutlinePrepare | Core | Patch | `0x25ff4b6` | `0F 85 ?? ?? ?? ?? 49 8B 06 49 8D 7F 50 48 89 84 24 A0 01 00 00` | +0 | `0F 85 B9 02 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightPreparePingpong | Core | Patch | `0x2608a83` | `75 2A 48 8B 84 31 70 DA FF FF 0F B7 40 04 C0 E8 04` | +0 | `75 2A` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightWorkerMirrorSkip | Core | Patch | `0x2606701` | `74 19 E8 ?? ?? ?? ?? 48 85 C0 74 0F E8 ?? ?? ?? ?? 80 78 63 00 0F 85 ?? ?? ?? ?? 41 83 7E 20 00` | +0 | `74 19` -> `EB 19` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightHelperMirrorSkip | Core | Patch | `0x24d7359` | `74 19 E8 ?? ?? ?? ?? 48 85 C0 74 0F E8 ?? ?? ?? ?? 80 78 63 00 0F 85 ?? ?? ?? ?? 48 8B 84 24 F0 10 00 00` | +0 | `74 19` -> `EB 19` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightParamMain | Core | Patch | `0x260ce45` | `0F 94 C0 88 44 24 28 49 8B D7 48 89 4C 24 20` | +0 | `0F 94 C0` -> `B0 01 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| VolumetricA | Core | Patch | `0x260d513` | `0F 85 ?? ?? ?? ?? 48 8B 06 48 8D 55 30 48 8B CE` | +0 | `0F 85 BD 03 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| VolumetricB | Core | Patch | `0x260d98c` | `0F 85 ?? ?? ?? ?? 49 8B 45 00 48 8D 55 70 49 8B CD` | +0 | `0F 85 03 05 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| MainViewEarlyReturn | Core | Patch | `0x260e4a9` | `4D 63 F1 33 FF 44 3B 35 ?? ?? ?? ?? 49 8B F0 4C 8B FA 4C 8B E9 74 07` | +21 | `74 07` -> `EB 07` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| SecondaryLight | Core | Patch | `0x260f100` | `0F 85 ?? ?? ?? ?? C4 C1 7A 10 86 10 08 00 00 C5 FA 6F 2D ?? ?? ?? ?? C4 C1 7B 10 A6 08 08 00 00` | +0 | `0F 85 3D 03 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightSubPass | Core | Patch | `0x2610f89` | `75 69 48 8D 84 24 A0 01 00 00 45 8B C8 4C 8B 84 24 C0 00 00 00` | +0 | `75 69` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| LightSubCall | Core | Patch | `0x2611b6c` | `75 15 48 89 44 24 28 45 8B C7 48 8B CF` | +0 | `75 15` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| VolumetricSun | Core | Patch | `0x2613a6f` | `0F 85 ?? ?? ?? ?? 49 8B D9 4D 8B D1 8B CE` | +0 | `0F 85 05 10 00 00` -> `90 90 90 90 90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| SunMainBranch | Core | Patch | `0x2613ab5` | `75 BE 44 89 4C 24 48 4C 89 44 24 40 4C 8B C0` | +0 | `75 BE` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| SunFlag | Core | Patch | `0x26140ad` | `0F 94 44 24 50 4C 8B 44 24 70 41 0F B7 0E 49 0F BA F0 18` | +0 | `0F 94 44 24 50` -> `C6 44 24 50 01` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| SecondarySun | Core | Patch | `0x26153b8` | `75 2E 4C 89 54 24 30 48 8D 84 24 E0 00 00 00 48 89 74 24 28` | +0 | `75 2E` -> `90 90` | 1 | full-quality gate report 2026-12-15 (byte-checked probe patch) |
+| AaResolveMode | AntiAliasOff | Patch | `0x25d6d61` | `44 8B 9F 90 00 00 00 41 83 FB FF 75 15 44 8B 9F 94 00 00 00` | +0 | `44 8B 9F 90 00 00 00` -> `45 31 DB 90 90 90 90` | 1 | AA-mode consumer, verified in .re/DS2.exe 2026-12-15 |
+| AaJitterMode | AntiAliasOff | Patch | `0x25d2e84` | `44 8B 8D 90 00 00 00 45 33 F6 41 8B F1 41 83 F9 FF` | +0 | `44 8B 8D 90 00 00 00` -> `45 31 C9 90 90 90 90` | 1 | AA-mode consumer, verified in .re/DS2.exe 2026-12-15 |
+| AaDrsMode | AntiAliasOff | Patch | `0x25d564b` | `8B 99 90 00 00 00 48 8B F9 C5 F8 29 B4 24 B0 00 00 00 C5 FA 10 35 ?? ?? ?? ??` | +0 | `8B 99 90 00 00 00` -> `31 DB 90 90 90 90` | 1 | AA-mode consumer, verified in .re/DS2.exe 2026-12-15 |
+| AaDrsOff | AntiAliasOff | Patch | `0x25d56b6` | `0F 84 ?? ?? ?? ?? 83 FB 08 0F 87 ?? ?? ?? ?? B8 BD 01 00 00` | +0 | `0F 84 42 04 00 00` -> `E9 43 04 00 00 90` | 1 | AA-mode consumer, verified in .re/DS2.exe 2026-12-15 |
+
+**Not found uniquely:** none. Two sites had no unique forward pattern at the patched byte
+(`ComposePipeline`, `MainViewEarlyReturn`); their patterns start a few instructions earlier and
+reach the site at the listed offset.
+
+**Still owed:** the HUD. The game draws it once over the full side-by-side frame, so it spans both
+eyes; splitting it per eye is not done yet. On-device check of this release build is also owed
+(the live result above is from the probe build with fixed RVAs).
+
 ## Two-real-views vs alternate-eye assessment (rulings 44, 66, 71)
 
 *Ruling 78 (2026-12-15) supersedes ruling 44: alternate-eye is never used. The AER option below is kept as history only.*
@@ -58,6 +154,8 @@ Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; r
 ## Counts
 
 Main table: 11 rows, **0 `verified`** and **11 `lead`** (Ruling 52 pre-device map; every row promotes to `verified` only after direct static/live analysis on the Strix Halo `DS2.exe`).
+
+Two real views table: 48 sites (1 hook, 2 called functions, 1 global read, 44 patches), each with exactly 1 match in `.text` of `DS2.exe` 1.10.89.0.
 
 ## On-device binary research commands
 

@@ -54,7 +54,7 @@ void LoadIniConfig() {
     const std::wstring ini_path = g_game_dir + kConfigFileName;
     FILE* f = _wfopen(ini_path.c_str(), L"rb");
     if (!f) {
-        Log("config: %ls not found; using defaults (ipd_mm=64.0, convergence_m=3.0, stereo_mode=dual)",
+        Log("config: %ls not found; using defaults (ipd_mm=64.0, convergence_m=3.0, stereo_mode=dual, ds2_aa_off=1)",
             kConfigFileName);
         return;
     }
@@ -84,11 +84,22 @@ void LoadIniConfig() {
                 params.convergence_m = parsed;
             }
         } else if (key == "stereo_mode") {
-            // Only `dual` (two real views per frame) exists. An old `aer` value selects `dual`:
-            // alternate-eye rendering is retired (ruling 78).
+            // `dual` = two real views per frame (#446). `flat` (or `off`) leaves the game's single
+            // view alone. An old `aer` value selects `dual`: alternate-eye rendering is retired
+            // (ruling 78).
             if (val == "aer") {
                 Log("config: stereo_mode=aer is retired (ruling 78: never alternate-eye); using dual");
+                params.two_views = true;
+            } else if (val == "dual") {
+                params.two_views = true;
+            } else if (val == "flat" || val == "off") {
+                params.two_views = false;
+            } else {
+                Log("config: unknown stereo_mode=%s; running flat", val.c_str());
+                params.two_views = false;
             }
+        } else if (key == "ds2_aa_off") {
+            params.aa_off = !(val == "0" || val == "false");
         } else if (key == "sbs_width") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
             if (parsed >= 1280UL && parsed <= 16384UL) params.sbs_width = static_cast<std::uint32_t>(parsed);
@@ -111,10 +122,12 @@ void LoadIniConfig() {
     }
     std::fclose(f);
     g_rig.SetParams(params);
-    Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s sbs=%ux%u eye=%ux%u",
+    Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s ds2_aa_off=%d sbs=%ux%u "
+        "eye=%ux%u",
         params.ipd_mm,
         params.convergence_m,
-        "dual",
+        params.two_views ? "dual" : "flat",
+        params.aa_off ? 1 : 0,
         params.sbs_width,
         params.sbs_height,
         params.eye_width,

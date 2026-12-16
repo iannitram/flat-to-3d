@@ -61,17 +61,6 @@ std::atomic<std::uint64_t> g_camera_updates{0};
     return addr >= g_module_base && addr < g_module_end;
 }
 
-void WriteAbsJump64(std::uint8_t* dst, std::uintptr_t target) noexcept {
-    // FF 25 00 00 00 00 <u64 target>  (jmp qword ptr [rip+0])
-    dst[0] = 0xFF;
-    dst[1] = 0x25;
-    dst[2] = 0x00;
-    dst[3] = 0x00;
-    dst[4] = 0x00;
-    dst[5] = 0x00;
-    std::memcpy(dst + 6, &target, sizeof(target));
-}
-
 void TrackLoadedObject(decima::RTTIRefObject* object) {
     if (object == nullptr || !InMainModule(object->vftable) ||
         object->vftable->get_rtti == nullptr ||
@@ -218,12 +207,31 @@ void* StreamingManagerCtorHook(void* manager) {
     return result;
 }
 
+
+}  // namespace
+
+namespace {
+
+void WriteAbsJump64(std::uint8_t* dst, std::uintptr_t target) noexcept {
+    // FF 25 00 00 00 00 <u64 target>  (jmp qword ptr [rip+0])
+    dst[0] = 0xFF;
+    dst[1] = 0x25;
+    dst[2] = 0x00;
+    dst[3] = 0x00;
+    dst[4] = 0x00;
+    dst[5] = 0x00;
+    std::memcpy(dst + 6, &target, sizeof(target));
+}
+
+}  // namespace
+
 bool InstallPrologueTrampoline(std::uintptr_t target_fn,
                                const std::uint8_t* expected_prefix,
                                std::size_t copy_len,
                                void* hook_fn,
                                void** out_orig_fn) {
-    if (std::memcmp(reinterpret_cast<const void*>(target_fn), expected_prefix, copy_len) != 0) {
+    if (copy_len < kAbsJmpBytes ||
+        std::memcmp(reinterpret_cast<const void*>(target_fn), expected_prefix, copy_len) != 0) {
         return false;
     }
     auto* tramp = static_cast<std::uint8_t*>(
@@ -237,7 +245,7 @@ bool InstallPrologueTrampoline(std::uintptr_t target_fn,
     FlushInstructionCache(GetCurrentProcess(), tramp, copy_len + kAbsJmpBytes);
 
     DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(target_fn), kAbsJmpBytes, PAGE_EXECUTE_READWRITE,
+    if (!VirtualProtect(reinterpret_cast<void*>(target_fn), copy_len, PAGE_EXECUTE_READWRITE,
                         &old_prot)) {
         VirtualFree(tramp, 0, MEM_RELEASE);
         return false;
@@ -248,14 +256,12 @@ bool InstallPrologueTrampoline(std::uintptr_t target_fn,
         reinterpret_cast<std::uint8_t*>(target_fn)[i] = 0x90;  // NOP remaining instruction bytes
     }
     DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(target_fn), kAbsJmpBytes, old_prot, &dummy);
+    VirtualProtect(reinterpret_cast<void*>(target_fn), copy_len, old_prot, &dummy);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target_fn), copy_len);
 
     *out_orig_fn = tramp;
     return true;
 }
-
-}  // namespace
 
 void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye) {
     if (state == nullptr) {
@@ -326,7 +332,11 @@ bool InstallDecimaCameraHooks() {
     if (existing_manager != nullptr) {
         Log("streaming: gStreamingManager already constructed (%p); registering directly",
             existing_manager);
-        return RegisterStreamingListener(existing_manager, "existing gStreamingManager");
+        if (!RegisterStreamingListener(existing_manager, "existing gStreamingManager")) {
+            return false;
+        }
+        InstallTwoViewRoute(*text_span, g_module_end);
+        return true;
     }
 
     static constexpr std::uint8_t kExpectedPrologue[kCtorPrologueCopyBytes] = {
@@ -342,6 +352,7 @@ bool InstallDecimaCameraHooks() {
         return false;
     }
     Log("streaming: installed StreamingManager ctor hook cleanly");
+    InstallTwoViewRoute(*text_span, g_module_end);
     return true;
 }
 
