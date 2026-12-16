@@ -50,6 +50,9 @@ constexpr std::size_t kIdxgiFactoryCreateSwapChain = 10;
 constexpr std::size_t kIdxgiFactory2CreateSwapChainForHwnd = 15;
 constexpr std::size_t kIdxgiSwapChainPresent = 8;
 constexpr std::size_t kIdxgiSwapChainResizeBuffers = 13;
+constexpr std::size_t kIdxgiSwapChainGetBuffer = 9;
+constexpr std::size_t kIdxgiSwapChainGetDesc = 12;
+constexpr std::size_t kIdxgiSwapChain1GetDesc1 = 18;
 constexpr std::size_t kIdxgiOutputGetDesc = 7;
 constexpr std::size_t kIdxgiOutput6GetDesc1 = 27;
 constexpr std::size_t kId3d12QueueExecuteCommandLists = 10;
@@ -522,7 +525,27 @@ std::uint64_t g_mouse_until = 0;
 std::atomic<ID3D12Resource*> g_ui_res{nullptr};  // the UI pass's target (draw probe)
 std::atomic<std::uint32_t> g_out_w{0};             // backbuffer size (the UI target has it), 0 until a Present
 std::atomic<std::uint32_t> g_out_h{0};
-std::atomic<int> g_right_ui_live{-1};               // right_ui set from the test key file (-1: the ini value)
+std::atomic<int> g_right_ui_live{-1};
+// own_sbs: our eye-size stand-ins for the real (side-by-side size) back buffers, by buffer index.
+constexpr UINT kMaxProxyBuffers = 8;
+ComPtr<ID3D12Resource> g_proxy_bb[kMaxProxyBuffers];
+SRWLOCK g_proxy_lock = SRWLOCK_INIT;
+using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
+GetBufferFn g_orig_get_buffer = nullptr;
+// The real back buffer (our own code must not get the stand-in).
+HRESULT RealBuffer(IDXGISwapChain* sc, UINT idx, ID3D12Resource** out) noexcept {
+    if (g_orig_get_buffer != nullptr) {
+        return g_orig_get_buffer(sc, idx, __uuidof(ID3D12Resource), reinterpret_cast<void**>(out));
+    }
+    return sc->GetBuffer(idx, IID_PPV_ARGS(out));
+}
+ID3D12Resource* ProxyBuffer(UINT idx) noexcept {
+    if (idx >= kMaxProxyBuffers) return nullptr;
+    AcquireSRWLockShared(&g_proxy_lock);
+    ID3D12Resource* r = g_proxy_bb[idx].Get();
+    ReleaseSRWLockShared(&g_proxy_lock);
+    return r;
+}               // right_ui set from the test key file (-1: the ini value)
 std::atomic<std::uint32_t> g_ui_draw_index{0};     // draws into it since the last Present
 void LogClearStats() noexcept;
 void LogDrawStats() noexcept;
@@ -722,11 +745,48 @@ void* g_eye_tex_seen[2]{nullptr, nullptr};
 ID3D12Resource* g_eye_res[2]{nullptr, nullptr};
 std::atomic<std::uint32_t> g_pair_logs{0};
 
-bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept;
+bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r,
+                         ID3D12Resource* game_frame) noexcept;
+
+void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES a,
+             D3D12_RESOURCE_STATES b) noexcept;
+
+// own_sbs before stereo runs (menus, loading): the game's frame from our stand-in, in both halves of the real buffer.
+void OwnSbsMonoPresent(IDXGISwapChain* swap_chain) noexcept {
+    ComPtr<IDXGISwapChain3> sc3;
+    if (g_direct_queue == nullptr || FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
+    const UINT idx = sc3->GetCurrentBackBufferIndex();
+    ID3D12Resource* frame = ProxyBuffer(idx);
+    ComPtr<ID3D12Resource> real;
+    if (frame == nullptr || FAILED(RealBuffer(sc3.Get(), idx, real.GetAddressOf())) || !real) return;
+    if (g_d3d12_device == nullptr || !g_ring.Init(g_d3d12_device)) return;
+    const D3D12_RESOURCE_DESC fd = frame->GetDesc();
+    const D3D12_RESOURCE_DESC rd = real->GetDesc();
+    if (fd.Format != rd.Format || fd.Width * 2U > rd.Width || fd.Height > rd.Height) return;
+    ID3D12GraphicsCommandList* cl = g_ring.Begin();
+    if (cl == nullptr) return;
+    Barrier(cl, frame, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(cl, real.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = real.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION src = dst;
+    src.pResource = frame;
+    for (UINT half = 0; half < 2U; ++half) {
+        cl->CopyTextureRegion(&dst, half * static_cast<UINT>(fd.Width), 0, 0, &src, nullptr);
+    }
+    Barrier(cl, real.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    Barrier(cl, frame, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    g_ring.Submit(g_direct_queue);
+}
 
 void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
-    if (!ActiveConfig().pair_composite) return;
     void* tex[2]{StereoEyeTexture(0), StereoEyeTexture(1)};
+    if (ActiveConfig().own_sbs && (tex[1] == nullptr || !ActiveConfig().pair_composite)) {
+        OwnSbsMonoPresent(swap_chain);
+        return;
+    }
+    if (!ActiveConfig().pair_composite) return;
     // main_is_left: there is no left-eye extra pass; the left half comes from the game's own frame.
     if (ActiveConfig().main_is_left && tex[0] == nullptr) tex[0] = tex[1];
     if (tex[0] == nullptr || tex[1] == nullptr || g_direct_queue == nullptr) return;
@@ -747,7 +807,7 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
         if (ActiveConfig().composite_repeat_only && s_repeats_seen && !repeat) return;
     }
     ComPtr<ID3D12Resource> backbuffer;
-    if (FAILED(sc3->GetBuffer(bb_index, IID_PPV_ARGS(&backbuffer))) || !backbuffer) return;
+    if (FAILED(RealBuffer(sc3.Get(), bb_index, backbuffer.GetAddressOf())) || !backbuffer) return;
     AcquireSRWLockExclusive(&g_sbs_lock);
     for (int e = 0; e < 2; ++e) {
         if (tex[e] != g_eye_tex_seen[e]) {
@@ -767,7 +827,8 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
         ReleaseSRWLockExclusive(&g_sbs_lock);
         return;
     }
-    if (ActiveConfig().composite_shader && ShaderCompositePair(backbuffer.Get(), g_eye_res[0], g_eye_res[1])) {
+    if (ActiveConfig().composite_shader &&
+        ShaderCompositePair(backbuffer.Get(), g_eye_res[0], g_eye_res[1], ActiveConfig().own_sbs ? ProxyBuffer(bb_index) : nullptr)) {
         ReleaseSRWLockExclusive(&g_sbs_lock);
         if (g_pair_logs.fetch_add(1) < 1U) {
             Log("stereo: shader composite (HUD layer %s), convergence shift %d px per eye",
@@ -1059,7 +1120,7 @@ struct GpuCapture {
     std::vector<std::uint8_t> prev_small[2];
     std::uint32_t skipped_busy = 0;
 
-    bool Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* backbuffer) noexcept;
+    bool Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* backbuffer, ID3D12Resource* hud) noexcept;
     void Schedule(ID3D12GraphicsCommandList* cl, ID3D12Resource* eye_l, ID3D12Resource* eye_r, ID3D12Resource* hud,
                   ID3D12Resource* backbuffer, D3D12_RESOURCE_STATES eye_state) noexcept;
     void AfterSubmit() noexcept;
@@ -1081,7 +1142,7 @@ DWORD WINAPI CaptureWorker(LPVOID) {
     }
 }
 
-bool GpuCapture::Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* backbuffer) noexcept {
+bool GpuCapture::Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* backbuffer, ID3D12Resource* hud) noexcept {
     if (tried) return ready;
     tried = true;
     const GlacierConfig& cfg = ActiveConfig();
@@ -1106,7 +1167,7 @@ bool GpuCapture::Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* ba
     for (CaptureSlot& s : slot) {
         UINT64 offset = 0;
         for (int k = 0; k < 4; ++k) {
-            D3D12_RESOURCE_DESC d = k < 2 ? ed : bd;
+            D3D12_RESOURCE_DESC d = k < 2 ? ed : (k == 2 ? hud->GetDesc() : bd);
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;
             UINT64 row_bytes = 0;
@@ -1378,11 +1439,15 @@ void CopyUiBefore(ID3D12GraphicsCommandList* cl, ID3D12Resource* ui) noexcept {
 }
 
 // Returns true if it drew; false to fall back to the copy composite.
-bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept {
+bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r,
+                         ID3D12Resource* game_frame) noexcept {
     const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
-    g_out_w.store(static_cast<std::uint32_t>(bd.Width), std::memory_order_relaxed);
-    g_out_h.store(bd.Height, std::memory_order_relaxed);
-    if (!g_shader_comp.Init(g_d3d12_device, bd.Format) || !g_shader_comp.EnsureHud(g_d3d12_device, bd)) return false;
+    // own_sbs: the game drew into our eye-size stand-in; the HUD copy is taken from it, and the real (side-by-side
+    // size) back buffer only receives the composite.
+    const D3D12_RESOURCE_DESC gd = game_frame != nullptr ? game_frame->GetDesc() : bd;
+    g_out_w.store(static_cast<std::uint32_t>(gd.Width), std::memory_order_relaxed);
+    g_out_h.store(gd.Height, std::memory_order_relaxed);
+    if (!g_shader_comp.Init(g_d3d12_device, bd.Format) || !g_shader_comp.EnsureHud(g_d3d12_device, gd)) return false;
     ID3D12GraphicsCommandList* cl = g_ring.Begin();
     if (cl == nullptr) return false;
     const std::size_t slot = g_ring.active_slot;
@@ -1392,11 +1457,17 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
 
     // 1. HUD layer: copy the game's frame out of the backbuffer.
     Barrier(cl, sc.hud_tex.Get(), 0, sc.hud_state, D3D12_RESOURCE_STATE_COPY_DEST);
-    Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    cl->CopyResource(sc.hud_tex.Get(), backbuffer);
+    ID3D12Resource* const frame_src = game_frame != nullptr ? game_frame : backbuffer;
+    Barrier(cl, frame_src, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->CopyResource(sc.hud_tex.Get(), frame_src);
     Barrier(cl, sc.hud_tex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     sc.hud_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (game_frame != nullptr) {
+        Barrier(cl, game_frame, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    } else {
+        Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     Barrier(cl, eye_l, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Barrier(cl, eye_r, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     const std::uint32_t right_ui = RightUiMode();
@@ -1487,7 +1558,7 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     Barrier(cl, eye_l, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
     Barrier(cl, eye_r, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
     if (hudless != nullptr) Barrier(cl, hudless, 0, kShaderRead, D3D12_RESOURCE_STATE_COPY_DEST);
-    const bool capture = ActiveConfig().capture_every != 0U && g_capture.Init(g_d3d12_device, eye_l, backbuffer);
+    const bool capture = ActiveConfig().capture_every != 0U && g_capture.Init(g_d3d12_device, eye_l, backbuffer, sc.hud_tex.Get());
     if (capture) g_capture.Schedule(cl, eye_l, eye_r, sc.hud_tex.Get(), backbuffer, eye_state);
     Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     g_ring.Submit(g_direct_queue);
@@ -2481,12 +2552,68 @@ void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
 
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 ResizeBuffersFn g_orig_resize = nullptr;
+using ScGetDescFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, DXGI_SWAP_CHAIN_DESC*);
+using ScGetDesc1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, DXGI_SWAP_CHAIN_DESC1*);
+ScGetDescFn g_orig_sc_desc = nullptr;
+ScGetDesc1Fn g_orig_sc_desc1 = nullptr;
+HRESULT STDMETHODCALLTYPE HkScGetDesc(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC* d) {
+    const HRESULT hr = g_orig_sc_desc(sc, d);
+    const GlacierConfig& cfg = ActiveConfig();
+    if (SUCCEEDED(hr) && d != nullptr && d->BufferDesc.Width == cfg.sbs_width && d->BufferDesc.Height == cfg.sbs_height) {
+        d->BufferDesc.Width = cfg.eye_width;
+        d->BufferDesc.Height = cfg.eye_height;
+    }
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkScGetDesc1(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_DESC1* d) {
+    const HRESULT hr = g_orig_sc_desc1(sc, d);
+    const GlacierConfig& cfg = ActiveConfig();
+    if (SUCCEEDED(hr) && d != nullptr && d->Width == cfg.sbs_width && d->Height == cfg.sbs_height) {
+        d->Width = cfg.eye_width;
+        d->Height = cfg.eye_height;
+    }
+    return hr;
+}
+// own_sbs: hand out an eye-size texture of ours in place of each side-by-side-size back buffer.
+HRESULT STDMETHODCALLTYPE HkGetBuffer(IDXGISwapChain* sc, UINT idx, REFIID riid, void** out) {
+    ComPtr<ID3D12Resource> real;
+    const HRESULT hr = g_orig_get_buffer(sc, idx, __uuidof(ID3D12Resource), reinterpret_cast<void**>(real.GetAddressOf()));
+    const GlacierConfig& cfg = ActiveConfig();
+    if (FAILED(hr) || !real || idx >= kMaxProxyBuffers) return g_orig_get_buffer(sc, idx, riid, out);
+    const D3D12_RESOURCE_DESC rd = real->GetDesc();
+    if (rd.Width != cfg.sbs_width || rd.Height != cfg.sbs_height) return g_orig_get_buffer(sc, idx, riid, out);
+    AcquireSRWLockExclusive(&g_proxy_lock);
+    if (!g_proxy_bb[idx]) {
+        ComPtr<ID3D12Device> dev;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC d = rd;
+        d.Width = cfg.eye_width;
+        d.Height = cfg.eye_height;
+        if (FAILED(real->GetDevice(IID_PPV_ARGS(&dev))) ||
+            FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_PRESENT, nullptr,
+                                                IID_PPV_ARGS(&g_proxy_bb[idx])))) {
+            g_proxy_bb[idx].Reset();
+        }
+    }
+    ID3D12Resource* p = g_proxy_bb[idx].Get();
+    ReleaseSRWLockExclusive(&g_proxy_lock);
+    if (p == nullptr) return g_orig_get_buffer(sc, idx, riid, out);
+    return p->QueryInterface(riid, out);
+}
 HRESULT STDMETHODCALLTYPE HkResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
     const GlacierConfig& cfg = ActiveConfig();
-    if ((w == cfg.sbs_width && h == cfg.sbs_height) || (w == 0U && h == 0U)) {
-        Log("dxgi: ResizeBuffers %ux%u -> %ux%u", w, h, cfg.eye_width, cfg.eye_height);
-        w = cfg.eye_width;
-        h = cfg.eye_height;
+    if ((w == cfg.sbs_width && h == cfg.sbs_height) || (w == 0U && h == 0U) ||
+        (cfg.own_sbs && w == cfg.eye_width && h == cfg.eye_height)) {
+        const UINT nw = cfg.own_sbs ? cfg.sbs_width : cfg.eye_width;
+        const UINT nh = cfg.own_sbs ? cfg.sbs_height : cfg.eye_height;
+        Log("dxgi: ResizeBuffers %ux%u -> %ux%u", w, h, nw, nh);
+        w = nw;
+        h = nh;
+    }
+    if (cfg.own_sbs) {
+        AcquireSRWLockExclusive(&g_proxy_lock);
+        for (auto& b : g_proxy_bb) b.Reset();
+        ReleaseSRWLockExclusive(&g_proxy_lock);
     }
     return g_orig_resize(sc, n, w, h, f, flags);
 }
@@ -2508,6 +2635,20 @@ void HookSwapChainInstance(IDXGISwapChain* swap_chain,
                                reinterpret_cast<void**>(&g_orig_present))) {
         g_present_hooked.store(true, std::memory_order_release);
         Log("dxgi: hooked IDXGISwapChain::Present via %s (zero exe RVA, Row 15)", label);
+        if (ActiveConfig().own_sbs) {
+            const bool b0 = detour::SwapVtableSlot(swap_chain, kIdxgiSwapChainGetBuffer, reinterpret_cast<void*>(&HkGetBuffer),
+                                                   reinterpret_cast<void**>(&g_orig_get_buffer));
+            const bool d0 = detour::SwapVtableSlot(swap_chain, kIdxgiSwapChainGetDesc, reinterpret_cast<void*>(&HkScGetDesc),
+                                                   reinterpret_cast<void**>(&g_orig_sc_desc));
+            bool d1 = false;
+            ComPtr<IDXGISwapChain1> sc1;
+            if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc1)))) {
+                d1 = detour::SwapVtableSlot(sc1.Get(), kIdxgiSwapChain1GetDesc1, reinterpret_cast<void*>(&HkScGetDesc1),
+                                            reinterpret_cast<void**>(&g_orig_sc_desc1));
+            }
+            Log("dxgi: own side-by-side swapchain hooks GetBuffer=%d GetDesc=%d GetDesc1=%d", b0 ? 1 : 0, d0 ? 1 : 0,
+                d1 ? 1 : 0);
+        }
         if (ActiveConfig().spoof_eye_size) {
             const bool ok = detour::SwapVtableSlot(swap_chain, kIdxgiSwapChainResizeBuffers,
                                                    reinterpret_cast<void*>(&HkResizeBuffers),
@@ -2552,12 +2693,15 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     DXGI_SWAP_CHAIN_DESC1 patched{};
     const DXGI_SWAP_CHAIN_DESC1* effective = desc;
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* effective_fs = fullscreen_desc;
-    if (desc != nullptr && ActiveConfig().spoof_eye_size && desc->Width == ActiveConfig().sbs_width &&
-        desc->Height == ActiveConfig().sbs_height) {
+    if (desc != nullptr && ActiveConfig().spoof_eye_size &&
+        ((desc->Width == ActiveConfig().sbs_width && desc->Height == ActiveConfig().sbs_height) ||
+         (ActiveConfig().own_sbs && desc->Width == ActiveConfig().eye_width &&
+          desc->Height == ActiveConfig().eye_height))) {
         // 16:9 game frame, stretched by the presentation over the 32:9 glasses output (interim, half width per eye).
         patched = *desc;
-        patched.Width = ActiveConfig().eye_width;
-        patched.Height = ActiveConfig().eye_height;
+        const bool own = ActiveConfig().own_sbs;
+        patched.Width = own ? ActiveConfig().sbs_width : ActiveConfig().eye_width;
+        patched.Height = own ? ActiveConfig().sbs_height : ActiveConfig().eye_height;
         patched.Scaling = DXGI_SCALING_STRETCH;
         effective = &patched;
     } else if (desc != nullptr && IsStereo3DActive() && !ActiveConfig().spoof_eye_size) {

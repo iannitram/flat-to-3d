@@ -75,6 +75,10 @@ struct GlacierConfig {
     bool sbs_window = true;
     /** @brief Tell the game an sbs_width x sbs_height window or monitor is eye_width x eye_height (16:9 render). */
     bool spoof_eye_size = false;
+    /** @brief With spoof_eye_size: the real swapchain is sbs_width x sbs_height; the game is handed eye-size textures
+     *  of ours as its back buffers (GetBuffer, GetDesc, ResizeBuffers wrapped), and Present draws each eye at full
+     *  size into the real one. */
+    bool own_sbs = false;
     /** @brief With skip_normal_scene: hand back a zeroed traversal result instead of the last real one. */
     bool skip_rect_zero = false;
     /** @brief With skip_normal_scene: run the normal pass with the camera lifted this many metres instead (0 = skip). */

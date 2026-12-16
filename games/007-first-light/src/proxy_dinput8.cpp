@@ -121,6 +121,8 @@ void LoadIniConfig() {
             g_config.main_is_left = (val == "1");
         } else if (key == "spoof_eye_size") {
             g_config.spoof_eye_size = (val == "1");
+        } else if (key == "own_sbs") {
+            g_config.own_sbs = (val == "1");
         } else if (key == "sbs_window") {
             g_config.sbs_window = (val != "0");
         } else if (key == "right_ui") {
