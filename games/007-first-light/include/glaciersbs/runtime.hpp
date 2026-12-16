@@ -47,10 +47,19 @@ struct GlacierConfig {
      * @brief Live stereo-gate step (#294): 0 = read-only gate log, 1 = layer-1 render gate writes,
      *        2 = also camera nodes for both eyes and the scene view bound to the 2-slice swapchain,
      *        3 = also shift eye 1 by `smoke_shift_m` for a parallax smoke test.
+     *        4 = gates closed, two mono scene passes in one RenderViewports call (extra pass into the dummy
+     *            swapchain texture, same camera); 5 = as 4 with the extra pass's camera moved by `smoke_shift_m`
+     *            along its right vector (restored after the pass).
      */
     std::uint32_t gate_stage = 0U;
     /** @brief Eye-1 shift in metres used only by gate step 3 (smoke test; default 0.30). */
     float smoke_shift_m = 0.30f;
+    /** @brief Two-pass debug only: D3D12 state the extra-pass texture is in at Present (default RENDER_TARGET). */
+    std::uint32_t debug_src_state = 4U;
+    /** @brief Two-pass debug: 0 = extra pass before the normal pass, 1 = after it (view fields restored). */
+    std::uint32_t two_pass_order = 0U;
+    /** @brief Test runs only: keep the game unpaused without window focus (see sbs_present.cpp). */
+    bool test_keep_focus = false;
 
     /** @brief Converts `ipd_mm` into Glacier's metres representation (`0.0640f` for `64.0 mm`). */
     [[nodiscard]] constexpr float ipd_metres() const noexcept {
@@ -70,6 +79,9 @@ bool RestoreDummyVtableHooks() noexcept;
  * @brief Returns the active immutable configuration loaded from `Retail/flat3d-glacier.ini`.
  */
 [[nodiscard]] const GlacierConfig& ActiveConfig() noexcept;
+
+/** @brief Full path of a file next to the game exe (`Retail/`). */
+[[nodiscard]] std::wstring RetailFilePath(const wchar_t* name);
 
 /**
  * @brief Returns `true` while `ZRenderVRDeviceDummy` is active (`+0x2ae == 1`) in `stereo3d` mode
@@ -125,6 +137,12 @@ void RequestStereoModeToggle() noexcept;
 
 #ifdef _WIN32
 /** @brief The game's D3D12 device, once its direct queue was seen (nullptr before). */
+/** @brief Two-pass debug: the engine texture (ZRenderTexture2D*) the extra scene pass rendered into, or nullptr. */
+[[nodiscard]] void* DebugExtraPassTexture() noexcept;
+
+/** @brief Test input for live runs without focus: hold `vk` (0 = release) on the DI keyboard and GetAsyncKeyState. */
+void SetInjectedTestKey(UINT vk) noexcept;
+
 [[nodiscard]] ID3D12Device* CapturedD3D12Device() noexcept;
 
 /**

@@ -109,9 +109,15 @@ void LoadIniConfig() {
             }
         } else if (key == "gate_stage") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
-            if (parsed <= 3UL) {
+            if (parsed <= 5UL) {
                 g_config.gate_stage = static_cast<std::uint32_t>(parsed);
             }
+        } else if (key == "test_keep_focus") {
+            g_config.test_keep_focus = (val == "1");
+        } else if (key == "two_pass_order") {
+            g_config.two_pass_order = std::strtoul(val.c_str(), nullptr, 10) != 0UL ? 1U : 0U;
+        } else if (key == "debug_src_state") {
+            g_config.debug_src_state = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 0));
         } else if (key == "smoke_shift_m") {
             const float parsed = std::strtof(val.c_str(), nullptr);
             if (parsed >= -2.0f && parsed <= 2.0f) {
@@ -225,6 +231,10 @@ void Log(const char* fmt, ...) {
     std::fclose(f);
 }
 
+std::wstring RetailFilePath(const wchar_t* name) {
+    return g_retail_dir + name;
+}
+
 const GlacierConfig& ActiveConfig() noexcept {
     return g_config;
 }
@@ -243,6 +253,121 @@ void SetStereo3DActive(bool active) noexcept {
 // 5 forwarded `dinput8.dll` exports matching `dinput8.def`
 // ---------------------------------------------------------------------------
 
+namespace glaciersbs {
+namespace {
+
+// ---- Test-key injection for live runs without window focus (#294): the Present hook queues keys from
+// `Retail/flat3d-keys.txt`; the keyboard device and GetAsyncKeyState report the held key. ----
+std::atomic<UINT> g_inject_vk{0};
+std::atomic<bool> g_inject_mode{false};
+void* g_keyboard_device = nullptr;
+UINT g_last_reported_vk = 0;
+DWORD g_inject_seq = 1;
+
+struct DiObjectData {  // DIDEVICEOBJECTDATA
+    DWORD dwOfs;
+    DWORD dwData;
+    DWORD dwTimeStamp;
+    DWORD dwSequence;
+    UINT_PTR uAppData;
+};
+
+using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, void**, IUnknown*);
+using AcquireFn = HRESULT(STDMETHODCALLTYPE*)(void*);
+using GetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, void*);
+using GetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, DiObjectData*, DWORD*, DWORD);
+using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
+CreateDeviceFn g_orig_create_device = nullptr;
+AcquireFn g_orig_acquire = nullptr;
+GetDeviceStateFn g_orig_get_state = nullptr;
+GetDeviceDataFn g_orig_get_data = nullptr;
+GetAsyncKeyStateFn g_orig_gaks = nullptr;
+
+// GUID_SysKeyboard {6F1D2B61-D5A0-11CF-BFC7-444553540000}, written in decimal (the hook-map test reserves hex
+// literals for addresses and offsets).
+constexpr GUID kGuidSysKeyboard = {1864182625UL, 54688, 4559, {191, 199, 68, 69, 83, 84, 0, 0}};
+
+DWORD ScanOf(UINT vk) noexcept { return MapVirtualKeyW(vk, MAPVK_VK_TO_VSC); }
+
+HRESULT STDMETHODCALLTYPE HkAcquire(void* dev) {
+    const HRESULT hr = g_orig_acquire(dev);
+    if (FAILED(hr) && dev == g_keyboard_device && g_inject_mode.load()) return S_OK;
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HkGetDeviceState(void* dev, DWORD cb, void* data) {
+    HRESULT hr = g_orig_get_state(dev, cb, data);
+    if (dev == g_keyboard_device && g_inject_mode.load() && data != nullptr && cb >= 256) {
+        if (FAILED(hr)) {
+            std::memset(data, 0, cb);
+            hr = S_OK;
+        }
+        const UINT vk = g_inject_vk.load();
+        if (vk != 0) static_cast<std::uint8_t*>(data)[ScanOf(vk) & 0xFFU] = 0x80U;
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HkGetDeviceData(void* dev, DWORD cb_obj, DiObjectData* rg, DWORD* inout, DWORD flags) {
+    const DWORD capacity = inout != nullptr ? *inout : 0;
+    HRESULT hr = g_orig_get_data(dev, cb_obj, rg, inout, flags);
+    if (dev != g_keyboard_device || !g_inject_mode.load() || inout == nullptr) return hr;
+    if (FAILED(hr)) {
+        *inout = 0;
+        hr = S_OK;
+    }
+    const UINT vk = g_inject_vk.load();
+    if (vk != g_last_reported_vk && rg != nullptr && cb_obj >= sizeof(DiObjectData) && (flags & 1U) == 0U &&
+        *inout < capacity) {
+        // One event per change: key down for the new key, else key up for the old one.
+        DiObjectData ev{};
+        ev.dwOfs = ScanOf(vk != 0 ? vk : g_last_reported_vk) & 0xFFU;
+        ev.dwData = vk != 0 ? 0x80U : 0U;
+        ev.dwTimeStamp = GetTickCount();
+        ev.dwSequence = g_inject_seq++;
+        std::memcpy(reinterpret_cast<std::uint8_t*>(rg) + static_cast<std::size_t>(*inout) * cb_obj, &ev, sizeof(ev));
+        *inout += 1;
+        g_last_reported_vk = vk;
+    }
+    return hr;
+}
+
+constexpr unsigned short kKeyDownBit = 32768U;  // GetAsyncKeyState "is down" bit
+
+SHORT WINAPI HkGetAsyncKeyState(int vk) {
+    const SHORT r = g_orig_gaks(vk);
+    if (g_inject_mode.load() && vk != 0 && static_cast<UINT>(vk) == g_inject_vk.load()) return static_cast<SHORT>(r | kKeyDownBit);
+    return r;
+}
+
+HRESULT STDMETHODCALLTYPE HkCreateDevice(void* di, REFGUID guid, void** out, IUnknown* outer) {
+    const HRESULT hr = g_orig_create_device(di, guid, out, outer);
+    if (SUCCEEDED(hr) && out != nullptr && *out != nullptr && IsEqualGUID(guid, kGuidSysKeyboard)) {
+        g_keyboard_device = *out;
+        // IDirectInputDevice8: 7 Acquire, 9 GetDeviceState, 10 GetDeviceData.
+        (void)detour::SwapVtableSlot(*out, 7, reinterpret_cast<void*>(&HkAcquire), reinterpret_cast<void**>(&g_orig_acquire));
+        (void)detour::SwapVtableSlot(*out, 9, reinterpret_cast<void*>(&HkGetDeviceState), reinterpret_cast<void**>(&g_orig_get_state));
+        (void)detour::SwapVtableSlot(*out, 10, reinterpret_cast<void*>(&HkGetDeviceData), reinterpret_cast<void**>(&g_orig_get_data));
+        Log("keys: DirectInput keyboard device %p hooked for test keys", *out);
+    }
+    return hr;
+}
+
+}  // namespace
+
+void SetInjectedTestKey(UINT vk) noexcept {
+    if (!g_inject_mode.exchange(true)) {
+        void* orig = nullptr;
+        const bool ok = detour::HookModuleIat(GetModuleHandleW(nullptr), "USER32.dll", "GetAsyncKeyState",
+                                              reinterpret_cast<void*>(&HkGetAsyncKeyState), &orig);
+        g_orig_gaks = reinterpret_cast<GetAsyncKeyStateFn>(orig);
+        Log("keys: injection on (GetAsyncKeyState hook=%d, DI keyboard=%p)", ok ? 1 : 0, g_keyboard_device);
+    }
+    g_inject_vk.store(vk);
+}
+
+}  // namespace glaciersbs
+
 extern "C" {
 
 HRESULT WINAPI DirectInput8Create(HINSTANCE hinst,
@@ -251,8 +376,15 @@ HRESULT WINAPI DirectInput8Create(HINSTANCE hinst,
                                   LPVOID* ppvOut,
                                   LPUNKNOWN punkOuter) {
     using Fn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
-    return reinterpret_cast<Fn>(glaciersbs::ResolveDinput8Export("DirectInput8Create"))(
+    const HRESULT hr = reinterpret_cast<Fn>(glaciersbs::ResolveDinput8Export("DirectInput8Create"))(
         hinst, dwVersion, riidltf, ppvOut, punkOuter);
+    if (SUCCEEDED(hr) && ppvOut != nullptr && *ppvOut != nullptr &&
+        glaciersbs::g_is_007_process.load(std::memory_order_acquire)) {
+        // IDirectInput8: slot 3 CreateDevice (test-key injection only).
+        (void)glaciersbs::detour::SwapVtableSlot(*ppvOut, 3, reinterpret_cast<void*>(&glaciersbs::HkCreateDevice),
+                                                 reinterpret_cast<void**>(&glaciersbs::g_orig_create_device));
+    }
+    return hr;
 }
 
 HRESULT WINAPI DllCanUnloadNow(void) {

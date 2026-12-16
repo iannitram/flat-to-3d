@@ -508,6 +508,12 @@ FrameGraphExecuteFn g_orig_frame_graph_step2 = nullptr;
 RenderMirrorFn g_orig_render_mirror = nullptr;
 std::uintptr_t g_ret_scene_traverse = 0;  // return address of the scene view setup's call to the scene traversal
 thread_local bool t_scene_setup_ours = false;
+// Two-pass route (stages 4 and 5): 1 = the extra pass (into the dummy swapchain texture), 2 = the normal pass.
+thread_local int t_two_pass = 0;
+std::atomic<void*> g_extra_pass_tex{nullptr};
+std::atomic<std::uint32_t> g_two_pass_frames{0};
+std::atomic<std::uint32_t> g_two_pass_logs{0};
+const std::uint8_t* const* g_spatial_table = nullptr;
 std::uintptr_t g_ret_view_matrices_rv = 0;  // return address of RenderViewports' call to the view-matrix function
 std::atomic<std::uint32_t> g_vm_debug_logs{0};
 std::atomic<std::uint32_t> g_trace_logs{0};
@@ -837,7 +843,7 @@ std::uintptr_t __fastcall HookedRenderViewports(void* render_manager, void* arg2
         }
     }
     if (g_install_complete.load(std::memory_order_acquire)) {
-        if (GateStage() >= 1U) {
+        if (GateStage() >= 1U && GateStage() <= 3U) {
             __try {
                 ApplyLayer1Gates(render_manager);
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -933,6 +939,39 @@ void* __fastcall HookedSceneViewSetup(void* out_rect, void* arg2, void* viewport
             }
         }
     }
+    if (!ours && GateStage() >= 4U && ret == g_ret_scene_setup && g_install_complete.load(std::memory_order_acquire) &&
+        g_rv_calls.load(std::memory_order_relaxed) >= kGateOpenAfterFrames && camera != nullptr) {
+        // Two mono scene passes in this one RenderViewports call: the extra pass first (its view fields are
+        // overwritten by the normal pass, which runs last so RenderViewports sees the usual state afterwards).
+        const std::uint32_t frame = g_two_pass_frames.fetch_add(1, std::memory_order_relaxed);
+        if (frame < 2U) Log("two-pass: frame %u extra pass start", frame);
+        void* r2 = nullptr;
+        if (ActiveConfig().two_pass_order == 0U) {
+            t_two_pass = 1;
+            g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest, arg10);
+            if (frame < 2U) Log("two-pass: frame %u extra pass returned; normal pass start", frame);
+            t_two_pass = 2;
+            r2 = g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest,
+                                         arg10);
+        } else {
+            // Normal pass first; keep its view fields and rect, run the extra pass, then put them back.
+            t_two_pass = 2;
+            r2 = g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest,
+                                         arg10);
+            std::uint8_t saved_view[0x40];
+            std::uint8_t saved_rect[0x18];
+            std::memcpy(saved_view, static_cast<std::uint8_t*>(render_view) + hooks::kOffsetRenderViewDestRtv, sizeof(saved_view));
+            std::memcpy(saved_rect, out_rect, sizeof(saved_rect));
+            if (frame < 2U) Log("two-pass: frame %u normal pass returned; extra pass start", frame);
+            t_two_pass = 1;
+            g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest, arg10);
+            std::memcpy(static_cast<std::uint8_t*>(render_view) + hooks::kOffsetRenderViewDestRtv, saved_view, sizeof(saved_view));
+            std::memcpy(out_rect, saved_rect, sizeof(saved_rect));
+        }
+        t_two_pass = 0;
+        if (frame < 2U) Log("two-pass: frame %u normal pass returned", frame);
+        return r2;
+    }
     t_scene_setup_ours = ours;
     void* const r = g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8,
                                             bind_dest, arg10);
@@ -943,8 +982,70 @@ void* __fastcall HookedSceneViewSetup(void* out_rect, void* arg2, void* viewport
 
 // The scene view setup calls the traversal right after writing the view's dest fields; bind the view to the
 // 2-slice swapchain here, before RenderTraverseCamera and its view-matrix call read them.
+// The extra pass: render the same view into the dummy swapchain texture (slice 0, its own size); stage 5 also moves
+// the camera sideways by the IPD for this pass only, through its spatial entry (restored right after).
+std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg4, void* render_view) {
+    const auto vr = reinterpret_cast<std::uintptr_t>(g_captured_dummy.load(std::memory_order_acquire));
+    const auto view = reinterpret_cast<std::uintptr_t>(render_view);
+    std::uintptr_t rtv = 0;
+    std::uintptr_t tex = 0;
+    if (vr != 0) {
+        const auto sc = Rd<std::uintptr_t>(vr + hooks::kOffsetVrSwapChain);
+        if (sc != 0) {
+            rtv = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainArrayRtvs);
+            tex = rtv != 0 ? Rd<std::uintptr_t>(rtv + hooks::kOffsetViewTexture) : 0;
+        }
+    }
+    if (tex == 0 || view == 0) return g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+    const std::uint32_t pass_no = g_two_pass_logs.fetch_add(1, std::memory_order_relaxed);
+    const bool log = pass_no < 2U || (pass_no % 1200U) == 0U;
+    if (log) {
+        Log("two-pass: extra pass view=%p normal dest=%p %ux%u views=%u -> dest=%p %ux%u", render_view,
+            Rd<void*>(view + hooks::kOffsetRenderViewDestRtv), Rd<std::uint32_t>(view + hooks::kOffsetRenderViewWidth),
+            Rd<std::uint32_t>(view + hooks::kOffsetRenderViewHeight),
+            Rd<std::uint32_t>(view + hooks::kOffsetRenderViewViewCount), reinterpret_cast<void*>(rtv),
+            Rd<std::uint32_t>(tex + hooks::kOffsetTextureWidth), Rd<std::uint32_t>(tex + hooks::kOffsetTextureHeight));
+    }
+    WriteField<std::uintptr_t>(render_view, hooks::kOffsetRenderViewDestRtv, rtv);
+    WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewWidth, Rd<std::uint32_t>(tex + hooks::kOffsetTextureWidth));
+    WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewHeight, Rd<std::uint32_t>(tex + hooks::kOffsetTextureHeight));
+    g_extra_pass_tex.store(reinterpret_cast<void*>(tex), std::memory_order_release);
+
+    float* pos = nullptr;
+    float saved[3]{};
+    if (GateStage() >= 5U && camera != nullptr && g_spatial_table != nullptr && *g_spatial_table != nullptr) {
+        const auto idx = static_cast<std::int64_t>(Rd<std::int32_t>(reinterpret_cast<std::uintptr_t>(camera) +
+                                                                    hooks::kOffsetCameraSpatialIndex));
+        const std::uint8_t* entry = *g_spatial_table + idx * 64;
+        float q[4];
+        std::memcpy(q, entry + hooks::kOffsetSpatialQuat, sizeof(q));
+        // The camera's local +X (right) rotated to world by the quaternion (x, y, z, w). Live check 2026-12-16:
+        // in gameplay this gives a horizontal vector (z ~ 0); the transposed form gave a mostly vertical one.
+        const float rx = 1.0f - 2.0f * (q[1] * q[1] + q[2] * q[2]);
+        const float ry = 2.0f * (q[0] * q[1] - q[3] * q[2]);
+        const float rz = 2.0f * (q[0] * q[2] + q[3] * q[1]);
+        const float d = ActiveConfig().smoke_shift_m;  // smoke test: a large sideways move (default 0.30 m)
+        pos = reinterpret_cast<float*>(const_cast<std::uint8_t*>(entry) + hooks::kOffsetSpatialPos);
+        std::memcpy(saved, pos, sizeof(saved));
+        pos[0] = saved[0] + d * rx;
+        pos[1] = saved[1] + d * ry;
+        pos[2] = saved[2] + d * rz;
+        if (log) {
+            Log("two-pass: extra-pass camera idx=%lld q=(%.3f %.3f %.3f %.3f) pos=(%.3f %.3f %.3f) right=(%.3f %.3f %.3f) "
+                "moved by %.3f m", static_cast<long long>(idx), q[0], q[1], q[2], q[3], saved[0], saved[1], saved[2], rx,
+                ry, rz, d);
+        }
+    }
+    const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+    if (pos != nullptr) std::memcpy(pos, saved, sizeof(saved));
+    return r;
+}
+
 std::uintptr_t __fastcall HookedSceneTraverse(void* arg1, void* arg2, void* camera, void* arg4, void* render_view) {
     const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    if (t_two_pass == 1 && ret == g_ret_scene_traverse) {
+        return ExtraPassTraverse(arg1, arg2, camera, arg4, render_view);
+    }
     if (t_scene_setup_ours && ret == g_ret_scene_traverse && render_view != nullptr) {
         __try {
             BindViewToSwapChain(render_view);
@@ -1267,7 +1368,7 @@ LONG WINAPI GateUnhandledFilter(EXCEPTION_POINTERS* info) {
 
 struct GateHooks {
     hooks::ResolvedHook viewports, cam_check, trap, scene_setup, cb_build, subframe, eye1_gate, slot33, view_matrices,
-        scene_traverse, frame_graph_execute, render_mirror, frame_graph_step2;
+        scene_traverse, frame_graph_execute, render_mirror, frame_graph_step2, camera_world;
 };
 GateHooks g_gate{};
 
@@ -1286,7 +1387,8 @@ GateHooks g_gate{};
           ResolveAndLog(img, hooks::kSpecSceneTraverse, g_gate.scene_traverse) &&
           ResolveAndLog(img, hooks::kSpecFrameGraphExecute, g_gate.frame_graph_execute) &&
           ResolveAndLog(img, hooks::kSpecRenderMirrorTexture, g_gate.render_mirror) &&
-          ResolveAndLog(img, hooks::kSpecFrameGraphStep2, g_gate.frame_graph_step2))) {
+          ResolveAndLog(img, hooks::kSpecFrameGraphStep2, g_gate.frame_graph_step2) &&
+          ResolveAndLog(img, hooks::kSpecCameraWorldTransform, g_gate.camera_world))) {
         return false;
     }
     g_ret_slot33_first = g_gate.cam_check.address + (hooks::kRvaRvSlot33FirstCallRet - hooks::kRvaRvStereoCamCheck);
@@ -1312,6 +1414,13 @@ GateHooks g_gate{};
         static_cast<unsigned long long>(rd_global - g_exe_base));
     if (!(ok_slot33_site && ok_scene_call && ok_cb_call && ok_traverse_call && ok_globals)) return false;
     g_subframe_count = reinterpret_cast<std::uint32_t*>(subframe);
+    const std::uintptr_t spatial = RipTarget(g_gate.camera_world.address + 10, 3, 7);  // mov rax, [rip+disp32]
+    if (spatial - g_exe_base != hooks::kRvaSpatialTablePtr) {
+        Log("gate: spatial table pointer at base+%llx, expected base+%llx", static_cast<unsigned long long>(spatial - g_exe_base),
+            static_cast<unsigned long long>(hooks::kRvaSpatialTablePtr));
+        return false;
+    }
+    g_spatial_table = reinterpret_cast<const std::uint8_t* const*>(spatial);
     g_render_device_global = reinterpret_cast<void* const*>(rd_global);
     g_vr_device_global = reinterpret_cast<void* const*>(g_exe_base + hooks::kRvaVrDeviceGlobal);
     return true;
@@ -1408,6 +1517,10 @@ void __fastcall HookedCameraDataReceiver(const void* camera_data, std::uint32_t 
 }
 
 }  // namespace
+
+void* DebugExtraPassTexture() noexcept {
+    return GateStage() >= 4U ? g_extra_pass_tex.load(std::memory_order_acquire) : nullptr;
+}
 
 std::uint32_t LastFrameEyeCameraCount(std::uint32_t eye_idx) noexcept {
     if (eye_idx >= 2U) {

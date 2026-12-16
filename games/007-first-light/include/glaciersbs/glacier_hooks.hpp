@@ -461,6 +461,19 @@ inline constexpr HookSpec kSpecFrameGraphStep2{
  *         `+0x60`, view word `+0x10` = DXGI format, 7 bits per slot) and its not-found `int3` at `0xd2dcd5`. */
 inline constexpr std::size_t kRvaRtLayoutLookup = 0xd2db50;
 inline constexpr std::size_t kRvaRtLayoutAssert = 0xd2dcd5;
+/** @brief Row 33: camera world transform `0xda1f00` (`rcx` = camera node): entry `[[0x5e27588] + (cam +0x20)*64]`,
+ *         rotation quaternion at `+0x8`, position at `+0x18`, `+0x1c`, `+0x20`. */
+inline constexpr std::size_t kRvaCameraWorldTransform = 0xda1f00;
+inline constexpr std::size_t kRvaSpatialTablePtr = 0x5e27588;
+inline constexpr std::size_t kOffsetCameraSpatialIndex = 0x20;
+inline constexpr std::size_t kOffsetSpatialQuat = 0x8;
+inline constexpr std::size_t kOffsetSpatialPos = 0x18;
+inline constexpr HookSpec kSpecCameraWorldTransform{
+    "CameraWorldTransform (0xda1f00)",
+    kRvaCameraWorldTransform,
+    "4C 8B DC 48 81 EC B8 00 00 00 48 8B 05 ?? ?? ?? ?? 4C 8B D1 4C 63 49 20",
+    true,
+};
 inline constexpr HookSpec kSpecSubFrameCountRead{
     "RenderViewports sub-frame count read",
     kRvaSubFrameCountRead,

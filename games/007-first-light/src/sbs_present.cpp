@@ -23,9 +23,13 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <utility>
 
 #include "glaciersbs/detour.hpp"
 #include "glaciersbs/runtime.hpp"
@@ -207,8 +211,23 @@ void CopyEyeHalf(ID3D12GraphicsCommandList* cl,
 // `threshold`-style Borderless `3840x1080` -> `1920x1080` Window Aspect Spoof
 // ---------------------------------------------------------------------------
 
+// Test runs without focus (#294 live steps, ini `test_keep_focus=1`): the game pauses when it loses focus.
+// Report it as foreground and drop the deactivate messages, so the scene keeps running unpaused.
+HWND g_focus_hwnd = nullptr;
+using GetForegroundWindowFn = HWND(WINAPI*)();
+GetForegroundWindowFn g_orig_gfw = nullptr;
+HWND WINAPI HkGetForegroundWindow() {
+    return g_focus_hwnd != nullptr ? g_focus_hwnd : g_orig_gfw();
+}
+
 LRESULT CALLBACK SbsSpoofWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     const GlacierConfig& cfg = ActiveConfig();
+    if (cfg.test_keep_focus) {
+        if ((msg == WM_ACTIVATEAPP && wparam == FALSE) || msg == WM_KILLFOCUS ||
+            (msg == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) || (msg == WM_NCACTIVATE && wparam == FALSE)) {
+            return 0;
+        }
+    }
     if (IsStereo3DActive()) {
         if (msg == WM_SIZE) {
             const UINT w = LOWORD(lparam);
@@ -239,6 +258,14 @@ void EnsureBorderlessSbsWindow(HWND hwnd) noexcept {
         g_game_hwnd = hwnd;
         const LONG_PTR prev =
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SbsSpoofWndProc));
+            if (ActiveConfig().test_keep_focus && g_focus_hwnd == nullptr) {
+                g_focus_hwnd = hwnd;
+                void* orig = nullptr;
+                const bool ok = detour::HookModuleIat(GetModuleHandleW(nullptr), "USER32.dll", "GetForegroundWindow",
+                                                      reinterpret_cast<void*>(&HkGetForegroundWindow), &orig);
+                g_orig_gfw = reinterpret_cast<GetForegroundWindowFn>(orig);
+                Log("keys: keep-focus test mode on (GetForegroundWindow hook=%d)", ok ? 1 : 0);
+            }
         if (prev != 0) {
             g_orig_wndproc = reinterpret_cast<WNDPROC>(prev);
             Log("window: subclassed HWND=%p for 1920x1080 aspect spoofing on 3840x1080 Full-SBS",
@@ -380,11 +407,153 @@ void CompositeEyesIntoBackbuffer(IDXGISwapChain* swap_chain) noexcept {
     ReleaseSRWLockExclusive(&g_sbs_lock);
 }
 
+// Two-pass debug (#294 live gates step 3): copy the centre of the extra scene pass's texture over the right
+// half of the backbuffer, so one screenshot shows the normal pass (left) and the extra pass (right).
+ID3D12Resource* g_extra_res = nullptr;
+void* g_extra_tex = nullptr;
+std::atomic<std::uint32_t> g_extra_logs{0};
+
+ID3D12Resource* FindD3dResourceInEngineTexture(void* tex, const void* resource_vtable) noexcept {
+    __try {
+        const auto* q = static_cast<void* const*>(tex);
+        for (int i = 0; i < 64; ++i) {
+            void* const p = q[i];
+            if (p == nullptr || (reinterpret_cast<std::uintptr_t>(p) & 7U) != 0) continue;
+            if (*static_cast<void* const*>(p) == resource_vtable) return static_cast<ID3D12Resource*>(p);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return nullptr;
+}
+
+void CompositeExtraPass(IDXGISwapChain* swap_chain) noexcept {
+    void* const tex = DebugExtraPassTexture();
+    if (tex == nullptr || g_direct_queue == nullptr) return;
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
+    ComPtr<ID3D12Resource> backbuffer;
+    if (FAILED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))) || !backbuffer) return;
+    AcquireSRWLockExclusive(&g_sbs_lock);
+    if (tex != g_extra_tex) {
+        g_extra_tex = tex;
+        g_extra_res = FindD3dResourceInEngineTexture(tex, *reinterpret_cast<void* const*>(backbuffer.Get()));
+        if (g_extra_res != nullptr) {
+            const D3D12_RESOURCE_DESC d = g_extra_res->GetDesc();
+            Log("two-pass: extra texture %p -> ID3D12Resource %p (%llux%u arr=%u fmt=%u)", tex,
+                static_cast<void*>(g_extra_res), static_cast<unsigned long long>(d.Width), d.Height,
+                static_cast<unsigned>(d.DepthOrArraySize), static_cast<unsigned>(d.Format));
+        } else {
+            Log("two-pass: no ID3D12Resource found in engine texture %p", tex);
+        }
+    }
+    ID3D12Resource* const src = g_extra_res;
+    if (src == nullptr || g_d3d12_device == nullptr || !g_ring.Init(g_d3d12_device)) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+    const D3D12_RESOURCE_DESC sd = src->GetDesc();
+    const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
+    if (sd.Format != bd.Format) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        if (g_extra_logs.fetch_add(1) < 1U) Log("two-pass: format mismatch %u vs %u", sd.Format, bd.Format);
+        return;
+    }
+    const UINT half_w = static_cast<UINT>(bd.Width / 2U);
+    const UINT w = static_cast<UINT>(sd.Width) < half_w ? static_cast<UINT>(sd.Width) : half_w;
+    const UINT h = sd.Height < bd.Height ? sd.Height : bd.Height;
+    const UINT sx = (static_cast<UINT>(sd.Width) - w) / 2U;
+    const UINT sy = (sd.Height - h) / 2U;
+    ID3D12GraphicsCommandList* cl = g_ring.Begin();
+    if (cl == nullptr) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+    const auto src_state = static_cast<D3D12_RESOURCE_STATES>(ActiveConfig().debug_src_state);
+    TransitionResource(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = src;
+    b.Transition.Subresource = 0;  // slice 0, mip 0
+    b.Transition.StateBefore = src_state;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (src_state != D3D12_RESOURCE_STATE_COPY_SOURCE) cl->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = backbuffer.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION srcl{};
+    srcl.pResource = src;
+    srcl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcl.SubresourceIndex = 0;
+    const D3D12_BOX box{sx, sy, 0U, sx + w, sy + h, 1U};
+    cl->CopyTextureRegion(&dst, half_w, 0U, 0U, &srcl, &box);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    if (src_state != D3D12_RESOURCE_STATE_COPY_SOURCE) cl->ResourceBarrier(1, &b);
+    TransitionResource(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    g_ring.Submit(g_direct_queue);
+    ReleaseSRWLockExclusive(&g_sbs_lock);
+    if (g_extra_logs.fetch_add(1) < 1U) {
+        Log("two-pass: composited extra pass (src box %u,%u %ux%u, state %u) into backbuffer x=%u", sx, sy, w, h,
+            static_cast<unsigned>(src_state), half_w);
+    }
+}
+
+// Test input without window focus (#294 live steps): every 30 presents, read `Retail/flat3d-keys.txt`
+// (virtual-key codes, one per line, decimal or 0x hex), delete it, and post each key to the game window:
+// key down now, key up 8 presents later, the next key 20 presents after that.
+struct PendingKey {
+    UINT vk = 0;
+    std::uint64_t down_at = 0;
+};
+PendingKey g_keys[16];
+std::size_t g_key_count = 0;
+std::size_t g_key_next = 0;
+
+void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
+    if (hwnd == nullptr) return;
+    if (g_key_next >= g_key_count && present_no % 30U == 0U) {
+        const std::wstring path = RetailFilePath(L"flat3d-keys.txt");
+        FILE* f = _wfopen(path.c_str(), L"rb");
+        if (f != nullptr) {
+            char line[64];
+            g_key_count = 0;
+            g_key_next = 0;
+            while (g_key_count < 16 && std::fgets(line, sizeof(line), f) != nullptr) {
+                const unsigned long vk = std::strtoul(line, nullptr, 0);
+                if (vk > 0 && vk < 256) g_keys[g_key_count++] = PendingKey{static_cast<UINT>(vk), 0};
+            }
+            std::fclose(f);
+            _wremove(path.c_str());
+            Log("keys: %zu test keys queued for hwnd %p", g_key_count, static_cast<void*>(hwnd));
+        }
+    }
+    if (g_key_next >= g_key_count) return;
+    PendingKey& k = g_keys[g_key_next];
+    const UINT scan = MapVirtualKeyW(k.vk, MAPVK_VK_TO_VSC);
+    if (k.down_at == 0) {
+        k.down_at = present_no;
+        PostMessageW(hwnd, WM_KEYDOWN, k.vk, 1U | (static_cast<LPARAM>(scan) << 16));
+        SetInjectedTestKey(k.vk);
+        Log("keys: down vk=%u", k.vk);
+    } else if (present_no == k.down_at + 8U) {
+        PostMessageW(hwnd, WM_KEYUP, k.vk, 1U | (static_cast<LPARAM>(scan) << 16) | (3UL << 30));
+        SetInjectedTestKey(0);
+    } else if (present_no >= k.down_at + 28U) {
+        ++g_key_next;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
                                         UINT sync_interval,
                                         UINT flags) {
     PollGlacierHotkeys();
     CompositeEyesIntoBackbuffer(swap_chain);
+    CompositeExtraPass(swap_chain);
+    {
+        DXGI_SWAP_CHAIN_DESC kd{};
+        if (SUCCEEDED(swap_chain->GetDesc(&kd))) {
+            PumpTestKeys(kd.OutputWindow, g_present_count.load(std::memory_order_relaxed));
+        }
+    }
 
     const std::uint64_t n = g_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n == 1ULL) {
