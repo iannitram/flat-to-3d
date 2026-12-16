@@ -40,6 +40,7 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
     """Mechanically parses `docs/hooks/3768760-007-first-light.md` into verified vs lead sets."""
     verified_hex: set[int] = set()
     current_build_hex: set[int] = set()
+    current_build_offsets: set[int] = set()
     verified_offsets: set[int] = set()
     verified_patterns: set[str] = set()
     lead_rvas: set[int] = set()
@@ -77,6 +78,8 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
                 else:
                     for tok in hex_re.findall(line):
                         current_build_hex.add(int(tok, 16))
+                    for off_hex in plus_off_re.findall(line):
+                        current_build_offsets.add(int(off_hex, 16))
                 # Exclude the 4 non-dummy scan mentions in row 7 ("four in functions outside the
                 # device code: 0xf53096 ...").
                 row_scan_part = line.split("four in functions outside the device code:", 1)[0]
@@ -119,6 +122,7 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
 
     return {
         "current_build_hex": current_build_hex,
+        "current_build_offsets": current_build_offsets,
         "verified_row_count": verified_row_count,
         "verified_hex": verified_hex,
         "verified_offsets": verified_offsets,
@@ -232,6 +236,14 @@ class Glacier007Tests(unittest.TestCase):
             )
 
         # Confirm all required verified RVAs from the specification are wired in glacier_hooks.hpp.
+        # Every struct offset constant must be one the build 27297822 section lists as `+0x...`.
+        for name, value in re.findall(r"inline constexpr std::size_t (kOffset\w+) = (0x[0-9a-fA-F]+);", hooks_hpp):
+            self.assertIn(
+                int(value, 16),
+                parsed["current_build_offsets"],
+                f"{name} = {value} is not an offset listed in the build 27297822 section of the hook map",
+            )
+
         # (build 27297822 values; see "Map for build 27297822 (1.4.0.0)" in the hook map)
         required_rvas = {
             0x2E79748,  # Row 1: ZRenderVRDeviceDummy vtable

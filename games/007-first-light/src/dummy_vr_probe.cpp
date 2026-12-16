@@ -422,7 +422,7 @@ void InspectAndDriveDummyDevice(void* render_device) {
     const auto vtable_addr = *reinterpret_cast<const std::uintptr_t*>(dummy);
     if (g_resolved.dummy_vtable.ok() && vtable_addr != g_resolved.dummy_vtable.address) {
         if (!g_dummy_initialized.exchange(true, std::memory_order_acq_rel)) {
-            Log("ruling-52: REFUSED — object at [ZRenderDevice+0x17cc0] has unexpected vtable "
+            Log("ruling-52: REFUSED — object at [ZRenderDevice+0x17cc8] has unexpected vtable "
                 "0x%llx (expected 0x%llx); leaving game flat",
                 static_cast<unsigned long long>(vtable_addr),
                 static_cast<unsigned long long>(g_resolved.dummy_vtable.address));
