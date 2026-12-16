@@ -423,5 +423,60 @@ int main() {
             self.assertNotIn("install -Dm755", dry_target.stdout)
 
 
+
+class VtablePatchSetHostTests(unittest.TestCase):
+    """Builds games/007-first-light/include/glaciersbs/vtable_patch.hpp on the host with a fake writer."""
+
+    def test_patch_and_restore_failure_paths(self) -> None:
+        cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+        if cxx is None:
+            self.skipTest("no host C++ compiler")
+        source = r"""
+#include <cstdio>
+#include "glaciersbs/vtable_patch.hpp"
+static int g_fail_on = -1, g_calls = 0;
+static bool Write(void** e, void* v) { if (g_calls++ == g_fail_on) return false; *e = v; return true; }
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d\n", __LINE__); return 1; } } while (0)
+int main() {
+    int a = 0, b = 0, h = 0;
+    void* table[3] = {&a, &b, &a};
+    glaciersbs::VtablePatchSet<2> set;
+    void* orig = nullptr;
+    // A failed write records nothing and leaves the slot alone.
+    g_calls = 0; g_fail_on = 0;
+    CHECK(!set.Patch(&table[0], &h, &orig, Write));
+    CHECK(set.Count() == 0 && table[0] == &a);
+    // Two good patches; the third is over capacity and refused.
+    g_calls = 0; g_fail_on = -1;
+    CHECK(set.Patch(&table[0], &h, &orig, Write) && orig == &a);
+    CHECK(set.Patch(&table[1], &h, &orig, Write) && orig == &b);
+    CHECK(!set.Patch(&table[2], &h, &orig, Write) && table[2] == &a);
+    // A failed restore keeps that record and reports false; the other slot is restored.
+    g_calls = 0; g_fail_on = 0;  // first restore write (newest record, table[1]) fails
+    CHECK(!set.RestoreAll(Write));
+    CHECK(set.Count() == 1 && table[1] == &h && table[0] == &a);
+    // A retry restores the kept record.
+    g_calls = 0; g_fail_on = -1;
+    CHECK(set.RestoreAll(Write));
+    CHECK(set.Count() == 0 && table[1] == &b);
+    std::printf("ok\n");
+    return 0;
+}
+"""
+        include_dir = GAME_DIR / "include"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "t.cpp"
+            exe = pathlib.Path(tmp) / "t"
+            src.write_text(source, encoding="utf-8")
+            build = subprocess.run(
+                [cxx, "-std=c++20", "-Wall", "-Werror", f"-I{include_dir}", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), "ok")
+
 if __name__ == "__main__":
     unittest.main()

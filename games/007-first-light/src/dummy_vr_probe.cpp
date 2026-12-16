@@ -28,6 +28,7 @@
 #include "glaciersbs/detour.hpp"
 #include "glaciersbs/glacier_hooks.hpp"
 #include "glaciersbs/runtime.hpp"
+#include "glaciersbs/vtable_patch.hpp"
 
 namespace glaciersbs {
 namespace {
@@ -374,49 +375,38 @@ std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
     return g_orig_dummy_slot61 != nullptr ? g_orig_dummy_slot61(dummy) : 0U;
 }
 
-struct VtablePatch {
-    void** entry = nullptr;
-    void* original = nullptr;
-};
-VtablePatch g_vtable_patches[4];
-std::size_t g_vtable_patch_count = 0;
+bool WriteVtableSlot(void** entry, void* value) noexcept {
+    DWORD old_protect = 0;
+    if (VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old_protect) == FALSE) return false;
+    *entry = value;
+    DWORD unused = 0;
+    VirtualProtect(entry, sizeof(void*), old_protect, &unused);
+    return true;
+}
+
+VtablePatchSet<4> g_vtable_patches;
 
 }  // namespace
 
 // Puts back every dummy vtable slot this DLL changed. Called on rollback and on DLL unload.
-void RestoreDummyVtableHooks() noexcept {
-    while (g_vtable_patch_count > 0) {
-        VtablePatch& p = g_vtable_patches[--g_vtable_patch_count];
-        DWORD old_protect = 0;
-        if (VirtualProtect(p.entry, sizeof(void*), PAGE_READWRITE, &old_protect) != FALSE) {
-            *p.entry = p.original;
-            DWORD unused = 0;
-            VirtualProtect(p.entry, sizeof(void*), old_protect, &unused);
-        }
-    }
+// Returns false if a slot could not be written back; that record is kept.
+bool RestoreDummyVtableHooks() noexcept {
+    return g_vtable_patches.RestoreAll(&WriteVtableSlot);
 }
 
 namespace {
+
+void PinThisModule() noexcept {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&WriteVtableSlot), &self);
+}
 
 bool HookDummyVtableSlot(void** vtable,
                          std::size_t slot,
                          void* hook_fn,
                          void** out_orig) noexcept {
-    DWORD old_protect = 0;
-    if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &old_protect) == FALSE) {
-        return false;
-    }
-    if (g_vtable_patch_count >= sizeof(g_vtable_patches) / sizeof(g_vtable_patches[0])) {
-        DWORD unused = 0;
-        VirtualProtect(&vtable[slot], sizeof(void*), old_protect, &unused);
-        return false;
-    }
-    *out_orig = vtable[slot];
-    g_vtable_patches[g_vtable_patch_count++] = {&vtable[slot], vtable[slot]};
-    vtable[slot] = hook_fn;
-    DWORD dummy_prot = 0;
-    VirtualProtect(&vtable[slot], sizeof(void*), old_protect, &dummy_prot);
-    return true;
+    return g_vtable_patches.Patch(&vtable[slot], hook_fn, out_orig, &WriteVtableSlot);
 }
 
 void InspectAndDriveDummyDevice(void* render_device) {
@@ -677,12 +667,21 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         const bool ok61 = HookDummyVtableSlot(
             vtable, 61, reinterpret_cast<void*>(&HookedDummySlot61),
             reinterpret_cast<void**>(&g_orig_dummy_slot61));
-        if (!(ok13 && ok14 && ok61)) {
-            RestoreDummyVtableHooks();
-            Log("detour: a ZRenderVRDeviceDummy vtable slot could not be patched; all vtable slots restored");
-        }
         Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 61=%d]",
             ok13 ? 1 : 0, ok14 ? 1 : 0, ok61 ? 1 : 0);
+        if (!(ok13 && ok14 && ok61)) {
+            // Roll the whole install back: vtable slots, inline hooks and captured state.
+            const bool restored = RestoreDummyVtableHooks();
+            detour::Shutdown();
+            g_captured_dummy.store(nullptr, std::memory_order_release);
+            g_desired_stereo3d.store(false, std::memory_order_release);
+            Log("detour: a ZRenderVRDeviceDummy vtable slot could not be patched; rolled back to flat (slots restored=%d)",
+                restored ? 1 : 0);
+            if (!restored) PinThisModule();
+            return false;
+        }
+        // A patched vtable points into this DLL: keep the DLL loaded for the life of the process.
+        PinThisModule();
     }
 
     Log("ruling-52: all 11 Glacier hook specs verified and 3 inline hooks installed cleanly");
