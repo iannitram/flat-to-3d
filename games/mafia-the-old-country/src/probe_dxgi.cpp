@@ -110,6 +110,41 @@ bool CallInitHmd(std::uintptr_t engine, bool* result) {
     }
 }
 
+double ReadIniDouble(const char* key, double fallback) {
+    FILE* f = _wfopen((g_dir + L"flat3d-mafia.ini").c_str(), L"rb");
+    if (!f) return fallback;
+    char line[256];
+    double v = fallback;
+    const std::size_t klen = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, klen) == 0 && line[klen] == '=') v = std::strtod(line + klen + 1, nullptr);
+    }
+    std::fclose(f);
+    return v;
+}
+
+// The fake device reads its eye offset and FOV from a settings object every frame:
+// settings = (*0x456BE40())->[+0x110]; +0x100 = eye offset (metres, per eye), +0x104 = FOV (degrees).
+void ApplyEyeOffset() {
+    std::uintptr_t holder = 0;
+    __try {
+        holder = reinterpret_cast<std::uintptr_t (*)()>(g_base + 0x456BE40)();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("probe: settings getter faulted");
+        return;
+    }
+    const std::uintptr_t settings = holder ? LoadPtr(holder + 0x110) : 0;
+    if (!settings || !Readable(settings + 0x100, 8)) { Log("probe: no settings object (holder=%p)", reinterpret_cast<void*>(holder)); return; }
+    auto* offset = reinterpret_cast<float*>(settings + 0x100);
+    auto* fov = reinterpret_cast<float*>(settings + 0x104);
+    const double ipd_mm = ReadIniDouble("ipd_mm", 64.0);
+    Log("probe: settings=%p eye offset=%.4f fov=%.2f; ini ipd_mm=%.1f", reinterpret_cast<void*>(settings), *offset, *fov, ipd_mm);
+    if (*offset > 0.0f && *offset < 1.0f && ipd_mm >= 20.0 && ipd_mm <= 200.0) {
+        *offset = static_cast<float>(ipd_mm / 2000.0);
+        Log("probe: eye offset set to %.4f m per eye", *offset);
+    }
+}
+
 void DoInitHmd(std::uintptr_t engine) {
     // The game never calls InitializeHMDDevice and blanks FCommandLine after startup (CmdLine[0] = 0), so
     // Param("emulatestereo") fails. Put " -emulatestereo" in the buffer for this one call, then restore it.
@@ -139,6 +174,14 @@ extern "C" void OnEngineCall(std::uint32_t slot) {
         g_trigger_slot.store(static_cast<int>(slot));
         Log("probe: slot %u: main-thread call after the delay (tid %lu); calling InitializeHMDDevice here", slot, g_main_tid);
         DoInitHmd(g_engine);
+        ApplyEyeOffset();
+        // The device copies the settings FOV (90) into +8 when it is built and uses it for both eyes' projection.
+        const double fov = ReadIniDouble("fov_deg", 0.0);
+        const std::uintptr_t dev = LoadPtr(g_engine + kStereoDeviceOffset);
+        if (dev && fov >= 30.0 && fov <= 150.0 && Readable(dev + 8, 4)) {
+            Log("probe: device FOV %.2f -> %.2f", *reinterpret_cast<float*>(dev + 8), fov);
+            *reinterpret_cast<float*>(dev + 8) = static_cast<float>(fov);
+        }
         *reinterpret_cast<std::uintptr_t*>(g_engine) = g_orig_vtable;  // put the game's vtable back
         Log("probe: original vtable restored");
     }
