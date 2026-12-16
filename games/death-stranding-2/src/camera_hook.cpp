@@ -230,6 +230,7 @@ void* StreamingManagerCtorHook(void* manager) {
 
 using CameraStateSetFromFrustumFn = bool (*)(decima::CameraState*, const decima::ViewFrustumInfo*);
 CameraStateSetFromFrustumFn g_orig_camera_state_set_from_frustum = nullptr;
+bool g_sbs_cam = false;  // #446: per-eye cameras live in the view records (no per-frame eye shift)
 std::atomic<std::uint64_t> g_frustum_calls{0};
 std::atomic<std::uint64_t> g_frustum_shifts{0};
 
@@ -316,6 +317,7 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
     RecordCallSite(src, is_main_perspective);
 
     auto& rig = GlobalRig();
+    if (g_sbs_cam) return g_orig_camera_state_set_from_frustum(dst, src);  // two real views: no per-frame eye shift
     if (is_main_perspective && rig.Mode() != stereo::DebugViewMode::FlatCenter) {
         const stereo::Eye eye = ActiveRenderEye();
         const float sign = rig.EyeSign(eye);
@@ -359,6 +361,34 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
 // {int32 count, int32 size, 0xA60-byte records back to back, int32 flagsOR at +0x10}. With count 1 we pass our own set
 // of two records: the game's record 0 and a copy whose view index (+0x89c) is 1, flags ORed. 0x25d3540 then stages
 // both, publishes RenderSystem+0x8f0 = 2 and builds SetViews' pair list itself (ChatGPT trace, ds2-view-pools.md).
+// #446 per-eye camera (flag ds2_sbs_cam.flag): rebuild a view record's camera from a shifted ViewFrustumInfo with the game's own
+// builders: CameraState::SetFromViewFrustumInfo 0x2731730 (the original, not our hook), then 0x263e310(record, camera, rect),
+// which fills +0x20..+0x1ff, +0x2f0, +0x430 (the CamSnap the GPU reads), +0x570, +0x7f0. +0x4c0 (previous CamSnap) gets the
+// current one for zero-motion bring-up. Parallel cameras, off-axis by shifting left/right; horizontal frustum halved because
+// each eye gets half the width.
+float g_sbs_eye_sign = 1.0f;  // flips which side gets +IPD/2 (verify live)
+using RecFromCamFn = void (*)(void*, const void*, const void*);
+bool RebuildEyeCamera(std::uint8_t* rec, float sign, double half_ipd_m, double conv_m) {
+    __try {
+        decima::ViewFrustumInfo vf;
+        std::memcpy(&vf, rec + 0x20, sizeof(vf));
+        const auto& r = vf.world_transform.orientation.col0;
+        const double d = sign * half_ipd_m;
+        vf.world_transform.position.x += static_cast<double>(r.x) * d;
+        vf.world_transform.position.y += static_cast<double>(r.y) * d;
+        vf.world_transform.position.z += static_cast<double>(r.z) * d;
+        const float c = 0.5f * (vf.left + vf.right), hw = 0.25f * (vf.right - vf.left);
+        const float shift = -static_cast<float>(d) * (vf.near_plane / static_cast<float>(conv_m));
+        vf.left = c - hw + shift;
+        vf.right = c + hw + shift;
+        alignas(16) std::uint8_t cam[0x200]{};
+        g_orig_camera_state_set_from_frustum(reinterpret_cast<decima::CameraState*>(cam), &vf);
+        reinterpret_cast<RecFromCamFn>(g_module_base + 0x263E310)(rec, cam, rec + 0x200);
+        std::memcpy(rec + 0x4c0, rec + 0x430, 0x90);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 std::atomic<bool> g_two_view_armed{false};
 std::atomic<std::uint64_t> g_set_views_calls{0};
 using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
@@ -376,6 +406,38 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
                 std::memcpy(recs[0], game->records, 0xA60);
                 std::memcpy(recs[1], game->records, 0xA60);
                 *reinterpret_cast<std::int32_t*>(recs[1] + 0x89c) = 1;
+                static const bool sbs = GetFileAttributesA("ds2_sbs.flag") != INVALID_FILE_ATTRIBUTES;
+                if (sbs) {
+                    // #446 side-by-side test (Neon view-1 report): both views share the targets and differ only by their
+                    // rects. +0x200 current rect, +0x210 previous rect {x0,y0,x1,y1}; +0x18 size override {0,0} = derive.
+                    auto* r0 = reinterpret_cast<std::int32_t*>(recs[0] + 0x200);
+                    const std::int32_t x0 = r0[0], y0 = r0[1], x1 = r0[2], y1 = r0[3];
+                    const std::int32_t half = ((x1 - x0) / 2) & ~7;
+                    if (half > 64 && y1 > y0) {
+                        const std::int32_t left[4] = {x0, y0, x0 + half, y1};
+                        const std::int32_t right[4] = {x0 + half, y0, x1, y1};
+                        std::memcpy(recs[0] + 0x200, left, 16); std::memcpy(recs[0] + 0x210, left, 16);
+                        std::memcpy(recs[1] + 0x200, right, 16); std::memcpy(recs[1] + 0x210, right, 16);
+                        std::memset(recs[0] + 0x18, 0, 8); std::memset(recs[1] + 0x18, 0, 8);
+                    }
+                    static const bool cam = GetFileAttributesA("ds2_sbs_cam.flag") != INVALID_FILE_ATTRIBUTES;
+                    g_sbs_cam = cam;
+                    if (cam) {
+                        const auto& prm = GlobalRig().Params();
+                        const double hi = 0.5 * static_cast<double>(prm.ipd_metres());
+                        const bool ok0 = RebuildEyeCamera(recs[0], -g_sbs_eye_sign, hi, prm.convergence_m);
+                        const bool ok1 = RebuildEyeCamera(recs[1], g_sbs_eye_sign, hi, prm.convergence_m);
+                        static std::uint64_t said_cam = 0;
+                        if ((said_cam++ % 3000) == 0) Log("sbs cam: rebuilt eye cameras ok0=%d ok1=%d half_ipd=%.4f conv=%.2f", ok0, ok1, hi, prm.convergence_m);
+                    }
+                    // Post-processing gate: view-mode array [0x6f38b30] defaults to {0, 3}; view 1 needs <= 1.
+                    if (auto* modes = *reinterpret_cast<std::uint8_t**>(g_module_base + 0x6F38B30)) modes[1] = 1;
+                    static std::uint64_t said = 0;
+                    if ((said++ % 3000) == 0) {
+                        Log("sbs test: rect0={%d,%d,%d,%d} -> L={%d,%d,%d,%d} R={%d,%d,%d,%d}", x0, y0, x1, y1, x0, y0, x0 + half, y1,
+                            x0 + half, y0, x1, y1);
+                    }
+                }
                 two.count = 2; two.size = 2; two.records = &recs[0][0];
                 two.flags = *reinterpret_cast<std::int32_t*>(recs[0] + 0x898) | *reinterpret_cast<std::int32_t*>(recs[1] + 0x898);
                 ok = true;
@@ -910,6 +972,21 @@ bool InstallDecimaCameraHooks() {
                         Log("lights-fix: patched PrioritizeLights view loop at +0x2600AF5");
                     } else {
                         Log("lights-fix: NOT patched (bytes differ)");
+                    }
+                }
+                // #446 side-by-side test (flag ds2_sbs.flag): ApplyColorizeJob gives non-main views only a raw copy
+                // (jne at 0x2603978 skips the full Colorize 0x258d360); NOP it so view 1 gets the same grading.
+                if (GetFileAttributesA("ds2_sbs.flag") != INVALID_FILE_ATTRIBUTES) {
+                    auto* at = reinterpret_cast<std::uint8_t*>(g_module_base + 0x2603976);
+                    static constexpr std::uint8_t kOld[4] = {0x3B, 0xF2, 0x75, 0x04};
+                    DWORD prot = 0;
+                    if (std::memcmp(at, kOld, 4) == 0 && VirtualProtect(at + 2, 2, PAGE_EXECUTE_READWRITE, &prot)) {
+                        at[2] = 0x90; at[3] = 0x90;
+                        VirtualProtect(at + 2, 2, prot, &prot);
+                        FlushInstructionCache(GetCurrentProcess(), at + 2, 2);
+                        Log("sbs test: patched ApplyColorize main-view branch at +0x2603978");
+                    } else {
+                        Log("sbs test: ApplyColorize NOT patched (bytes differ)");
                     }
                 }
                 Log("graph-probe: hook %s",
