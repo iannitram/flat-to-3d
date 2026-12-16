@@ -12,6 +12,7 @@
 
 #include <windows.h>
 #include <tlhelp32.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -359,12 +360,13 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
 // of two records: the game's record 0 and a copy whose view index (+0x89c) is 1, flags ORed. 0x25d3540 then stages
 // both, publishes RenderSystem+0x8f0 = 2 and builds SetViews' pair list itself (ChatGPT trace, ds2-view-pools.md).
 std::atomic<bool> g_two_view_armed{false};
+std::atomic<std::uint64_t> g_set_views_calls{0};
 using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
 SourceSetFn g_orig_source_set = nullptr;
 std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8) {
     static const bool on = GetFileAttributesA("ds2_two_views_src.flag") != INVALID_FILE_ATTRIBUTES;
     struct ViewSet { std::int32_t count; std::int32_t size; std::uint8_t* records; std::int32_t flags; std::int32_t pad; };
-    if (on && set != nullptr) {
+    if (on && set != nullptr && g_set_views_calls.load(std::memory_order_relaxed) >= 300) {
         auto* game = static_cast<ViewSet*>(set);
         alignas(16) static std::uint8_t recs[2][0xA60]{};
         static ViewSet two{};
@@ -392,6 +394,114 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
     return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
 }
 
+// #446 job-graph probe (probe builds). Every job JobSystem::ExecuteJob (0xcf830, rdx = JobHeaderCPU) runs for the
+// scene renderer's frame graph is counted by type: the job function's RVA, or for the virtual trampoline 0xcc160 the
+// vtable RVA of its argument ([job+0x10]). Graph jobs carry type byte [job+0x4b] == 1 and the frame's
+// JobCompletionEvent at [job+0x18] (bound in JobGraph::CompileAndBind 0xcc770). An epoch starts at each
+// CreateRenderSceneJobGraph call; the hang dump prints the last finished epoch beside the stuck one.
+struct JobTypeCount { std::uintptr_t key; std::uint32_t n; };
+JobTypeCount g_jobs_cur[160]{}, g_jobs_prev[160]{};
+std::mutex g_jobs_mutex;
+std::atomic<std::uintptr_t> g_frame_event{0};   // &JobCompletionEvent seen at the 0x25abf8d wait
+std::atomic<int> g_wait_site{0};                // 1: in the graph wait (0x25abf8d), 2: in the GPU-event wait (0x25abfad)
+std::atomic<std::uintptr_t> g_wait_event{0};
+std::atomic<std::uint64_t> g_job_epoch{0};
+std::atomic<int> g_last_view_count{0};
+
+void JobEpochStart() {
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    std::memcpy(g_jobs_prev, g_jobs_cur, sizeof(g_jobs_cur));
+    std::memset(g_jobs_cur, 0, sizeof(g_jobs_cur));
+    g_job_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+using ExecJobFn = std::uint64_t (*)(void*, void*, void*, void*);
+ExecJobFn g_orig_exec_job = nullptr;
+std::uint64_t HookExecuteJob(void* js, void* job, void* a3, void* a4) {
+    const std::uintptr_t ev = g_frame_event.load(std::memory_order_relaxed);
+    if (job != nullptr && ev != 0) {
+        std::uintptr_t key = 0;
+        __try {
+            const auto* j = static_cast<const std::uint8_t*>(job);
+            if (j[0x4b] == 1 && *reinterpret_cast<const std::uintptr_t*>(j + 0x18) == ev) {
+                key = *reinterpret_cast<const std::uintptr_t*>(j + 0x08);
+                if (key == g_module_base + 0xCC160) {
+                    const auto arg = *reinterpret_cast<const std::uintptr_t*>(j + 0x10);
+                    key = arg ? *reinterpret_cast<const std::uintptr_t*>(arg) | 1 : 1;  // low bit: a vtable key
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { key = 0; }
+        if (key != 0) {
+            std::lock_guard<std::mutex> lock(g_jobs_mutex);
+            for (auto& e : g_jobs_cur) { if (e.n == 0 || e.key == key) { e.key = key; ++e.n; break; } }
+        }
+    }
+    return g_orig_exec_job(js, job, a3, a4);
+}
+
+using WaitEventFn = std::uint64_t (*)(void*, void*, void*, void*);
+WaitEventFn g_orig_wait_event = nullptr;
+std::uint64_t HookWaitForEvent(void* js, void* event, void* mode, void* a4) {
+    const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    const int site = ret == g_module_base + 0x25ABF92 ? 1 : ret == g_module_base + 0x25ABFB2 ? 2 : ret == g_module_base + 0x25D558A ? 3 : 0;
+    if (site == 0) return g_orig_wait_event(js, event, mode, a4);
+    if (site == 3) g_frame_event.store(reinterpret_cast<std::uintptr_t>(event), std::memory_order_relaxed);
+    g_wait_event.store(reinterpret_cast<std::uintptr_t>(event), std::memory_order_relaxed);
+    g_wait_site.store(site, std::memory_order_relaxed);
+    const std::uint64_t r = g_orig_wait_event(js, event, mode, a4);
+    g_wait_site.store(0, std::memory_order_relaxed);
+    return r;
+}
+
+const char* JobKeyName(std::uintptr_t key, char* buf, std::size_t n) {
+    const std::uintptr_t a = key & ~static_cast<std::uintptr_t>(1);
+    const bool in = a >= g_module_base && a < g_module_end;
+    std::snprintf(buf, n, "%s%s0x%llX", (key & 1) ? "vt" : "fn", in ? "+" : "abs:", static_cast<unsigned long long>(in ? a - g_module_base : a));
+    return buf;
+}
+
+std::int32_t ReadI32Safe(std::uintptr_t a) {
+    if (a == 0) return -1;
+    __try { return *reinterpret_cast<const std::int32_t*>(a); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+void DumpJobGraphState() {
+    const int site = g_wait_site.load();
+    const std::uintptr_t ev = g_wait_event.load();
+    const std::int32_t remaining = ReadI32Safe(ev);
+    Log("HANG jobs: wait site=%d (%s) event=0x%llX remaining=%d epoch=%llu setviews count=%d", site,
+        site == 1 ? "graph wait 0x25abf8d" : site == 2 ? "GPU wait 0x25abfad" : site == 3 ? "previous-frame wait 0x25d5585" : "not in a render wait",
+        static_cast<unsigned long long>(ev), remaining, static_cast<unsigned long long>(g_job_epoch.load()), g_last_view_count.load());
+    std::lock_guard<std::mutex> lock(g_jobs_mutex);
+    char nb[48];
+    std::uint32_t tp = 0, tc = 0;
+    for (const auto& p : g_jobs_prev) {
+        if (p.n == 0) break;
+        std::uint32_t c = 0;
+        for (const auto& e : g_jobs_cur) { if (e.n == 0) break; if (e.key == p.key) { c = e.n; break; } }
+        tp += p.n;
+        Log("HANG jobs   %-22s last=%3u stuck=%3u%s", JobKeyName(p.key, nb, sizeof(nb)), p.n, c, c < p.n ? "  <-- fewer" : c > p.n ? "  more" : "");
+    }
+    for (const auto& e : g_jobs_cur) {
+        if (e.n == 0) break;
+        tc += e.n;
+        bool seen = false;
+        for (const auto& p : g_jobs_prev) { if (p.n == 0) break; if (p.key == e.key) { seen = true; break; } }
+        if (!seen) Log("HANG jobs   %-22s last=  0 stuck=%3u  new", JobKeyName(e.key, nb, sizeof(nb)), e.n);
+    }
+    Log("HANG jobs: totals last=%u stuck=%u", tp, tc);
+}
+
+bool UnwindLeafSafe(CONTEXT* c) {
+    __try { c->Rip = *reinterpret_cast<const DWORD64*>(c->Rsp); c->Rsp += 8; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool VirtualUnwindSafe(DWORD64 img, PRUNTIME_FUNCTION fe, CONTEXT* c, PVOID* hd, DWORD64* est) {
+    __try { RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, c->Rip, fe, c, hd, est, nullptr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Hang watchdog (probe builds): if no frame is presented for 3 s, log every game thread's RIP and the DS2.exe return
 // addresses on its stack, once. Threads are suspended only while their context is read.
 DWORD WINAPI HangWatchdog(void*) {
@@ -403,10 +513,12 @@ DWORD WINAPI HangWatchdog(void*) {
         if (now != last || now == 0 || !g_two_view_armed.load(std::memory_order_relaxed)) { last = now; still = 0; continue; }
         if (++still < 6) continue;
         Log("HANG: no frame for 3 s at frame %llu; thread dump:", static_cast<unsigned long long>(now));
+        DumpJobGraphState();
         const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         THREADENTRY32 te{}; te.dwSize = sizeof(te);
         int shown = 0;
+        static CONTEXT saved[96]; static DWORD saved_id[96]; int nsaved = 0;
         for (BOOL ok = Thread32First(snap, &te); ok && shown < 48; ok = Thread32Next(snap, &te)) {
             if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
             HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
@@ -414,23 +526,27 @@ DWORD WINAPI HangWatchdog(void*) {
             if (SuspendThread(th) != static_cast<DWORD>(-1)) {
                 CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
                 if (GetThreadContext(th, &ctx)) {
-                    char line[512]; int at = 0; int hits = 0;
-                    const auto* sp = reinterpret_cast<const std::uintptr_t*>(ctx.Rsp);
-                    for (int i = 0; i < 512 && hits < 10 && at < 470; ++i) {
-                        std::uintptr_t v = 0;
-                        __try { v = sp[i]; } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
-                        if (v >= g_module_base && v < g_module_end) { at += std::snprintf(line + at, sizeof(line) - at, " +0x%llX", static_cast<unsigned long long>(v - g_module_base)); ++hits; }
-                    }
-                    const bool rip_in = ctx.Rip >= g_module_base && ctx.Rip < g_module_end;
-                    if (hits > 0 || rip_in) {
-                        Log("HANG   thread %lu rip=%s0x%llX stack:%s", te.th32ThreadID, rip_in ? "+" : "abs:",
-                            static_cast<unsigned long long>(rip_in ? ctx.Rip - g_module_base : ctx.Rip), line);
-                        ++shown;
-                    }
+                    if (nsaved < 96) { saved[nsaved] = ctx; saved_id[nsaved] = te.th32ThreadID; ++nsaved; }
                 }
                 ResumeThread(th);
             }
             CloseHandle(th);
+        }
+        // True call stacks, unwound after every thread is resumed (the unwinder may take locks a suspended thread holds).
+        for (int t = 0; t < nsaved; ++t) {
+            char uw[640]; int uat = 0; int ds2 = 0;
+            CONTEXT c = saved[t];
+            for (int f = 0; f < 28 && uat < 600; ++f) {
+                DWORD64 img = 0;
+                PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(c.Rip, &img, nullptr);
+                const bool in = c.Rip >= g_module_base && c.Rip < g_module_end;
+                ds2 += in ? 1 : 0;
+                uat += std::snprintf(uw + uat, sizeof(uw) - uat, " %s0x%llX", in ? "+" : "abs:", static_cast<unsigned long long>(in ? c.Rip - g_module_base : c.Rip));
+                if (!fe) { if (!UnwindLeafSafe(&c)) break; }
+                else { PVOID hd = nullptr; DWORD64 est = 0; if (!VirtualUnwindSafe(img, fe, &c, &hd, &est)) break; }
+                if (c.Rip == 0) break;
+            }
+            if (ds2 > 0) { Log("HANG   thread %lu unwound:%s", saved_id[t], uw); ++shown; }
         }
         CloseHandle(snap);
         Log("HANG: dump done (%d threads with DS2.exe frames)", shown);
@@ -474,6 +590,13 @@ std::uint64_t HookCreateRenderSceneJobGraph(void* self, void* a2, void* a3, void
     static std::uint64_t frame0 = 0;
     static void* selves[8]{};
     const std::uint64_t n = g_graph_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    JobEpochStart();
+    if (g_job_epoch.load() == 600) {  // one sample of a normal frame's job mix, to check the filter
+        std::lock_guard<std::mutex> lock(g_jobs_mutex);
+        char nb[48]; std::uint32_t t = 0;
+        for (const auto& p : g_jobs_prev) { if (p.n == 0) break; t += p.n; Log("jobs-probe   %-22s %3u", JobKeyName(p.key, nb, sizeof(nb)), p.n); }
+        Log("jobs-probe: epoch 600 sample, %u graph jobs, setviews count %d", t, g_last_view_count.load());
+    }
     bool known = false;
     for (auto& v : selves) { if (v == self) { known = true; break; } if (!v) { v = self; break; } }
     if (!known || n <= 4) {
@@ -502,11 +625,11 @@ std::uint64_t HookCreateRenderSceneJobGraph(void* self, void* a2, void* a3, void
 // #446 view probe: SceneRendererDeferred::SetViews (vtable 0x342fcf0 slot 3, RVA 0x25a7840): (this, views, count, ...).
 // Log-only: the count, the caller and the first bytes of the views array, whenever they change.
 GraphFn g_orig_set_views = nullptr;
-std::atomic<std::uint64_t> g_set_views_calls{0};
 std::uint64_t HookSetViews(void* self, void* views, void* count, void* a4, void* a5, void* a6, void* a7, void* a8) {
     static int last_count = -1;
     static void* last_views = nullptr;
     const int n = static_cast<int>(reinterpret_cast<std::uintptr_t>(count));
+    g_last_view_count.store(n, std::memory_order_relaxed);
     const std::uint64_t calls = g_set_views_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n != last_count || views != last_views || calls <= 3 || (calls % 3000) == 0) {
         last_count = n; last_views = views;
@@ -748,6 +871,14 @@ bool InstallDecimaCameraHooks() {
                 Log("setviews-probe: hook %s",
                     InstallPrologueTrampoline(g_module_base + 0x25A7840, kSetViewsPrologue, sizeof(kSetViewsPrologue),
                                               reinterpret_cast<void*>(&HookSetViews), reinterpret_cast<void**>(&g_orig_set_views)) ? "installed" : "NOT installed (bytes differ)");
+                static constexpr std::uint8_t kExecJobPrologue[] = {0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x4B, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0xFA};
+                static constexpr std::uint8_t kWaitEventPrologue[] = {0x40, 0x53, 0x55, 0x41, 0x54, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x48, 0x8B, 0x02, 0x41, 0x8B, 0xE8};
+                Log("jobs-probe: ExecuteJob hook %s",
+                    InstallPrologueTrampoline(g_module_base + 0xCF830, kExecJobPrologue, sizeof(kExecJobPrologue),
+                                              reinterpret_cast<void*>(&HookExecuteJob), reinterpret_cast<void**>(&g_orig_exec_job)) ? "installed" : "NOT installed (bytes differ)");
+                Log("jobs-probe: WaitForEvent hook %s",
+                    InstallPrologueTrampoline(g_module_base + 0xCEBA0, kWaitEventPrologue, sizeof(kWaitEventPrologue),
+                                              reinterpret_cast<void*>(&HookWaitForEvent), reinterpret_cast<void**>(&g_orig_wait_event)) ? "installed" : "NOT installed (bytes differ)");
                 Log("graph-probe: hook %s",
                     InstallPrologueTrampoline(graph, kGraphPrologue, sizeof(kGraphPrologue), reinterpret_cast<void*>(&HookCreateRenderSceneJobGraph),
                                               reinterpret_cast<void**>(&g_orig_graph)) ? "installed" : "NOT installed (bytes differ)");
