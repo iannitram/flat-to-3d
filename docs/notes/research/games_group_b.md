@@ -2,6 +2,8 @@
 
 # True stereo 3D on SteamOS: Control, Alan Wake 2, Marvel's Spider-Man 2, Hades, Hades II
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Research date: 2026-10-18. Render machine: ROG Flow Z13 (Radeon 8060S, RDNA 3.5 iGPU), SteamOS, Proton. "Local" citations are read-only inspections of the install folders listed in `library-scan.tsv`, plus my per-game notes in `my per-game notes`.
 
 Three terms come up throughout:

@@ -2,6 +2,8 @@
 
 # Landscape of true-stereo injection tools (for a fixed-screen "3D TV" in the Quest 2)
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Researched 2026-10-18. Repo activity, license and star counts come from the GitHub REST API (`api.github.com/repos/<owner>/<repo>`) queried that day. They are cited as "GitHub API, 2026-10-18" with the repo URL. A license of `NOASSERTION` means GitHub could not auto-detect one: a license file exists but has to be read by hand.
 
 ## UEVR (praydog): how it works, rendering modes, flat-screen/3D-TV options, UE coverage
