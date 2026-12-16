@@ -50,7 +50,7 @@ fn registered_routes_resolve_by_exact_id_only() {
         "uevr + vrto3d",
         "geo-11",
         "Geo-11 + game fix",
-        "Alan Wake 2 alternate-eye",
+        "Alan Wake 2 stereo proxy",
         "sm2vr",
         "build: fork of sm2vr, full sbs 3840x1080",
         "Decima",

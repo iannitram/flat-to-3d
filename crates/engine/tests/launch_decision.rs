@@ -71,7 +71,7 @@ fn decision_table_covers_all_flat_and_3d_cases() {
         30,
         "Alan Wake 2",
         Some("aw2"),
-        "aw2 alternate-eye",
+        "aw2 stereo proxy",
         "works-now",
         "yes",
     );

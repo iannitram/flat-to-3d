@@ -84,10 +84,10 @@ void LoadIniConfig() {
                 params.convergence_m = parsed;
             }
         } else if (key == "stereo_mode") {
+            // Only `dual` (two real views per frame) exists. An old `aer` value selects `dual`:
+            // alternate-eye rendering is retired (ruling 78).
             if (val == "aer") {
-                params.submission = stereo::SubmissionMode::Aer;
-            } else if (val == "dual") {
-                params.submission = stereo::SubmissionMode::Dual;
+                Log("config: stereo_mode=aer is retired (ruling 78: never alternate-eye); using dual");
             }
         } else if (key == "sbs_width") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
@@ -114,7 +114,7 @@ void LoadIniConfig() {
     Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s sbs=%ux%u eye=%ux%u",
         params.ipd_mm,
         params.convergence_m,
-        params.submission == stereo::SubmissionMode::Aer ? "aer" : "dual",
+        "dual",
         params.sbs_width,
         params.sbs_height,
         params.eye_width,

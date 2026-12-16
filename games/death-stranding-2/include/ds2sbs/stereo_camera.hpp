@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Flat to 3D — Death Stranding 2 (`steam:3280350`) stereo camera shift, asymmetric convergence
 // frustum shear, per-eye temporal history cache, and D2 F8/F9 state machine (#445, SPEC M37,
-// rulings 44, 64, 66, 71).
+// rulings 44, 64, 66, 71, 78).
 
 #pragma once
 
@@ -18,17 +18,14 @@ enum class Eye : std::uint8_t {
     Right = 1,
 };
 
-/// Stereo submission mode matching `decima-stereo-mode` in `flat3d-decima.ini` (rulings 44 & 71).
-enum class SubmissionMode : std::uint8_t {
-    Dual = 0,  // Two real views per engine frame (`>= 30` real fps)
-    Aer = 1,   // Alternate-eye rendering (`>= 30` real fps per eye = `60` real fps total)
-};
+// Stereo is always two real views per engine frame (`stereo_mode=dual`, `>= 30` real fps).
+// Alternate-eye rendering is never used (ruling 78), so there is no submission-mode switch.
 
 /// Interactive D2 debug & runtime camera mode toggled by `VK_F8` and `VK_F9`:
 /// - `LeftShiftOnly` (`-1`): single view shifted `-0.5 * IPD` (`D2` left-eye verification)
 /// - `FlatCenter` (`0`): unshifted flat center camera (`D2` baseline comparison)
 /// - `RightShiftOnly` (`+1`): single view shifted `+0.5 * IPD` (`D2` right-eye verification)
-/// - `StereoSbs` (`2`): `3840x1080` Full-SBS stereo (`dual` or `aer` per `SubmissionMode`)
+/// - `StereoSbs` (`2`): `3840x1080` Full-SBS stereo (two real views per frame)
 enum class DebugViewMode : std::int8_t {
     LeftShiftOnly = -1,
     FlatCenter = 0,
@@ -40,7 +37,6 @@ enum class DebugViewMode : std::int8_t {
 struct StereoParams {
     float ipd_mm = 64.0f;
     float convergence_m = 3.0f;
-    SubmissionMode submission = SubmissionMode::Dual;
     std::uint32_t sbs_width = 3840;
     std::uint32_t sbs_height = 1080;
     std::uint32_t eye_width = 1920;
@@ -53,7 +49,7 @@ struct StereoParams {
 };
 
 /// Runtime state machine managing `VK_F8` (`-IPD -> 0 -> +IPD` cycle), `VK_F9` (Full-SBS stereo
-/// toggle), frame index for AER ping-pong, and independent per-eye `prev_world_to_projected[2]`
+/// toggle), a frame counter for logging, and independent per-eye `prev_world_to_projected[2]`
 /// matrices so TAA / PICO temporal upscalers never cross-contaminate left and right eye history.
 class StereoCameraRig {
 public:
@@ -92,12 +88,8 @@ public:
         return mode_;
     }
 
-    /// Advances the frame counter and returns the active eye for `SubmissionMode::Aer` frames.
-    Eye BeginFrame() noexcept {
-        const Eye aer_eye = (frame_index_ & 1ULL) == 0ULL ? Eye::Left : Eye::Right;
-        ++frame_index_;
-        return aer_eye;
-    }
+    /// Advances the frame counter (used for logging only).
+    void AdvanceFrame() noexcept { ++frame_index_; }
 
     [[nodiscard]] std::uint64_t FrameIndex() const noexcept { return frame_index_; }
 
