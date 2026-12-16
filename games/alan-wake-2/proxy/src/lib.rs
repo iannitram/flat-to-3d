@@ -1,5 +1,5 @@
 //! Northlight Direct3D 12 `version.dll` stereo proxy for Alan Wake 2 (`#293`, `#299`, `#300`,
-//! `#301`; SPEC M32; rulings 44, 52, 64, 66, 67).
+//! `#301`; SPEC M32; rulings 44, 52, 64, 66, 67, 78).
 //!
 //! # Architectural Overview
 //!
@@ -25,14 +25,14 @@
 //!    (`+0x10`), applies converged horizontal frustum shear to `view_to_clip` (`+0xd0`) so screen
 //!    disparity vanishes at `z = convergence_m`, inverts `4x4` into `clip_to_view` (`+0x150`), and
 //!    refreshes all verified float shader copies (`+0x4b0`..`+0x7c0`). Runtime hotkeys `VK_F8` and
-//!    `VK_F9` cycle [`config::ShiftMode`] (`LeftOnly`, `Flat`, `RightOnly`, `AerSbs`).
-//! 4. **W4 (`#300`) — Ruling-44 alternate-eye state machine & `3840x1080` Full SBS ([`view_stereo`])**:
-//!    Alternates `even frame -> Left eye` (`x = [0..1920)`) and `odd frame -> Right eye`
-//!    (`x = [1920..3840)`), maintaining two separate per-eye previous-frame `rend::View` snapshots
-//!    so `renderWorldInternal(this, current_view, prev_view, light, capture)` receives the **same
-//!    eye's** previous view in `r8` (eliminating left-to-right motion-vector smearing in Northlight
-//!    TAA / FSR2), and retains both `1920x1080` halves across `d3d::DeviceUtil::present` below
-//!    `sl.interposer.dll`.
+//!    `VK_F9` cycle [`config::ShiftMode`] (`LeftOnly`, `Flat`, `RightOnly`).
+//! 4. **W4 (`#300`) — per-eye `prev_view` cache ([`view_stereo`])**: keeps a separate
+//!    previous-frame `rend::View` snapshot per eye so
+//!    `renderWorldInternal(this, current_view, prev_view, light, capture)` receives the **same
+//!    eye's** previous view in `r8` (no cross-eye motion-vector smearing in Northlight TAA / FSR2).
+//!    The alternate-eye frame alternation and Full-SBS half retainer were removed: alternate-eye
+//!    rendering is never used (ruling 78). With them gone the proxy has no stereo output path; the
+//!    two-real-views route is still open.
 //! 5. **W5 (`#301`) — Screen-depth HUD, Mind Place & live-action video ([`view_stereo`])**:
 //!    Tracks an RAII thread-local `in_render_world_internal` scope flag so `rend::View` setter
 //!    calls outside the 3D world render (Coherent Gameface UI, Mind Place case board, pause menus,

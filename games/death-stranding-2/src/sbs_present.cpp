@@ -95,7 +95,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_in
 
     auto& rig = GlobalRig();
     const stereo::StereoParams& params = rig.Params();
-    const stereo::Eye next_aer_eye = rig.BeginFrame();
+    rig.AdvanceFrame();
 
     const std::uint64_t n = g_present_frames.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n == 1) {
@@ -103,13 +103,12 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_in
         if (SUCCEEDED(swap_chain->GetDesc(&desc))) {
             const SbsEyeViewport left_vp = MakeEyeViewport(stereo::Eye::Left, params);
             const SbsEyeViewport right_vp = MakeEyeViewport(stereo::Eye::Right, params);
-            Log("dxgi: first Present backbuffer=%ux%u fmt=%u mode=%s aer_eye=%s "
+            Log("dxgi: first Present backbuffer=%ux%u fmt=%u mode=%s "
                 "L=[%.0f..%.0f) R=[%.0f..%.0f)",
                 desc.BufferDesc.Width,
                 desc.BufferDesc.Height,
                 static_cast<unsigned>(desc.BufferDesc.Format),
                 stereo::DebugViewModeName(rig.Mode()),
-                next_aer_eye == stereo::Eye::Left ? "L" : "R",
                 left_vp.viewport.TopLeftX,
                 left_vp.viewport.TopLeftX + left_vp.viewport.Width,
                 right_vp.viewport.TopLeftX,
@@ -118,7 +117,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_in
     }
 
     // Honor `vsync=0` in `flat3d-decima.ini` when stereo is active so swapchain submission never
-    // locks dual-view or 60-fps AER rendering to a half-rate 30 Hz interval.
+    // locks dual-view rendering to a half-rate 30 Hz interval.
     const UINT effective_sync =
         (rig.Mode() != stereo::DebugViewMode::FlatCenter && params.disable_vsync) ? 0U
                                                                                   : sync_interval;
@@ -177,9 +176,8 @@ void PollStereoHotkeys() {
     const bool f9_down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     if (f9_down && !g_prev_f9_down) {
         const stereo::DebugViewMode next = GlobalRig().ToggleF9StereoSbs();
-        Log("hotkey: VK_F9 -> camera mode = %s (submission=%s)",
-            stereo::DebugViewModeName(next),
-            GlobalRig().Params().submission == stereo::SubmissionMode::Aer ? "aer" : "dual");
+        Log("hotkey: VK_F9 -> camera mode = %s (submission=dual)",
+            stereo::DebugViewModeName(next));
     }
     g_prev_f9_down = f9_down;
 }

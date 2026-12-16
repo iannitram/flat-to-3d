@@ -84,10 +84,10 @@ void LoadIniConfig() {
                 params.convergence_m = parsed;
             }
         } else if (key == "stereo_mode") {
+            // Only `dual` (two real views per frame) exists. An old `aer` value selects `dual`:
+            // alternate-eye rendering is retired (ruling 78).
             if (val == "aer") {
-                params.submission = stereo::SubmissionMode::Aer;
-            } else if (val == "dual") {
-                params.submission = stereo::SubmissionMode::Dual;
+                Log("config: stereo_mode=aer is retired (ruling 78: never alternate-eye); using dual");
             }
         } else if (key == "sbs_width") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
@@ -114,7 +114,7 @@ void LoadIniConfig() {
     Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s sbs=%ux%u eye=%ux%u",
         params.ipd_mm,
         params.convergence_m,
-        params.submission == stereo::SubmissionMode::Aer ? "aer" : "dual",
+        "dual",
         params.sbs_width,
         params.sbs_height,
         params.eye_width,
@@ -254,34 +254,34 @@ BOOL WINAPI GetFileVersionInfoW(LPCWSTR lptstrFilename, DWORD dwHandle, DWORD dw
         lptstrFilename, dwHandle, dwLen, lpData);
 }
 
-DWORD WINAPI VerFindFileA(DWORD uFlags, LPSTR szFileName, LPSTR szWinDir, LPSTR szAppDir,
+DWORD WINAPI VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWinDir, LPCSTR szAppDir,
                           LPSTR szCurDir, PUINT lpuCurDirLen, LPSTR szDestDir, PUINT lpuDestDirLen) {
-    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, LPSTR, LPSTR, LPSTR, PUINT, LPSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCSTR, LPCSTR, LPCSTR, LPSTR, PUINT, LPSTR, PUINT);
     return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerFindFileA"))(
         uFlags, szFileName, szWinDir, szAppDir, szCurDir, lpuCurDirLen, szDestDir, lpuDestDirLen);
 }
 
-DWORD WINAPI VerFindFileW(DWORD uFlags, LPWSTR szFileName, LPWSTR szWinDir, LPWSTR szAppDir,
+DWORD WINAPI VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR szWinDir, LPCWSTR szAppDir,
                           LPWSTR szCurDir, PUINT lpuCurDirLen, LPWSTR szDestDir,
                           PUINT lpuDestDirLen) {
-    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, LPWSTR, LPWSTR, LPWSTR, PUINT, LPWSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, PUINT, LPWSTR, PUINT);
     return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerFindFileW"))(
         uFlags, szFileName, szWinDir, szAppDir, szCurDir, lpuCurDirLen, szDestDir, lpuDestDirLen);
 }
 
-DWORD WINAPI VerInstallFileA(DWORD uFlags, LPSTR szSrcFileName, LPSTR szDestFileName,
-                             LPSTR szSrcDir, LPSTR szDestDir, LPSTR szCurDir, LPSTR szTmpFile,
+DWORD WINAPI VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCSTR szDestFileName,
+                             LPCSTR szSrcDir, LPCSTR szDestDir, LPCSTR szCurDir, LPSTR szTmpFile,
                              PUINT lpuTmpFileLen) {
-    using Fn = DWORD(WINAPI*)(DWORD, LPSTR, LPSTR, LPSTR, LPSTR, LPSTR, LPSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCSTR, LPCSTR, LPCSTR, LPCSTR, LPCSTR, LPSTR, PUINT);
     return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerInstallFileA"))(
         uFlags, szSrcFileName, szDestFileName, szSrcDir, szDestDir, szCurDir, szTmpFile,
         lpuTmpFileLen);
 }
 
-DWORD WINAPI VerInstallFileW(DWORD uFlags, LPWSTR szSrcFileName, LPWSTR szDestFileName,
-                             LPWSTR szSrcDir, LPWSTR szDestDir, LPWSTR szCurDir, LPWSTR szTmpFile,
+DWORD WINAPI VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCWSTR szDestFileName,
+                             LPCWSTR szSrcDir, LPCWSTR szDestDir, LPCWSTR szCurDir, LPWSTR szTmpFile,
                              PUINT lpuTmpFileLen) {
-    using Fn = DWORD(WINAPI*)(DWORD, LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, PUINT);
+    using Fn = DWORD(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, PUINT);
     return reinterpret_cast<Fn>(ds2sbs::ResolveVersionExport("VerInstallFileW"))(
         uFlags, szSrcFileName, szDestFileName, szSrcDir, szDestDir, szCurDir, szTmpFile,
         lpuTmpFileLen);

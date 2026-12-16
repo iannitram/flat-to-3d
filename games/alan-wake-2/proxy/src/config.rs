@@ -5,8 +5,13 @@
 //! absent so `injectors/aw2.rs` only needs to stage `version.dll` and patch `renderer.ini`) and
 //! layers optional `FLAT3D_AW2_*` environment overrides on top for on-device tuning sessions.
 
-/// Active camera-shift and frame-packing mode controlled by `flat3d-aw2.ini` and live `VK_F8` /
-/// `VK_F9` hotkeys (`#299`, `#300`).
+/// Active camera-shift mode controlled by `flat3d-aw2.ini` and live `VK_F8` / `VK_F9` hotkeys
+/// (`#299`).
+///
+/// There is no stereo output mode: the old alternate-eye mode (`AerSbs`) was removed because
+/// alternate-eye rendering is never used (ruling 78). Stereo here must be two real views rendered
+/// in the same frame; that route is still open, so the proxy only offers single-eye diagnostic
+/// shifts and flat until it lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftMode {
     /// W3 single-eye diagnostic: shifts every world frame to the left eye (`-0.5 * ipd_m`).
@@ -15,31 +20,25 @@ pub enum ShiftMode {
     Flat,
     /// W3 single-eye diagnostic: shifts every world frame to the right eye (`+0.5 * ipd_m`).
     RightOnly,
-    /// W4 production Ruling-44 alternate-eye stereo: even frames render the left eye into
-    /// `[0..1920)` and odd frames render the right eye into `[1920..3840)` of the `3840x1080`
-    /// Full-SBS output frame.
-    AerSbs,
 }
 
 impl ShiftMode {
-    /// Cycles forward on `VK_F8`: `AerSbs -> LeftOnly -> Flat -> RightOnly -> AerSbs`.
+    /// Cycles forward on `VK_F8`: `LeftOnly -> Flat -> RightOnly -> LeftOnly`.
     #[must_use]
     pub const fn cycle_f8(self) -> Self {
         match self {
-            Self::AerSbs => Self::LeftOnly,
             Self::LeftOnly => Self::Flat,
             Self::Flat => Self::RightOnly,
-            Self::RightOnly => Self::AerSbs,
+            Self::RightOnly => Self::LeftOnly,
         }
     }
 
-    /// Toggles / cycles backward on `VK_F9`: switches directly between `AerSbs` and `Flat` when in
-    /// stereo/flat play, or returns diagnostic `LeftOnly` / `RightOnly` back to `AerSbs`.
+    /// `VK_F9` returns to `Flat` from any mode. It used to toggle the alternate-eye stereo mode,
+    /// which is gone (ruling 78); the two-view stereo route will take this key when it lands.
     #[must_use]
     pub const fn cycle_f9(self) -> Self {
         match self {
-            Self::AerSbs => Self::Flat,
-            Self::Flat | Self::LeftOnly | Self::RightOnly => Self::AerSbs,
+            Self::Flat | Self::LeftOnly | Self::RightOnly => Self::Flat,
         }
     }
 
@@ -51,18 +50,19 @@ impl ShiftMode {
             Self::LeftOnly => "left",
             Self::Flat => "flat",
             Self::RightOnly => "right",
-            Self::AerSbs => "aer-sbs",
         }
     }
 
     /// Parses a case-insensitive mode token from `flat3d-aw2.ini` or `FLAT3D_AW2_MODE`.
+    ///
+    /// The old `aer` / `aer-sbs` / `sbs` tokens are not recognised (ruling 78), so an old ini that
+    /// still names them keeps the default `Flat` mode.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "left" | "left-only" | "left_only" => Some(Self::LeftOnly),
             "flat" | "mono" | "center" | "off" | "0" => Some(Self::Flat),
             "right" | "right-only" | "right_only" => Some(Self::RightOnly),
-            "aer" | "aer-sbs" | "aer_sbs" | "sbs" => Some(Self::AerSbs),
             _ => None,
         }
     }
@@ -120,7 +120,7 @@ impl Default for StereoConfig {
             enabled: true,
             ipd_mm: DEFAULT_IPD_MM,
             convergence_m: DEFAULT_CONVERGENCE_M,
-            initial_mode: ShiftMode::AerSbs,
+            initial_mode: ShiftMode::Flat,
             sbs_width: DEFAULT_SBS_WIDTH,
             sbs_height: DEFAULT_SBS_HEIGHT,
         }
@@ -266,7 +266,7 @@ mod tests {
         assert!((cfg.ipd_meters() - 0.064).abs() < 1e-12);
         assert!((cfg.half_ipd_meters() - 0.032).abs() < 1e-12);
         assert_eq!(cfg.convergence_m, 2.5);
-        assert_eq!(cfg.initial_mode, ShiftMode::AerSbs);
+        assert_eq!(cfg.initial_mode, ShiftMode::Flat);
         assert_eq!(cfg.sbs_width, 3840);
         assert_eq!(cfg.sbs_height, 1080);
         assert_eq!(cfg.eye_width(), 1920);
@@ -295,28 +295,36 @@ mod tests {
         cfg.apply_env_pairs([
             ("FLAT3D_AW2_IPD_MM", "62.5"),
             ("FLAT3D_AW2_CONVERGENCE_M", "3.2"),
-            ("FLAT3D_AW2_MODE", "aer-sbs"),
+            ("FLAT3D_AW2_MODE", "right"),
         ]);
         assert_eq!(cfg.ipd_mm, 62.5);
         assert_eq!(cfg.convergence_m, 3.2);
-        assert_eq!(cfg.initial_mode, ShiftMode::AerSbs);
+        assert_eq!(cfg.initial_mode, ShiftMode::RightOnly);
     }
 
     #[test]
-    fn shift_mode_f8_and_f9_cycles_cover_all_four_modes() {
-        let m0 = ShiftMode::AerSbs;
+    fn retired_alternate_eye_mode_tokens_do_not_parse() {
+        // Ruling 78: an old `mode = aer-sbs` line must not select any stereo mode; the default
+        // `Flat` stays in place.
+        for token in ["aer", "aer-sbs", "aer_sbs", "sbs"] {
+            assert_eq!(ShiftMode::parse(token), None, "{token}");
+            let cfg = StereoConfig::parse_ini(&format!("mode = {token}\n"));
+            assert_eq!(cfg.initial_mode, ShiftMode::Flat, "{token}");
+        }
+    }
+
+    #[test]
+    fn shift_mode_f8_and_f9_cycles_cover_all_three_modes() {
+        let m0 = ShiftMode::LeftOnly;
         let m1 = m0.cycle_f8();
         let m2 = m1.cycle_f8();
         let m3 = m2.cycle_f8();
-        let m4 = m3.cycle_f8();
-        assert_eq!(m1, ShiftMode::LeftOnly);
-        assert_eq!(m2, ShiftMode::Flat);
-        assert_eq!(m3, ShiftMode::RightOnly);
-        assert_eq!(m4, ShiftMode::AerSbs);
+        assert_eq!(m1, ShiftMode::Flat);
+        assert_eq!(m2, ShiftMode::RightOnly);
+        assert_eq!(m3, ShiftMode::LeftOnly);
 
-        assert_eq!(ShiftMode::AerSbs.cycle_f9(), ShiftMode::Flat);
-        assert_eq!(ShiftMode::Flat.cycle_f9(), ShiftMode::AerSbs);
-        assert_eq!(ShiftMode::LeftOnly.cycle_f9(), ShiftMode::AerSbs);
-        assert_eq!(ShiftMode::RightOnly.cycle_f9(), ShiftMode::AerSbs);
+        assert_eq!(ShiftMode::Flat.cycle_f9(), ShiftMode::Flat);
+        assert_eq!(ShiftMode::LeftOnly.cycle_f9(), ShiftMode::Flat);
+        assert_eq!(ShiftMode::RightOnly.cycle_f9(), ShiftMode::Flat);
     }
 }

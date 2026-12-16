@@ -1,6 +1,10 @@
-//! Northlight `rend::View` double/float stereo camera math (`W3` `#299`), Ruling-44 alternate-eye
-//! per-eye `prev_view` & `3840x1080` Full-SBS frame-pair state machine (`W4` `#300`), and
-//! thread-local `renderWorldInternal` HUD/video isolation (`W5` `#301`).
+//! Northlight `rend::View` double/float stereo camera math (`W3` `#299`), per-eye `prev_view`
+//! cache (`W4` `#300`), and thread-local `renderWorldInternal` HUD/video isolation (`W5` `#301`).
+//!
+//! The alternate-eye frame alternation and the Full-SBS half retainer that used to live here are
+//! gone: alternate-eye rendering is never used (ruling 78). Stereo must be two real views rendered
+//! in the same frame; that route is still open, so today the state machine only drives the
+//! single-eye diagnostic shifts (`LeftOnly` / `RightOnly`) and flat.
 //!
 //! # Verified `rend::View` Memory Layout (`docs/hooks/epic-alan-wake-2.md`)
 //!
@@ -122,7 +126,7 @@ pub fn is_in_render_world_internal() -> bool {
     RENDER_WORLD_DEPTH.with(|depth| depth.get() > 0)
 }
 
-/// Stereoscopic eye selector (`Left` on even AER frames, `Right` on odd AER frames).
+/// Stereoscopic eye selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eye {
     /// Left eye (`index = 0`, `sign = -1.0`, Full-SBS horizontal region `[0..1920)`).
@@ -670,37 +674,26 @@ pub fn apply_full_eye_shift(
     Some(shear_term)
 }
 
-/// Action planned for the Direct3D 12 swapchain hook right before engine `Present` (`0x204b4e0`,
-/// `W4` `#300`).
+/// What happened in the frame that engine `Present` (`0x204b4e0`, `W4` `#300`) is closing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SbsPresentPlan {
-    /// Frame counter prior to increment (`even` -> Left eye, `odd` -> Right eye in `AerSbs`).
+pub struct PresentPlan {
+    /// Frame counter prior to increment.
     pub frame_index: u64,
     /// Active [`ShiftMode`].
     pub mode: ShiftMode,
-    /// Eye rendered during this frame (`None` in [`ShiftMode::Flat`]).
+    /// Eye the world was shifted to during this frame (`None` in [`ShiftMode::Flat`]).
     pub rendered_eye: Option<Eye>,
-    /// Horizontal destination slice in the `3840x1080` Full-SBS frame receiving this frame's eye
-    /// (`0..1920` for Left, `1920..3840` for Right; `None` when not packing Full SBS).
-    pub write_x_range: Option<Range<u32>>,
-    /// Horizontal slice holding the retained opposite eye from `frame_index - 1` (`1920..3840` on
-    /// even frames once primed, `0..1920` on odd frames).
-    pub retained_other_x_range: Option<Range<u32>>,
-    /// `true` once both Left and Right halves hold valid rendered eye images (frame `>= 1` after
-    /// entering `AerSbs`).
-    pub pair_complete: bool,
 }
 
 const MAX_TRACKED_VIEWS_PER_FRAME: usize = 16;
 
-/// Stateful Ruling-44 alternate-eye camera controller, per-eye `prev_view` cache, and `3840x1080`
-/// Full-SBS frame-pair retainer (`W3` `#299`, `W4` `#300`, `W5` `#301`).
+/// Stateful camera-shift controller with a per-eye `prev_view` cache (`W3` `#299`, `W4` `#300`,
+/// `W5` `#301`). No alternate-eye alternation (ruling 78).
 pub struct StereoStateMachine {
     config: StereoConfig,
     mode: ShiftMode,
     frame_index: u64,
     prev_eye_views: [Option<(ViewVerifiedSnapshot, f64)>; 2],
-    retained_eye_frames: [Option<u64>; 2],
     shifted_views: [usize; MAX_TRACKED_VIEWS_PER_FRAME],
     shifted_views_len: usize,
 }
@@ -715,7 +708,6 @@ impl StereoStateMachine {
             mode,
             frame_index: 0,
             prev_eye_views: [None, None],
-            retained_eye_frames: [None, None],
             shifted_views: [0; MAX_TRACKED_VIEWS_PER_FRAME],
             shifted_views_len: 0,
         }
@@ -733,8 +725,7 @@ impl StereoStateMachine {
         self.mode
     }
 
-    /// Zero-based monotonically increasing frame index (`even` -> Left eye, `odd` -> Right eye in
-    /// [`ShiftMode::AerSbs`]).
+    /// Zero-based monotonically increasing frame index.
     #[must_use]
     pub const fn frame_index(&self) -> u64 {
         self.frame_index
@@ -751,24 +742,17 @@ impl StereoStateMachine {
             ShiftMode::Flat => None,
             ShiftMode::LeftOnly => Some(Eye::Left),
             ShiftMode::RightOnly => Some(Eye::Right),
-            ShiftMode::AerSbs => {
-                if self.frame_index.is_multiple_of(2) {
-                    Some(Eye::Left)
-                } else {
-                    Some(Eye::Right)
-                }
-            }
         }
     }
 
-    /// Cycles [`ShiftMode`] via `VK_F8` (`AerSbs -> LeftOnly -> Flat -> RightOnly -> AerSbs`) and
+    /// Cycles [`ShiftMode`] via `VK_F8` (`LeftOnly -> Flat -> RightOnly -> LeftOnly`) and
     /// resets temporal eye caches so stale history never bleeds across mode transitions.
     pub fn on_hotkey_f8(&mut self) -> ShiftMode {
         self.set_mode(self.mode.cycle_f8());
         self.mode
     }
 
-    /// Toggles [`ShiftMode`] via `VK_F9` (`AerSbs <-> Flat`) and resets temporal eye caches.
+    /// Returns to [`ShiftMode::Flat`] via `VK_F9` and resets temporal eye caches.
     pub fn on_hotkey_f9(&mut self) -> ShiftMode {
         self.set_mode(self.mode.cycle_f9());
         self.mode
@@ -779,7 +763,6 @@ impl StereoStateMachine {
         if self.mode != next {
             self.mode = next;
             self.prev_eye_views = [None, None];
-            self.retained_eye_frames = [None, None];
             self.shifted_views_len = 0;
         }
     }
@@ -798,7 +781,7 @@ impl StereoStateMachine {
     ///    this frame or if `current_view` is non-perspective).
     /// 2. Saves the caller's original `prev_view` (`r8`) verified fields so the caller's buffer can
     ///    be restored cleanly after `renderWorldInternal` returns.
-    /// 3. Writes the **same eye's** previous-frame snapshot (`frame_index - 2` in `AerSbs`) into
+    /// 3. Writes the **same eye's** previous-frame snapshot into
     ///    `prev_view` (`r8`) and recomputes `current_view`'s `+0x630..+0x770` motion-vector float
     ///    constants against that same-eye snapshot.
     /// 4. Records `current_view`'s newly shifted snapshot as the next previous-frame reference for
@@ -885,39 +868,17 @@ impl StereoStateMachine {
         .is_some()
     }
 
-    /// Advances the frame counter at engine `Present` (`0x204b4e0`, below Streamline) and computes
-    /// the `[0..1920)` / `[1920..3840)` `3840x1080` Full-SBS staging plan (`W4`, `#300`).
-    pub fn on_present(&mut self, backbuffer_width: u32, _backbuffer_height: u32) -> SbsPresentPlan {
+    /// Advances the frame counter at engine `Present` (`0x204b4e0`, below Streamline) and reports
+    /// what this frame rendered (`W4`, `#300`).
+    pub fn on_present(&mut self) -> PresentPlan {
         let cur_frame = self.frame_index;
         let eye = self.active_eye();
-        let mut write_x_range = None;
-        let mut retained_other_x_range = None;
-        let mut pair_complete = false;
-
-        if self.mode == ShiftMode::AerSbs
-            && backbuffer_width >= 2
-            && backbuffer_width.is_multiple_of(2)
-        {
-            if let Some(active) = eye {
-                self.retained_eye_frames[active.index()] = Some(cur_frame);
-                write_x_range = Some(active.sbs_x_range(backbuffer_width));
-                if self.retained_eye_frames[active.other().index()].is_some() {
-                    retained_other_x_range = Some(active.other().sbs_x_range(backbuffer_width));
-                    pair_complete = true;
-                }
-            }
-        }
-
         self.frame_index = self.frame_index.wrapping_add(1);
         self.shifted_views_len = 0;
-
-        SbsPresentPlan {
+        PresentPlan {
             frame_index: cur_frame,
             mode: self.mode,
             rendered_eye: eye,
-            write_x_range,
-            retained_other_x_range,
-            pair_complete,
         }
     }
 
@@ -933,63 +894,6 @@ impl StereoStateMachine {
             self.shifted_views[self.shifted_views_len] = view_id;
             self.shifted_views_len += 1;
         }
-    }
-}
-
-/// Packs a rendered single-eye `RGBA8` frame (either `eye_width x height` or horizontally
-/// box-downsampled from `sbs_width x height`) into `eye`'s half (`[0..eye_width)` for Left,
-/// `[eye_width..sbs_width)` for Right) of a persistent `sbs_width x height` RGBA8 Full-SBS canvas,
-/// preserving the opposite eye's retained half (`W4`, `#300`).
-pub fn pack_eye_rgba8_into_sbs_canvas(
-    eye: Eye,
-    src_rgba: &[u8],
-    src_width: u32,
-    height: u32,
-    sbs_canvas_rgba: &mut [u8],
-    sbs_width: u32,
-) -> bool {
-    if sbs_width < 2 || !sbs_width.is_multiple_of(2) || height == 0 {
-        return false;
-    }
-    let eye_width = sbs_width / 2;
-    let dst_row_bytes = (sbs_width as usize) * 4;
-    let src_row_bytes = (src_width as usize) * 4;
-    if sbs_canvas_rgba.len() < dst_row_bytes * (height as usize)
-        || src_rgba.len() < src_row_bytes * (height as usize)
-    {
-        return false;
-    }
-    let dst_x_offset = match eye {
-        Eye::Left => 0usize,
-        Eye::Right => (eye_width as usize) * 4,
-    };
-
-    if src_width == eye_width {
-        let copy_bytes = (eye_width as usize) * 4;
-        for y in 0..(height as usize) {
-            let src_start = y * src_row_bytes;
-            let dst_start = y * dst_row_bytes + dst_x_offset;
-            sbs_canvas_rgba[dst_start..dst_start + copy_bytes]
-                .copy_from_slice(&src_rgba[src_start..src_start + copy_bytes]);
-        }
-        true
-    } else if src_width == sbs_width {
-        for y in 0..(height as usize) {
-            let src_row = &src_rgba[y * src_row_bytes..(y + 1) * src_row_bytes];
-            let dst_half = &mut sbs_canvas_rgba[y * dst_row_bytes + dst_x_offset
-                ..y * dst_row_bytes + dst_x_offset + (eye_width as usize) * 4];
-            for x in 0..(eye_width as usize) {
-                let s0 = x * 8;
-                let d0 = x * 4;
-                for ch in 0..4 {
-                    dst_half[d0 + ch] =
-                        ((u16::from(src_row[s0 + ch]) + u16::from(src_row[s0 + 4 + ch])) / 2) as u8;
-                }
-            }
-        }
-        true
-    } else {
-        false
     }
 }
 
@@ -1177,12 +1081,37 @@ mod tests {
         assert!(((clip_f32_r[0] / clip_f32_r[3]) - (clip_f32_l[0] / clip_f32_l[3])).abs() < 1e-5);
     }
 
+    fn config_with_mode(mode: ShiftMode) -> StereoConfig {
+        StereoConfig {
+            initial_mode: mode,
+            ..StereoConfig::default()
+        }
+    }
+
     #[test]
-    fn aer_sbs_isolates_per_eye_prev_view_and_retains_3840x1080_halves() {
+    fn default_flat_mode_shifts_nothing() {
+        // Ruling 78: no alternate-eye mode, so the default is flat and nothing is shifted.
         let mut sm = StereoStateMachine::new(StereoConfig::default());
+        assert_eq!(sm.mode(), ShiftMode::Flat);
+        assert_eq!(sm.active_eye(), None);
+        let original = sample_northlight_view(0.0, [0.0, 1.7, 0.0], 0.0);
+        let mut cur = original.clone();
+        assert!(sm
+            .on_render_world_internal(0x1000, &mut cur, None)
+            .is_none());
+        assert_eq!(cur, original);
+        let plan = sm.on_present();
+        assert_eq!(plan.frame_index, 0);
+        assert_eq!(plan.rendered_eye, None);
+        assert_eq!(sm.frame_index(), 1);
+    }
+
+    #[test]
+    fn single_eye_mode_keeps_the_same_eye_every_frame_and_feeds_its_own_prev_view() {
+        let mut sm = StereoStateMachine::new(config_with_mode(ShiftMode::LeftOnly));
         let mono_stationary = sample_northlight_view(0.0, [0.0, 1.7, 0.0], 0.0);
 
-        // Frame 0 (even -> Left eye):
+        // Frame 0: Left eye.
         assert_eq!(sm.active_eye(), Some(Eye::Left));
         let mut cur0 = mono_stationary.clone();
         let mut prev0 = mono_stationary.clone();
@@ -1190,49 +1119,23 @@ mod tests {
         assert!(backup0.is_some());
         let left_frame0_x = read_f64_array::<3>(&cur0, OFFSET_VIEW_POINT_F64)[0];
         assert!((left_frame0_x - (-0.032)).abs() < 1e-12);
-        let plan0 = sm.on_present(3840, 1080);
-        assert_eq!(plan0.rendered_eye, Some(Eye::Left));
-        assert_eq!(plan0.write_x_range, Some(0..1920));
-        assert!(!plan0.pair_complete);
+        assert_eq!(sm.on_present().rendered_eye, Some(Eye::Left));
 
-        // Frame 1 (odd -> Right eye): engine passes Frame 0 (Left eye!) in `prev1`, which `sm`
-        // must replace with Right-eye state rather than letting Left->Right jump pollute TAA!
-        assert_eq!(sm.active_eye(), Some(Eye::Right));
+        // Frame 1: still Left. The engine hands an unshifted `prev_view`; `sm` replaces it with
+        // frame 0's Left-eye snapshot so stationary geometry has identity motion matrices.
+        assert_eq!(sm.active_eye(), Some(Eye::Left));
         let mut cur1 = mono_stationary.clone();
-        let mut prev1 = cur0.clone(); // deliberately polluted with Left eye!
+        let mut prev1 = mono_stationary.clone();
         let backup1 = sm
             .on_render_world_internal(0x1000, &mut cur1, Some(&mut prev1))
             .expect("caller prev1 backed up");
-        let right_frame1_x = read_f64_array::<3>(&cur1, OFFSET_VIEW_POINT_F64)[0];
         let prev1_patched_x = read_f64_array::<3>(&prev1, OFFSET_VIEW_POINT_F64)[0];
-        assert!((right_frame1_x - 0.032).abs() < 1e-12);
         assert!(
-            (prev1_patched_x - 0.032).abs() < 1e-12,
-            "prev_view on odd frame must hold Right eye (+0.032), not Left eye (-0.032)"
+            (prev1_patched_x - (-0.032)).abs() < 1e-12,
+            "prev_view must hold the Left eye (-0.032)"
         );
-        // Restore caller's buffer after renderWorldInternal completes:
-        backup1.write_into(&mut prev1);
-        assert!((read_f64_array::<3>(&prev1, OFFSET_VIEW_POINT_F64)[0] - (-0.032)).abs() < 1e-12);
-        let plan1 = sm.on_present(3840, 1080);
-        assert_eq!(plan1.rendered_eye, Some(Eye::Right));
-        assert_eq!(plan1.write_x_range, Some(1920..3840));
-        assert_eq!(plan1.retained_other_x_range, Some(0..1920));
-        assert!(plan1.pair_complete);
-
-        // Frame 2 (even -> Left eye): engine passes Frame 1 (Right eye!) in `prev2`; `sm` must
-        // restore Frame 0's Left-eye snapshot so stationary world geometry has identity
-        // `g_mPreviousViewToView` (`+0x6f0`) and `g_mClipToPreviousClipNoJitter` (`+0x770`)!
-        assert_eq!(sm.active_eye(), Some(Eye::Left));
-        let mut cur2 = mono_stationary.clone();
-        let mut prev2 = cur1.clone(); // polluted with Right eye from Frame 1
-        sm.on_render_world_internal(0x1000, &mut cur2, Some(&mut prev2));
-        let prev2_patched_x = read_f64_array::<3>(&prev2, OFFSET_VIEW_POINT_F64)[0];
-        assert!(
-            (prev2_patched_x - (-0.032)).abs() < 1e-12,
-            "Frame 2 Left eye must receive Frame 0 Left-eye prev_view (-0.032)"
-        );
-        let prev_v2v = read_f32_array::<16>(&cur2, OFFSET_G_PREV_VIEW_TO_VIEW_F32);
-        let clip_to_prev_nj = read_f32_array::<16>(&cur2, OFFSET_G_CLIP_TO_PREV_CLIP_NO_JITTER_F32);
+        let prev_v2v = read_f32_array::<16>(&cur1, OFFSET_G_PREV_VIEW_TO_VIEW_F32);
+        let clip_to_prev_nj = read_f32_array::<16>(&cur1, OFFSET_G_CLIP_TO_PREV_CLIP_NO_JITTER_F32);
         for r in 0..4 {
             for c in 0..4 {
                 let want = if r == c { 1.0f32 } else { 0.0f32 };
@@ -1248,34 +1151,22 @@ mod tests {
                 );
             }
         }
+        // Restore caller's buffer after renderWorldInternal completes:
+        backup1.write_into(&mut prev1);
+        assert!((read_f64_array::<3>(&prev1, OFFSET_VIEW_POINT_F64)[0]).abs() < 1e-12);
+        assert_eq!(sm.on_present().rendered_eye, Some(Eye::Left));
 
-        // Verify RGBA8 3840x1080 Full-SBS canvas retention across even/odd eye updates.
-        let mut canvas = vec![0u8; 8 * 2 * 4]; // miniature 8x2 Full-SBS frame (4x2 per eye)
-        let left_img = vec![10u8; 4 * 2 * 4];
-        let right_img = vec![240u8; 4 * 2 * 4];
-        assert!(pack_eye_rgba8_into_sbs_canvas(
-            Eye::Left,
-            &left_img,
-            4,
-            2,
-            &mut canvas,
-            8
-        ));
-        assert!(pack_eye_rgba8_into_sbs_canvas(
-            Eye::Right,
-            &right_img,
-            4,
-            2,
-            &mut canvas,
-            8
-        ));
-        assert_eq!(&canvas[0..16], &[10u8; 16]); // row 0 left half [0..4)
-        assert_eq!(&canvas[16..32], &[240u8; 16]); // row 0 right half [4..8)
+        // Switching mode clears the cache: the first Right-eye frame seeds from itself.
+        sm.set_mode(ShiftMode::RightOnly);
+        assert!(sm.previous_eye_snapshot(Eye::Left).is_none());
+        let mut cur2 = mono_stationary.clone();
+        sm.on_render_world_internal(0x1000, &mut cur2, None);
+        assert!((read_f64_array::<3>(&cur2, OFFSET_VIEW_POINT_F64)[0] - 0.032).abs() < 1e-12);
     }
 
     #[test]
     fn hud_and_video_outside_render_world_internal_stay_unshifted_at_screen_depth() {
-        let mut sm = StereoStateMachine::new(StereoConfig::default());
+        let mut sm = StereoStateMachine::new(config_with_mode(ShiftMode::LeftOnly));
         let original = sample_northlight_view(0.1, [1.0, 2.0, 3.0], 0.0);
         let mut hud_view = original.clone();
 

@@ -1,6 +1,9 @@
 //! Windows x64 `version.dll` 17-export forwarder, `InitOnceExecuteOnce` post-loader detour
-//! installer, `VK_F8` / `VK_F9` hotkey poller, and Direct3D 12 `3840x1080` Full-SBS frame-pair
-//! retainer for `AlanWake2.exe` (`#293`, `#299`, `#300`, `#301`).
+//! installer, `VK_F8` / `VK_F9` hotkey poller, and swapchain tracker for `AlanWake2.exe` (`#293`,
+//! `#299`, `#300`, `#301`).
+//!
+//! There is no stereo output path here: the alternate-eye frame-pair retainer was removed because
+//! alternate-eye rendering is never used (ruling 78). The two-real-views route is still open.
 //!
 //! # Loader-Lock, Build-Pin & ABI Safety
 //!
@@ -35,9 +38,7 @@ use crate::patterns::{
     self, HookSpec, DEVICE_PRESENT_FN, RENDER_WORLD_INTERNAL, REND_VIEW_SET_VIEW_TO_WORLD,
     REND_VIEW_SET_WORLD_TO_VIEW, SET_VIEW_TO_CLIP, SWAPCHAIN_CREATE_FN, X64_ABS_JMP_LEN,
 };
-use crate::view_stereo::{
-    enter_render_world_internal, Eye, SbsPresentPlan, StereoStateMachine, MIN_VIEW_SPAN_BYTES,
-};
+use crate::view_stereo::{enter_render_world_internal, StereoStateMachine, MIN_VIEW_SPAN_BYTES};
 
 /// Win32 `DLL_PROCESS_ATTACH` reason code.
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -119,8 +120,8 @@ static PREV_F9_DOWN: AtomicBool = AtomicBool::new(false);
 /// `version.dll` carries zero static `user32.dll` PE import entries.
 static GET_ASYNC_KEY_STATE_FN: AtomicUsize = AtomicUsize::new(0);
 
-/// Direct3D 12 `3840x1080` Full-SBS staging retainer state protected across `Present` calls.
-static D3D12_RETENTION: OnceLock<Mutex<D3d12SbsRetainer>> = OnceLock::new();
+/// Last swapchain seen at `Present`, so changes are logged once.
+static SWAPCHAIN_TRACKER: OnceLock<Mutex<SwapchainTracker>> = OnceLock::new();
 
 type RenderWorldInternalFn = unsafe extern "C" fn(
     this: *mut c_void,
@@ -393,7 +394,7 @@ fn install_northlight_hooks() {
     }
 
     let _ = STEREO_STATE.set(Mutex::new(StereoStateMachine::new(config.clone())));
-    let _ = D3D12_RETENTION.set(Mutex::new(D3d12SbsRetainer::default()));
+    let _ = SWAPCHAIN_TRACKER.set(Mutex::new(SwapchainTracker::default()));
 
     let mut slab_offset = 0usize;
     // SAFETY: all 6 hook targets passed SHA-256 and exact prologue signature verification above,
@@ -616,9 +617,8 @@ fn poll_hotkeys() {
     }
 }
 
-// Minimal raw DXGI / Direct3D 12 COM ABI definitions for `[[rcx]+8]` swapchain inspection and
-// `[0..1920)` / `[1920..3840)` `3840x1080` Full-SBS frame-pair retention (`W4`, `#300`) with zero
-// external crate dependencies.
+// Minimal raw DXGI COM ABI definitions for `[[rcx]+8]` swapchain inspection with zero external
+// crate dependencies.
 
 #[repr(C)]
 struct Guid {
@@ -627,20 +627,6 @@ struct Guid {
     data3: u16,
     data4: [u8; 8],
 }
-
-const IID_IDXGI_SWAP_CHAIN3: Guid = Guid {
-    data1: 0x94d9_9bdb,
-    data2: 0xf1f8,
-    data3: 0x4ab0,
-    data4: [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1],
-};
-
-const IID_ID3D12_RESOURCE: Guid = Guid {
-    data1: 0x6964_42be,
-    data2: 0xa72e,
-    data3: 0x4059,
-    data4: [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
-};
 
 #[repr(C)]
 struct DxgiModeDesc {
@@ -688,19 +674,12 @@ struct IdxgiSwapChainVtbl {
     get_desc: unsafe extern "system" fn(*mut c_void, *mut DxgiSwapChainDesc) -> i32,
 }
 
-#[repr(C)]
-struct IdxgiSwapChain3Vtbl {
-    base: [usize; 36],
-    get_current_back_buffer_index: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
 #[derive(Default)]
-struct D3d12SbsRetainer {
+struct SwapchainTracker {
     last_swapchain: usize,
     last_width: u32,
     last_height: u32,
     last_format: u32,
-    logged_sbs_active: bool,
 }
 
 /// Extracts `IDXGISwapChain*` from `[[device_util]+8]` (verified in `docs/hooks/epic-alan-wake-2.md`
@@ -732,12 +711,8 @@ unsafe fn query_swapchain_from_device_util(
     Some((swapchain, desc))
 }
 
-unsafe fn record_present_retention(
-    swapchain: *mut c_void,
-    desc: &DxgiSwapChainDesc,
-    plan: &SbsPresentPlan,
-) {
-    let Some(lock) = D3D12_RETENTION.get() else {
+unsafe fn record_present_swapchain(swapchain: *mut c_void, desc: &DxgiSwapChainDesc) {
+    let Some(lock) = SWAPCHAIN_TRACKER.get() else {
         return;
     };
     let Ok(mut ret) = lock.lock() else {
@@ -752,7 +727,6 @@ unsafe fn record_present_retention(
         ret.last_width = desc.buffer_desc.width;
         ret.last_height = desc.buffer_desc.height;
         ret.last_format = desc.buffer_desc.format;
-        ret.logged_sbs_active = false;
         log_line(&format!(
             "flat3d-aw2-proxy: swapchain 0x{sc_addr:x} active {}x{} fmt={} buffers={}",
             desc.buffer_desc.width,
@@ -760,46 +734,6 @@ unsafe fn record_present_retention(
             desc.buffer_desc.format,
             desc.buffer_count
         ));
-    }
-
-    if let (Some(eye), Some(ref x_range)) = (plan.rendered_eye, &plan.write_x_range) {
-        // Probe `IDXGISwapChain3::GetCurrentBackBufferIndex` and `GetBuffer` on first complete
-        // `3840x1080` AER pair to confirm below-Streamline D3D12 backbuffer reachability.
-        if plan.pair_complete && !ret.logged_sbs_active {
-            let vtbl = *(swapchain.cast::<*const IdxgiSwapChainVtbl>());
-            let mut sc3: *mut c_void = ptr::null_mut();
-            let mut bb_idx = 0u32;
-            if ((*vtbl).query_interface)(swapchain, &IID_IDXGI_SWAP_CHAIN3, &mut sc3) >= 0
-                && !sc3.is_null()
-            {
-                let vtbl3 = *(sc3.cast::<*const IdxgiSwapChain3Vtbl>());
-                bb_idx = ((*vtbl3).get_current_back_buffer_index)(sc3);
-                let sc3_base = *(sc3.cast::<*const IdxgiSwapChainVtbl>());
-                ((*sc3_base).release)(sc3);
-            }
-            let mut res: *mut c_void = ptr::null_mut();
-            let got_buf = ((*vtbl).get_buffer)(swapchain, bb_idx, &IID_ID3D12_RESOURCE, &mut res)
-                >= 0
-                && !res.is_null();
-            if got_buf {
-                let res_vtbl = *(res.cast::<*const IdxgiSwapChainVtbl>());
-                ((*res_vtbl).release)(res);
-            }
-            ret.logged_sbs_active = true;
-            let eye_tag = match eye {
-                Eye::Left => "left",
-                Eye::Right => "right",
-            };
-            log_line(&format!(
-                "flat3d-aw2-proxy: AER SBS pair complete at frame {} ({}x{}, eye={} x={}..{}, d3d12_backbuffer={got_buf})",
-                plan.frame_index,
-                desc.buffer_desc.width,
-                desc.buffer_desc.height,
-                eye_tag,
-                x_range.start,
-                x_range.end
-            ));
-        }
     }
 }
 
@@ -812,17 +746,14 @@ unsafe extern "C" fn detour_device_present(
     poll_hotkeys();
 
     let sc_info = query_swapchain_from_device_util(this);
-    let (w, h) = sc_info.as_ref().map_or((3840, 1080), |(_, d)| {
-        (d.buffer_desc.width, d.buffer_desc.height)
-    });
 
     if let Some(lock) = STEREO_STATE.get() {
         if let Ok(mut sm) = lock.lock() {
-            let plan = sm.on_present(w, h);
-            if let Some((swapchain, ref desc)) = sc_info {
-                record_present_retention(swapchain, desc, &plan);
-            }
+            let _ = sm.on_present();
         }
+    }
+    if let Some((swapchain, ref desc)) = sc_info {
+        record_present_swapchain(swapchain, desc);
     }
 
     let orig: DevicePresentFn = std::mem::transmute(ORIG_DEVICE_PRESENT.load(Ordering::Acquire));

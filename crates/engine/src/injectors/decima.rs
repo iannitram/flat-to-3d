@@ -21,9 +21,9 @@
 //! 3. In stereo (`3840x1080` Full-SBS on the Xreal One Pro glasses, `1920x1080` per eye), the
 //!    proxy offsets Decima's `CameraState` (`ViewFrustumInfo` + `CameraToProjected` /
 //!    `WorldToProjected`) by `±0.5 * ipd_mm` with asymmetric convergence frustum shear, isolates
-//!    per-eye temporal upscaler history (`prev_world_to_projected[2]`), and outputs either two
-//!    real views per frame (`stereo_mode=dual`) or alternate-eye rendering (`stereo_mode=aer`) per
-//!    rulings 44, 66, and 71.
+//!    per-eye temporal upscaler history (`prev_world_to_projected[2]`), and outputs two real views
+//!    per frame (`stereo_mode=dual`) per rulings 44, 66, and 71. Alternate-eye rendering is never
+//!    used (ruling 78).
 //!
 //! # Transactional Staging, Idempotency & Byte-Exact Undo ([`DecimaRoute::apply`])
 //! - **Local Build Artifact Check**: Verifies `<paths.data>/bin/decima/version.dll` exists as a
@@ -87,24 +87,20 @@ const MARKER_FILENAME: &str = ".flat3d-decima";
 const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Stereoscopic eye-submission strategy written to `stereo_mode` in `flat3d-decima.ini`
-/// (rulings 44, 66 & 71).
+/// (rulings 44, 66, 71 & 78). Alternate-eye rendering is never used (ruling 78), so `Dual` is the
+/// only mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StereoMode {
     /// Render both left (`0..1920`) and right (`1920..3840`) camera views every engine frame when
     /// the GPU sustains `>= 30` real frames per second.
     Dual,
-    /// Render one eye per engine frame (`±0.5 * IPD` alternation with separate per-eye temporal
-    /// `prevViewProj` slots) when dual-view submission drops below 30 fps; requires `>= 30` real
-    /// fps per eye (`60` real fps total, ruling 44).
-    Aer,
 }
 
 impl StereoMode {
-    /// Canonical lowercase token serialized to `flat3d-decima.ini` (`"dual"` or `"aer"`).
+    /// Canonical lowercase token serialized to `flat3d-decima.ini` (`"dual"`).
     pub fn as_str(self) -> &'static str {
         match self {
             StereoMode::Dual => "dual",
-            StereoMode::Aer => "aer",
         }
     }
 }
@@ -117,7 +113,7 @@ pub struct DecimaSettings {
     /// Zero-parallax convergence plane distance in metres (`0.5..=25.0`, default
     /// [`DEFAULT_CONVERGENCE_M`]).
     pub convergence_m: f32,
-    /// Dual-view vs alternate-eye submission mode (default [`StereoMode::Dual`]).
+    /// Stereo submission mode (always [`StereoMode::Dual`], ruling 78).
     pub stereo_mode: StereoMode,
 }
 
@@ -136,7 +132,7 @@ impl DecimaSettings {
     ///
     /// Rejects unknown keys, non-finite numbers, out-of-bounds `decima-ipd-mm` (`40.0..=85.0`) or
     /// `decima-convergence-m` (`0.5..=25.0`), and unrecognised `decima-stereo-mode` tokens
-    /// (anything other than `"dual"` or `"aer"`).
+    /// (anything other than `"dual"`; `"aer"` is refused with a ruling 78 message).
     pub fn from_route(settings: &RouteSettings) -> Result<Self, String> {
         let mut parsed = Self::default();
         for (key, value) in settings {
@@ -170,10 +166,15 @@ impl DecimaSettings {
                 "decima-stereo-mode" => {
                     parsed.stereo_mode = match value.as_str() {
                         "dual" => StereoMode::Dual,
-                        "aer" => StereoMode::Aer,
+                        "aer" => {
+                            return Err(
+                                "bad value for `decima-stereo-mode`: `aer` is retired (ruling 78: never alternate-eye); use `dual`"
+                                    .to_string(),
+                            );
+                        }
                         _ => {
                             return Err(format!(
-                                "bad value for `decima-stereo-mode`: `{value}` (expected `dual` or `aer`)"
+                                "bad value for `decima-stereo-mode`: `{value}` (expected `dual`)"
                             ));
                         }
                     };

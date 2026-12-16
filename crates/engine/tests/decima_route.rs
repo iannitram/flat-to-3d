@@ -282,12 +282,12 @@ fn decima_repeat_ensure_applied_is_idempotent_and_restages_on_setting_change() {
     let parsed_first = Journal::from_text(&first_journal_text).unwrap();
     assert_eq!(parsed_first.replaced_files().len(), 1);
 
-    // Changing `decima-ipd-mm` and `decima-stereo-mode` rolls back first, re-stages cleanly, and
+    // Changing `decima-ipd-mm` and `decima-convergence-m` rolls back first, re-stages cleanly, and
     // preserves the original `MZ-original-version-dll` backup so undo still restores byte-for-byte.
     let updated = BTreeMap::from([
         ("decima-ipd-mm".to_string(), "66.5".to_string()),
         ("decima-convergence-m".to_string(), "4.5".to_string()),
-        ("decima-stereo-mode".to_string(), "aer".to_string()),
+        ("decima-stereo-mode".to_string(), "dual".to_string()),
     ]);
     let updated_env =
         injectors::ensure_applied(&game, &rec, &updated, &paths, &mut runner).unwrap();
@@ -295,7 +295,7 @@ fn decima_repeat_ensure_applied_is_idempotent_and_restages_on_setting_change() {
     let updated_ini = fs::read_to_string(game.install_dir.join("flat3d-decima.ini")).unwrap();
     assert!(updated_ini.contains("ipd_mm=66.5"), "{updated_ini}");
     assert!(updated_ini.contains("convergence_m=4.5"), "{updated_ini}");
-    assert!(updated_ini.contains("stereo_mode=aer"), "{updated_ini}");
+    assert!(updated_ini.contains("stereo_mode=dual"), "{updated_ini}");
 
     let updated_journal = Journal::from_text(&fs::read_to_string(&journal_path).unwrap()).unwrap();
     assert_eq!(updated_journal.applied.as_ref().unwrap().settings, updated);
@@ -351,7 +351,7 @@ fn decima_route_settings_validate_ranges_modes_and_unknown_keys() {
 
     // Boundary and typical valid values pass.
     let valid = route_settings(
-        "decima-ipd-mm: 40.0\ndecima-convergence-m: 25.0\ndecima-stereo-mode: aer\n",
+        "decima-ipd-mm: 40.0\ndecima-convergence-m: 25.0\ndecima-stereo-mode: dual\n",
     );
     assert_eq!(check_route_settings(Some("decima"), &valid), Ok(()));
     let valid_upper = route_settings(
@@ -368,6 +368,7 @@ fn decima_route_settings_validate_ranges_modes_and_unknown_keys() {
         ("decima-convergence-m", "0.49"),
         ("decima-convergence-m", "25.1"),
         ("decima-convergence-m", "inf"),
+        ("decima-stereo-mode", "aer"),
         ("decima-stereo-mode", "sbs"),
         ("decima-stereo-mode", "DUAL"),
         ("decima-stereo-mode", ""),
@@ -380,4 +381,9 @@ fn decima_route_settings_validate_ranges_modes_and_unknown_keys() {
             "expected error for {bad_key}={bad_val:?}"
         );
     }
+
+    // Alternate-eye rendering is retired (ruling 78): `aer` is refused with a message that says so.
+    let aer = BTreeMap::from([("decima-stereo-mode".to_string(), "aer".to_string())]);
+    let err = check_route_settings(Some("decima"), &aer).unwrap_err();
+    assert!(err.contains("ruling 78"), "{err}");
 }
