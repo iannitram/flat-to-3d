@@ -399,6 +399,8 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
 // vtable RVA of its argument ([job+0x10]). Graph jobs carry type byte [job+0x4b] == 1 and the frame's
 // JobCompletionEvent at [job+0x18] (bound in JobGraph::CompileAndBind 0xcc770). An epoch starts at each
 // CreateRenderSceneJobGraph call; the hang dump prints the last finished epoch beside the stuck one.
+std::uintptr_t ReadPtrSafe(std::uintptr_t a);
+std::int32_t ReadI32Safe(std::uintptr_t a);
 struct JobTypeCount { std::uintptr_t key; std::uint32_t n; };
 JobTypeCount g_jobs_cur[160]{}, g_jobs_prev[160]{};
 std::mutex g_jobs_mutex;
@@ -431,6 +433,15 @@ std::uint64_t HookExecuteJob(void* js, void* job, void* a3, void* a4) {
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) { key = 0; }
+        if (key == ((g_module_base + 0x342FA00) | 1)) {  // PrioritizeLightsJob: its view block [job+0x68] = {count, ...}
+            static std::atomic<int> said{0};
+            const int k = said.fetch_add(1);
+            if (k < 3 || (k % 2000) == 0) {
+                const auto arg = ReadPtrSafe(reinterpret_cast<std::uintptr_t>(job) + 0x10);
+                Log("lights-probe: PrioritizeLightsJob views=%d main-index=%d setviews count=%d", ReadI32Safe(arg + 0x68),
+                    ReadI32Safe(g_module_base + 0x6266858), g_last_view_count.load());
+            }
+        }
         if (key != 0) {
             std::lock_guard<std::mutex> lock(g_jobs_mutex);
             for (auto& e : g_jobs_cur) { if (e.n == 0 || e.key == key) { e.key = key; ++e.n; break; } }
@@ -458,6 +469,11 @@ const char* JobKeyName(std::uintptr_t key, char* buf, std::size_t n) {
     const bool in = a >= g_module_base && a < g_module_end;
     std::snprintf(buf, n, "%s%s0x%llX", (key & 1) ? "vt" : "fn", in ? "+" : "abs:", static_cast<unsigned long long>(in ? a - g_module_base : a));
     return buf;
+}
+
+std::uintptr_t ReadPtrSafe(std::uintptr_t a) {
+    if (a == 0) return 0;
+    __try { return *reinterpret_cast<const std::uintptr_t*>(a); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
 std::int32_t ReadI32Safe(std::uintptr_t a) {
@@ -879,6 +895,23 @@ bool InstallDecimaCameraHooks() {
                 Log("jobs-probe: WaitForEvent hook %s",
                     InstallPrologueTrampoline(g_module_base + 0xCEBA0, kWaitEventPrologue, sizeof(kWaitEventPrologue),
                                               reinterpret_cast<void*>(&HookWaitForEvent), reinterpret_cast<void**>(&g_orig_wait_event)) ? "installed" : "NOT installed (bytes differ)");
+                // #446 fix test (flag ds2_lights_fix.flag): PrioritizeLights helper 0x2600ad0 loops views from the global
+                // main-view index [0x6266858] (always 0), so view 1's light list (+0x9f68) is never built or signalled.
+                // 0x2600af5: movsxd rsi,[rip+X] -> movsxd rsi,[rdx] (job view count); dec rsi; nop. Same result with 1 view.
+                if (GetFileAttributesA("ds2_lights_fix.flag") != INVALID_FILE_ATTRIBUTES) {
+                    auto* at = reinterpret_cast<std::uint8_t*>(g_module_base + 0x2600AF5);
+                    static constexpr std::uint8_t kOld[7] = {0x48, 0x63, 0x35, 0x5C, 0x5D, 0xC6, 0x03};
+                    static constexpr std::uint8_t kNew[7] = {0x48, 0x63, 0x32, 0x48, 0xFF, 0xCE, 0x90};
+                    DWORD prot = 0;
+                    if (std::memcmp(at, kOld, 7) == 0 && VirtualProtect(at, 7, PAGE_EXECUTE_READWRITE, &prot)) {
+                        std::memcpy(at, kNew, 7);
+                        VirtualProtect(at, 7, prot, &prot);
+                        FlushInstructionCache(GetCurrentProcess(), at, 7);
+                        Log("lights-fix: patched PrioritizeLights view loop at +0x2600AF5");
+                    } else {
+                        Log("lights-fix: NOT patched (bytes differ)");
+                    }
+                }
                 Log("graph-probe: hook %s",
                     InstallPrologueTrampoline(graph, kGraphPrologue, sizeof(kGraphPrologue), reinterpret_cast<void*>(&HookCreateRenderSceneJobGraph),
                                               reinterpret_cast<void**>(&g_orig_graph)) ? "installed" : "NOT installed (bytes differ)");
