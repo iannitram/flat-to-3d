@@ -38,9 +38,10 @@ Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; r
 ## Two real views (#446)
 
 Ruling 78: stereo is two real views in one frame, never alternate-eye. The release DLL
-(`games/death-stranding-2/src/two_views.cpp`, table `include/ds2sbs/two_views.hpp`) ports the live
-probe of 2026-12-15, which rendered gameplay with both eyes side by side in one frame, each with its
-own camera, lighting and fog matching, at about 34 fps with no hang.
+(`games/death-stranding-2/src/two_views.cpp`, table `include/ds2sbs/two_views.hpp`) renders
+gameplay with both eyes side by side in one frame, each with its own camera. How it was found: a
+probe build with fixed RVAs showed the route first (2026-12-15: lighting and fog matching, about
+34 fps, no hang); this release DLL replaced every fixed RVA with the patterns below.
 
 | Exe identity | Value |
 |---|---|
@@ -123,17 +124,16 @@ build above with `probe.py count` and `tools/re/test_ds2_decima.py`.
 | AaDrsMode | AntiAliasOff | Patch | `0x25d564b` | `8B 99 90 00 00 00 48 8B F9 C5 F8 29 B4 24 B0 00 00 00 C5 FA 10 35 ?? ?? ?? ??` | +0 | `8B 99 90 00 00 00` -> `31 DB 90 90 90 90` | 1 | AA-mode consumer, verified in .re/DS2.exe 2026-12-15 | verified (static + live) |
 | AaDrsOff | AntiAliasOff | Patch | `0x25d56b6` | `0F 84 ?? ?? ?? ?? 83 FB 08 0F 87 ?? ?? ?? ?? B8 BD 01 00 00` | +0 | `0F 84 42 04 00 00` -> `E9 43 04 00 00 90` | 1 | AA-mode consumer, verified in .re/DS2.exe 2026-12-15 | verified (static + live) |
 
-**Verified live, 2026-12-15:** with this release DLL every one of the 48 sites matched once in the running game (`two-views: armed (48 sites, 44 patches, anti-aliasing off)`), the route turned on after the warm-up, and gameplay showed both eyes side by side with no hang.
+**Verified live twice, 2026-12-15, with this release DLL:** the first build, and the round-2 build (all code writes made with every other thread suspended). Both times every one of the 48 sites matched once in the running game (`two-views: armed (48 sites, 44 patches, anti-aliasing off)`), `two-views: on` followed after the warm-up, and gameplay showed both eyes side by side.
 
-**How code is written.** Install runs at the first `version.dll` call (outside the loader lock), not in `DllMain`; game threads may already exist then, so every write (the 44 patches and the hook jump, one batch) happens with all other threads suspended (Toolhelp list, `SuspendThread`, `GetThreadContext`), only when no thread's RIP is inside a range being written; otherwise it resumes, waits and retries, and after 8 tries writes nothing. The trampoline is published before its jump is written. A failed write puts back every earlier one; a restore that fails is logged by site name (`left partly patched`). Nothing logs or allocates while threads are suspended.
+**How code is written.** Install runs at the first `version.dll` call (outside the loader lock), not in `DllMain`; game threads may already exist then, so every write (the 44 patches and the hook jump, one batch) happens with every other thread suspended. The suspended set must be stable: list the process's threads (`NtQuerySystemInformation` into a buffer reserved up front, because Wine's Toolhelp allocates from the heap), suspend each one not yet suspended, list again, and repeat until a list finds no new thread (at most 6 lists). A list error, or a thread that cannot be opened, suspended or have its context read, refuses the batch; only a thread that exited before it could be opened is skipped. Then the writes are made only when no thread's RIP is inside a range being written; otherwise everything is resumed and it retries, and after 8 tries writes nothing. The trampoline is published before its jump is written. Each page's original protection is recorded on its first unprotect and put back on success and on rollback; if it cannot be put back on success, the whole batch is rolled back, so success is never reported with a page left writable. A failed write puts back every earlier one; any byte restore or page protection that could not be put back is logged by site name or page. Nothing logs or allocates from the heap while threads are suspended.
 
 **Not found uniquely:** none. Two sites had no unique forward pattern at the patched byte
 (`ComposePipeline`, `MainViewEarlyReturn`); their patterns start a few instructions earlier and
 reach the site at the listed offset.
 
 **Still owed:** the HUD. The game draws it once over the full side-by-side frame, so it spans both
-eyes; splitting it per eye is not done yet. On-device check of this release build is also owed
-(the live result above is from the probe build with fixed RVAs).
+eyes; splitting it per eye is not done yet.
 
 ## Two-real-views vs alternate-eye assessment (rulings 44, 66, 71)
 

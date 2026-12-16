@@ -104,8 +104,9 @@ With `stereo_mode=dual`, the game itself renders both eyes side by side in one f
 single-view frames the DLL hands the RenderSystem a view set of two records, each with half of the
 screen rect and its own eye camera (moved `-IPD/2` / `+IPD/2` along the camera's right vector,
 off-axis frustum for `convergence_m`). Patches make view 1 get the same lighting, fog, grading and
-post-processing as view 0. `Present` passes the game's frame through unchanged. All code writes go in one batch with every other thread suspended; a
-failed write rolls back the earlier ones, and a failed rollback is logged by site name. Every site is in
+post-processing as view 0. `Present` passes the game's frame through unchanged. All code writes go in one batch with a stable set of every other thread
+suspended; a failed write rolls back the earlier ones and the pages' original protection, and
+anything that could not be put back is logged by site name or page. Every site is in
 `include/ds2sbs/two_views.hpp` and in the hook map's "Two real views" section; if any one does not
 match exactly once in `.text` or its bytes differ, the DLL logs which, changes nothing, and the game
 runs flat (ruling 52).

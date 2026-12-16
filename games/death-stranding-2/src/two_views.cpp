@@ -298,13 +298,15 @@ bool InstallTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
                                       hook->old_bytes.data(), hook->old_bytes.size()});
 
     patch::ApplyResult result{};
-    const SuspendedApply how = ApplyCodeWritesSuspended(writes.data(), writes.size(), result);
+    SuspendReport report{};
+    const SuspendedApply how =
+        ApplyCodeWritesSuspended(writes.data(), writes.size(), result, &report);
     if (how != SuspendedApply::Done || !result.ok) {
-        char msg[1024];
-        Log("two-views: install refused: %s", DescribeApplyFailure(how, result, writes.data(), msg,
-                                                                    sizeof(msg)));
-        if (result.left_partly_patched()) {
-            Log("two-views: the game was left partly patched (see above); restart it without the "
+        char msg[2048];
+        Log("two-views: install refused: %s",
+            DescribeApplyFailure(how, report, result, writes.data(), msg, sizeof(msg)));
+        if (result.rollback_failures() != 0) {
+            Log("two-views: not everything could be put back (see above); restart the game without the "
                 "DLL if it misbehaves");
         } else {
             Log("two-views: nothing changed, the game runs flat");

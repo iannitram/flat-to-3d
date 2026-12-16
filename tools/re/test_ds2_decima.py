@@ -64,70 +64,192 @@ CODE_PATCH_HARNESS = r"""
 #include "ds2sbs/code_patch.hpp"
 using namespace ds2sbs::patch;
 
-// Fails the call numbered `fail_at` (0-based over all Write calls) with `how`, and optionally
-// every restore of one site.
-struct FakeWriter final : CodeWriter {
-    int calls = 0;
-    int fail_at = -1;
-    WriteStatus how = WriteStatus::FailedUnchanged;
-    std::uint8_t* refuse_restore_at = nullptr;
-    WriteStatus Write(std::uint8_t* at, const std::uint8_t* bytes, std::size_t n) noexcept override {
-        const int k = calls++;
-        if (k == fail_at) {
-            if (how == WriteStatus::FailedChanged) std::memcpy(at, bytes, n);
-            return how;
+constexpr std::uint32_t kRx = 0x20;  // PAGE_EXECUTE_READ, every page's original protection
+constexpr std::size_t kPage = 16;
+constexpr int kPages = 4;
+alignas(64) static std::uint8_t mem[kPage * kPages];
+
+struct FakeMemory final : Memory {
+    std::uint32_t prot[kPages]{};
+    int protect_calls = 0, flush_calls = 0;
+    int fail_protect_call = -1;          // fail this Protect call (0-based)
+    int fail_flush_call = -1;            // fail this Flush call
+    int fail_restore_page = -1;          // fail restoring this page to kRx ...
+    int fail_restore_times = 0;          // ... this many times (-1 = always)
+    bool wrote_readonly = false;         // a Copy hit a page that was not RWX
+    bool captured_rwx = false;           // an `old` value handed back was RWX
+    FakeMemory() { for (auto& p : prot) p = kRx; }
+    std::size_t PageSize() const noexcept override { return kPage; }
+    int index(std::uintptr_t page) const { return static_cast<int>((page - reinterpret_cast<std::uintptr_t>(mem)) / kPage); }
+    bool Protect(std::uintptr_t page, std::uint32_t p, std::uint32_t* old) noexcept override {
+        const int k = protect_calls++;
+        const int i = index(page);
+        if (k == fail_protect_call) return false;
+        if (i == fail_restore_page && p == kRx && fail_restore_times != 0) {
+            if (fail_restore_times > 0) --fail_restore_times;
+            return false;
         }
-        if (at == refuse_restore_at && k > fail_at && fail_at >= 0) return WriteStatus::FailedUnchanged;
-        std::memcpy(at, bytes, n);
-        return WriteStatus::Ok;
+        if (old != nullptr) { *old = prot[i]; if (prot[i] == kProtExecuteReadWrite) captured_rwx = true; }
+        prot[i] = p;
+        return true;
     }
+    void Copy(std::uint8_t* at, const std::uint8_t* b, std::size_t n) noexcept override {
+        for (std::size_t j = 0; j < n; ++j)
+            if (prot[index(reinterpret_cast<std::uintptr_t>(at + j) & ~(kPage - 1))] != kProtExecuteReadWrite) wrote_readonly = true;
+        std::memcpy(at, b, n);
+    }
+    bool Flush(const std::uint8_t*, std::size_t) noexcept override { return flush_calls++ != fail_flush_call; }
+    bool all_original() const { for (auto p : prot) if (p != kRx) return false; return true; }
 };
 
-static std::uint8_t mem[5][2];
-static const std::uint8_t olds[5][2] = {{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}};
-static const std::uint8_t news[5][2] = {{9, 1}, {9, 2}, {9, 3}, {9, 4}, {9, 5}};
+// Five writes; A and B share page 0, C straddles pages 1 and 2, D and E on page 3.
+static const std::uint8_t olds[5][4] = {{1,1,1,1},{2,2,2,2},{3,3,3,3},{4,4,4,4},{5,5,5,5}};
+static const std::uint8_t news[5][4] = {{9,1,1,1},{9,2,2,2},{9,3,3,3},{9,4,4,4},{9,5,5,5}};
+static const std::size_t offs[5] = {0, 8, 30, 48, 56};
 static CodeWrite writes[5];
 static void reset() {
     static const char* names[5] = {"A", "B", "C", "D", "E"};
     for (int i = 0; i < 5; ++i) {
-        std::memcpy(mem[i], olds[i], 2);
-        writes[i] = CodeWrite{names[i], mem[i], news[i], olds[i], 2};
+        std::memcpy(mem + offs[i], olds[i], 4);
+        writes[i] = CodeWrite{names[i], mem + offs[i], news[i], olds[i], 4};
     }
 }
-static bool is_old(int i) { return std::memcmp(mem[i], olds[i], 2) == 0; }
-static bool is_new(int i) { return std::memcmp(mem[i], news[i], 2) == 0; }
+static bool all_old() { for (int i = 0; i < 5; ++i) if (std::memcmp(mem + offs[i], olds[i], 4)) return false; return true; }
+static bool all_new() { for (int i = 0; i < 5; ++i) if (std::memcmp(mem + offs[i], news[i], 4)) return false; return true; }
+// The reviewer's invariant: never success while a page is still RWX; a failure either ends with
+// every original protection back or reports rollback failures.
+static bool invariant(const ApplyResult& r, const FakeMemory& m) {
+    if (m.wrote_readonly || m.captured_rwx) return false;
+    if (r.ok) return m.all_original();
+    return r.rollback_failures() > 0 || m.all_original();
+}
 
 int main() {
-    {  // all succeed
-        reset(); FakeWriter w;
-        const ApplyResult r = ApplyAll(w, writes, 5);
-        if (!r.ok || r.restore_failed_count != 0) return 1;
-        for (int i = 0; i < 5; ++i) if (!is_new(i)) return 2;
+    {  // all succeed: new bytes, original protection everywhere, 5 pages unprotected once each
+        reset(); FakeMemory m;
+        const ApplyResult r = ApplyAll(m, writes, 5);
+        if (!r.ok || !all_new() || !invariant(r, m)) return 1;
     }
-    for (int k = 0; k < 5; ++k) {  // write k fails without changing bytes: 0..k-1 put back
-        reset(); FakeWriter w; w.fail_at = k;
-        const ApplyResult r = ApplyAll(w, writes, 5);
-        if (r.ok || r.failed_index != static_cast<std::size_t>(k) || r.left_partly_patched()) return 10 + k;
-        for (int i = 0; i < 5; ++i) if (!is_old(i)) return 20 + k;
-        if (w.calls != 1 + k + k) return 30 + k;  // k+1 writes, k restores
+    for (int k = 0; k < 4; ++k) {  // the k-th of the 4 unprotects (pages 0..3) fails: everything put back
+        reset(); FakeMemory m; m.fail_protect_call = k;
+        const ApplyResult r = ApplyAll(m, writes, 5);
+        if (r.ok || r.failed_step != FailStep::Unprotect || r.rollback_failures() != 0) return 10 + k;
+        if (!all_old() || !invariant(r, m)) return 20 + k;
     }
-    {  // write 2 changes bytes then fails: 2, 1, 0 all put back
-        reset(); FakeWriter w; w.fail_at = 2; w.how = WriteStatus::FailedChanged;
-        const ApplyResult r = ApplyAll(w, writes, 5);
-        if (r.ok || r.failed_index != 2 || r.left_partly_patched()) return 40;
-        for (int i = 0; i < 5; ++i) if (!is_old(i)) return 41;
+    for (int k = 0; k < 5; ++k) {  // write k's flush fails: k and everything before put back
+        reset(); FakeMemory m; m.fail_flush_call = k;
+        const ApplyResult r = ApplyAll(m, writes, 5);
+        if (r.ok || r.failed_step != FailStep::Flush || r.failed_index != static_cast<std::size_t>(k)) return 30 + k;
+        if (!all_old() || r.rollback_failures() != 0 || !invariant(r, m)) return 40 + k;
     }
-    {  // write 3 fails, restoring site B fails: reported, B left patched, A and C restored
-        reset(); FakeWriter w; w.fail_at = 3; w.refuse_restore_at = mem[1];
+    {  // reviewer's reproduction: restoring page 1's protection fails once on the success path.
+       // Must not report success; rollback re-unprotects (without re-capturing RWX), restores the
+       // bytes, and the second restore succeeds: original bytes and protection, no failures left.
+        reset(); FakeMemory m; m.fail_restore_page = 1; m.fail_restore_times = 1;
+        const ApplyResult r = ApplyAll(m, writes, 5);
+        if (r.ok || r.failed_step != FailStep::ProtectRestore) return 50;
+        if (!all_old() || !m.all_original() || r.rollback_failures() != 0 || !invariant(r, m)) return 51;
+    }
+    {  // restoring page 1's protection always fails: reported, never success
+        reset(); FakeMemory m; m.fail_restore_page = 1; m.fail_restore_times = -1;
+        const ApplyResult r = ApplyAll(m, writes, 5);
+        if (r.ok || r.protect_failed_count != 1 || r.protect_failed[0] != reinterpret_cast<std::uintptr_t>(mem + kPage)) return 52;
+        if (r.rollback_failures() == 0 || !all_old() || !invariant(r, m)) return 53;
+    }
+    {  // write 3's flush fails and the rollback flush of B fails: B reported as left patched
+        reset(); FakeMemory m; m.fail_flush_call = 3;
+        // flush calls: A0 B1 C2 D3(fail) | rollback D4 C5 B6 A7
+        struct Twice final : Memory {
+            FakeMemory& f; explicit Twice(FakeMemory& x) : f(x) {}
+            std::size_t PageSize() const noexcept override { return f.PageSize(); }
+            bool Protect(std::uintptr_t p, std::uint32_t q, std::uint32_t* o) noexcept override { return f.Protect(p, q, o); }
+            void Copy(std::uint8_t* a, const std::uint8_t* b, std::size_t n) noexcept override { f.Copy(a, b, n); }
+            bool Flush(const std::uint8_t* a, std::size_t n) noexcept override { const int k = f.flush_calls; return f.Flush(a, n) && k != 6; }
+        } w(m);
         const ApplyResult r = ApplyAll(w, writes, 5);
-        if (r.ok || r.failed_index != 3) return 50;
-        if (!r.left_partly_patched() || r.restore_failed_count != 1 || r.restore_failed[0] != 1) return 51;
-        if (!is_new(1) || !is_old(0) || !is_old(2) || !is_old(3)) return 52;
+        if (r.ok || !r.left_partly_patched() || r.restore_failed_count != 1 || r.restore_failed[0] != 1) return 60;
+        if (!invariant(r, m)) return 61;
     }
     {  // too many writes: nothing touched
-        reset(); FakeWriter w;
-        const ApplyResult r = ApplyAll(w, writes, kMaxWrites + 1);
-        if (r.ok || !r.too_many || w.calls != 0) return 60;
+        reset(); FakeMemory m;
+        const ApplyResult r = ApplyAll(m, writes, kMaxWrites + 1);
+        if (r.ok || r.failed_step != FailStep::TooMany || m.protect_calls != 0) return 70;
+    }
+    return 0;
+}
+"""
+
+FREEZE_HARNESS = r"""
+#include "ds2sbs/thread_freeze.hpp"
+using namespace ds2sbs::freeze;
+
+// Snapshots come from a script: list k is lists[min(k, n-1)].
+struct FakeThreads final : ThreadApi {
+    const std::uint32_t (*lists)[8] = nullptr;
+    const std::size_t* sizes = nullptr;
+    std::size_t n = 0, calls = 0;
+    std::uint32_t exited_id = 0, failing_id = 0;
+    bool list_error_on_second = false;
+    std::size_t suspended = 0, resumed_all = 0;
+    bool Snapshot(ThreadIds& out) noexcept override {
+        const std::size_t k = calls < n ? calls : n - 1;
+        if (list_error_on_second && calls == 1) { ++calls; return false; }
+        ++calls;
+        out.count = 0;
+        for (std::size_t i = 0; i < sizes[k]; ++i) out.ids[out.count++] = lists[k][i];
+        return true;
+    }
+    SuspendStatus Suspend(std::uint32_t id) noexcept override {
+        if (id == exited_id) return SuspendStatus::Exited;
+        if (id == failing_id) return SuspendStatus::Failed;
+        ++suspended;
+        return SuspendStatus::Ok;
+    }
+    void ResumeAll() noexcept override { ++resumed_all; suspended = 0; }
+};
+
+static ThreadIds list, frozen, exited;
+
+int main() {
+    const std::uint32_t self = 1;
+    {  // grows twice, then stable: all others frozen, 4 lists, nothing resumed
+        static const std::uint32_t l[4][8] = {{1, 2, 3}, {1, 2, 3, 4}, {1, 2, 3, 4, 5}, {1, 2, 3, 4, 5}};
+        static const std::size_t s[4] = {3, 4, 5, 5};
+        FakeThreads f; f.lists = l; f.sizes = s; f.n = 4;
+        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
+        if (r.status != FreezeStatus::Frozen || r.rounds != 4) return 1;
+        if (frozen.count != 4 || frozen.Contains(self) || !frozen.Contains(5)) return 2;
+        if (f.suspended != 4 || f.resumed_all != 0) return 3;
+    }
+    {  // a new thread in every list: never stable, refused and everything resumed
+        static std::uint32_t l[kMaxRounds + 2][8];
+        static std::size_t s[kMaxRounds + 2];
+        for (int k = 0; k < kMaxRounds + 2; ++k) { l[k][0] = 1; l[k][1] = 100 + static_cast<std::uint32_t>(k); s[k] = 2; }
+        FakeThreads f; f.lists = l; f.sizes = s; f.n = kMaxRounds + 2;
+        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
+        if (r.status != FreezeStatus::Unstable || r.rounds != kMaxRounds) return 10;
+        if (f.resumed_all != 1 || f.suspended != 0) return 11;
+    }
+    {  // a thread that exited before it could be opened is skipped, not counted as new again
+        static const std::uint32_t l[2][8] = {{1, 2, 7}, {1, 2, 7}};
+        static const std::size_t s[2] = {3, 3};
+        FakeThreads f; f.lists = l; f.sizes = s; f.n = 2; f.exited_id = 7;
+        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
+        if (r.status != FreezeStatus::Frozen || r.rounds != 2 || frozen.count != 1 || !exited.Contains(7)) return 20;
+    }
+    {  // a thread that cannot be opened or suspended refuses the whole freeze
+        static const std::uint32_t l[1][8] = {{1, 2, 3}};
+        static const std::size_t s[1] = {3};
+        FakeThreads f; f.lists = l; f.sizes = s; f.n = 1; f.failing_id = 3;
+        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
+        if (r.status != FreezeStatus::ThreadFailed || r.failed_id != 3 || f.resumed_all != 1) return 30;
+    }
+    {  // a list error after threads are suspended refuses and resumes them
+        static const std::uint32_t l[2][8] = {{1, 2}, {1, 2}};
+        static const std::size_t s[2] = {2, 2};
+        FakeThreads f; f.lists = l; f.sizes = s; f.n = 2; f.list_error_on_second = true;
+        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
+        if (r.status != FreezeStatus::ListFailed || f.resumed_all != 1) return 40;
     }
     return 0;
 }
@@ -456,6 +578,9 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_code_patch_rollback_with_injected_failures(self):
         self._run_host_harness(CODE_PATCH_HARNESS, "code_patch_rollback")
+
+    def test_thread_freeze_waits_for_a_stable_set(self):
+        self._run_host_harness(FREEZE_HARNESS, "thread_freeze")
 
     def test_two_view_math_host_cxx20(self):
         cxx = shutil.which("clang++") or shutil.which("g++")
