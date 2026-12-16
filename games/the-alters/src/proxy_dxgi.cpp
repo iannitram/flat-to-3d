@@ -4,8 +4,9 @@
 // `flat3d-alters.ini` and writes `flat3d-alters.log` beside the exe (#490).
 //
 // Modelled on games/death-stranding-2/src/proxy_version.cpp: the real DLL is loaded lazily from
-// GetSystemDirectoryW on the first forwarded call, never under the loader lock. DllMain only
-// starts the worker thread; the thread does all reading and patching after the lock is released.
+// GetSystemDirectoryW on the first forwarded call, never under the loader lock. For a static load
+// DllMain also checks the exe build and installs the GetProjectionData entry hook, before the
+// exe's entry point runs; then it starts the worker thread (ini and hotkeys).
 
 #include <windows.h>
 
@@ -189,7 +190,7 @@ HRESULT WINAPI DXGIGetDebugInterface1(UINT flags, REFIID riid, void** debug) {
 
 }  // extern "C"
 
-BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
+BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     DisableThreadLibraryCalls(instance);
 
@@ -211,6 +212,16 @@ BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
     alters::g_is_game_process.store(true, std::memory_order_release);
     DeleteFileW((alters::g_game_dir + alters::kLogFileName).c_str());
     alters::Log("flat3d-alters: attached to %ls (dxgi.dll proxy, #490)", alters::facts::kExeName);
+
+    // A non-null `reserved` means a static load: the exe imports dxgi.dll, so we are loaded while
+    // its imports are resolved, before its entry point runs and before any engine thread exists.
+    // Only then is the inline hook written. A dynamic (late) load changes nothing.
+    if (reserved != nullptr) {
+        alters::InstallAtProcessStart();
+    } else {
+        alters::Log("flat3d-alters: loaded late (dynamic LoadLibrary), so the stereo takeover is "
+                    "off; forwarding only");
+    }
 
     // The thread starts running only after the loader lock is released.
     HANDLE thread = CreateThread(nullptr, 0, alters::WorkerThread, nullptr, 0, nullptr);

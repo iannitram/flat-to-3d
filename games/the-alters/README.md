@@ -11,20 +11,26 @@ stays the engine's own.
 ## What the proxy does
 
 1. `DllMain` checks that the process is `TheAlters-Win64-Shipping.exe` (other processes only get
-   forwarding), clears `flat3d-alters.log` and starts a worker thread. Nothing is read or patched
-   under the loader lock.
-2. The worker reads `flat3d-alters.ini` and refuses any exe that is not this exact build before
-   dereferencing anything in it: the PE header's TimeDateStamp, SizeOfImage and CheckSum must
-   match, the GEngine RVA must lie in `.data`, and the `GetProjectionData` return RVA must follow
-   a `call rbx` in `.text`.
-3. Right after that check (normally before GEngine exists, while the game is still starting), the
-   worker hooks the entry of `ULocalPlayer::GetProjectionData` (RVA `0x3a38480`). Its first
-   18 bytes must be `40 55 56 57 41 54 41 56 41 57 48 8D AC 24 18 F4 FF FF` (six pushes and
+   forwarding) and clears `flat3d-alters.log`.
+2. If the load is static (`DllMain`'s `lpReserved` is non-null: the exe imports `dxgi.dll`, so
+   the proxy is loaded while the exe's imports are resolved, before the exe's entry point runs
+   and before any engine thread exists), `DllMain` refuses any exe that is not this exact build:
+   the PE header's TimeDateStamp, SizeOfImage and CheckSum must match, the GEngine RVA must lie in
+   `.data`, and the `GetProjectionData` return RVA must follow a `call rbx` in `.text`. Only the
+   exe's own headers and code bytes are read; no engine global.
+3. Still in `DllMain`, at process start, it hooks the entry of `ULocalPlayer::GetProjectionData`
+   (RVA `0x3a38480`). Its first 18 bytes must be
+   `40 55 56 57 41 54 41 56 41 57 48 8D AC 24 18 F4 FF FF` (six pushes and
    `lea rbp, [rsp-0xbe8]`: no RIP-relative operand, no branch). They are copied to a trampoline
    followed by a 14-byte absolute jump (`FF 25 00000000` + address) back to RVA `0x3a38492`; the
    entry gets a 14-byte absolute jump to our hook plus four `int3` bytes, written under
-   `VirtualProtect` and followed by `FlushInstructionCache`. After that the worker only polls
-   the hotkeys and logs; it never touches the device or its controller.
+   `VirtualProtect` and followed by `FlushInstructionCache` (all safe under the loader lock).
+   No other thread of the game exists yet, so none can be executing the prologue while it is
+   written. If the proxy is loaded late (a dynamic `LoadLibrary`, `lpReserved` null), it logs
+   that the stereo takeover is off and only forwards.
+   `DllMain` then starts a worker thread. The worker reads `flat3d-alters.ini`, enables the hook's
+   takeover (the hook only forwards until then, and always with `enabled=0`), and afterwards only
+   polls the hotkeys and logs; it never touches the device or its controller.
 4. Our `GetProjectionData` runs on the game thread every frame, before slot 11, and the game
    thread is the one that creates and replaces the stereo device. When `GEngine + 0xfa8` holds a
    device we have not patched, the hook reads the `TSharedPtr` pair {object, controller}
@@ -36,11 +42,6 @@ stays the engine's own.
    the object's first qword. Then it calls the original. The log names the thread that patched.
    If any check fails, it logs why and changes nothing: the game keeps running flat, or with the
    built-in stereo.
-
-   Residual risk: the 18-byte entry write is not atomic. If the hook were installed while a
-   thread was executing those first instructions, that thread could run a half-written jump.
-   The worker installs it right after the build check, when GEngine is normally still null and
-   no local player exists yet, and logs whether GEngine was already set at install time.
 5. **Slot 11, `CalculateStereoViewOffset`:** for view 0 (left) and view 1 (right), the view
    location moves by `R · (0, ∓ipd/2, 0)`, with `R` built from the `FRotator` the way
    `FRotationMatrix` builds it and `ipd` in Unreal units (`ipd_mm / 1000 · WorldToMeters`).

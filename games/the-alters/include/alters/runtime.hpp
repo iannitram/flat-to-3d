@@ -21,8 +21,13 @@ void Log(const char* fmt, ...);
 // Reads flat3d-alters.ini beside the game exe (defaults when absent) and logs the values.
 Config LoadConfig();
 
-// Runs on the worker thread started from DllMain: waits for the engine's stereo device, checks
-// the build, and installs the patched vtable. Never returns while the game runs (hotkeys).
+// Called from DllMain only for a static load (before the exe's entry point): checks that the exe
+// is the exact build and installs the GetProjectionData entry hook. Returns false and changes
+// nothing on any mismatch.
+bool InstallAtProcessStart();
+
+// Runs on the worker thread started from DllMain: publishes the ini values to the hook and polls
+// the hotkeys. It never touches the device. Never returns while the game runs.
 void RunStereoWorker(const Config& config);
 
 }  // namespace alters

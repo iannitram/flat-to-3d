@@ -4,14 +4,15 @@
 // With `-emulatestereo`, Unreal Engine 5 creates FFakeStereoRenderingDevice and renders two real
 // views per frame side by side (no alternate-eye rendering, ruling 78).
 //
-// The worker thread checks that the exe is this exact build and installs an entry hook on
-// ULocalPlayer::GetProjectionData. Everything that touches the device happens inside that hook,
-// on the game thread, which is the thread that creates and replaces the device: read the
-// TSharedPtr pair at GEngine+0xfa8, take one shared reference, check the vtable, and point the
-// object at our vtable copy, in which slot 11 (CalculateStereoViewOffset) and slot 12
-// (GetStereoProjectionMatrix) are ours. Our vtable stays installed; F9 (bypass) makes our slots
-// forward to the originals. The worker afterwards only polls hotkeys and logs; it never
-// dereferences the device or its controller. Any mismatch logs why and changes nothing.
+// At process start, inside DllMain while the exe's static imports are resolved (before the
+// exe's entry point, so no engine thread exists), the proxy checks that the exe is this exact
+// build and installs an entry hook on ULocalPlayer::GetProjectionData. Everything that touches
+// the device happens inside that hook, on the game thread, which is the thread that creates and
+// replaces the device: read the TSharedPtr pair at GEngine+0xfa8, take one shared reference,
+// check the vtable, and point the object at our vtable copy, in which slot 11
+// (CalculateStereoViewOffset) and slot 12 (GetStereoProjectionMatrix) are ours. Our vtable
+// stays installed; F9 (bypass) makes our slots forward to the originals. The worker thread
+// reads the ini, then only polls hotkeys and logs; it never dereferences the device or its controller. Any mismatch logs why and changes nothing.
 
 #include <windows.h>
 
@@ -318,6 +319,8 @@ constexpr std::size_t kStolenBytes = sizeof(kGetProjectionDataEntry);
 constexpr std::size_t kAbsJumpBytes = 14;  // FF 25 00000000 <8-byte target>
 
 GetProjectionDataFn g_gpd_trampoline = nullptr;
+std::atomic<bool> g_hook_installed{false};
+std::atomic<bool> g_takeover_enabled{false};  // set by the worker once the ini is read
 std::atomic<void*> g_patched_device{nullptr};  // written on the game thread only
 void* g_refused_device = nullptr;              // game thread only
 void* g_retry_logged = nullptr;                // game thread only
@@ -372,7 +375,9 @@ PatchResult PatchDeviceOnGameThread(void* engine) {
 // Our GetProjectionData: runs on the game thread every frame, before slot 11 is called.
 std::uint64_t HookGetProjectionData(void* self, void* viewport, void* projection_data,
                                     std::uint64_t stereo_view_index) {
-    void* engine = LoadPtr(g_base + f::kGEngineRva);
+    void* engine = g_takeover_enabled.load(std::memory_order_acquire)
+                       ? LoadPtr(g_base + f::kGEngineRva)
+                       : nullptr;
     if (engine != nullptr) {
         void* object =
             *reinterpret_cast<void**>(static_cast<char*>(engine) + f::kEngineStereoDeviceOffset);
@@ -392,8 +397,10 @@ std::uint64_t HookGetProjectionData(void* self, void* viewport, void* projection
     return g_gpd_trampoline(self, viewport, projection_data, stereo_view_index);
 }
 
-// Worker thread, right after the exact-build check (normally long before GEngine exists, while
-// the game thread is still in startup, so it cannot be inside this prologue).
+// Called from DllMain during the exe's static import resolution, before the exe's entry point
+// runs: no engine thread exists yet, so no thread can be executing this prologue while the
+// 18 bytes are written. VirtualAlloc, VirtualProtect and FlushInstructionCache are safe under
+// the loader lock.
 bool InstallGetProjectionDataHook() {
     auto* entry = reinterpret_cast<std::uint8_t*>(g_base + f::kGetProjectionDataRva);
     if (!g_text.Contains(reinterpret_cast<std::uintptr_t>(entry), kStolenBytes) ||
@@ -416,7 +423,6 @@ bool InstallGetProjectionDataHook() {
     WriteAbsJump(patch, reinterpret_cast<const void*>(&HookGetProjectionData));
     std::memset(patch + kAbsJumpBytes, 0xCC, kStolenBytes - kAbsJumpBytes);
 
-    const void* engine = LoadPtr(g_base + f::kGEngineRva);
     DWORD old_protect = 0;
     if (!VirtualProtect(entry, kStolenBytes, PAGE_EXECUTE_READWRITE, &old_protect)) {
         Log("hook: VirtualProtect failed (%lu); changing nothing", GetLastError());
@@ -428,12 +434,11 @@ bool InstallGetProjectionDataHook() {
     DWORD ignored = 0;
     VirtualProtect(entry, kStolenBytes, old_protect, &ignored);
     FlushInstructionCache(GetCurrentProcess(), entry, kStolenBytes);
-    Log("hook: GetProjectionData RVA 0x%x -> %p, trampoline %p (18 bytes + jump back to RVA 0x%x); "
-        "GEngine was %s at install",
+    Log("hook: at process start (static load, before the exe entry point): GetProjectionData "
+        "RVA 0x%x -> %p, trampoline %p (18 bytes + jump back to RVA 0x%x)",
         static_cast<unsigned>(f::kGetProjectionDataRva),
         reinterpret_cast<const void*>(&HookGetProjectionData), static_cast<void*>(tramp),
-        static_cast<unsigned>(f::kGetProjectionDataRva + kStolenBytes),
-        engine == nullptr ? "null (game not started)" : "already set");
+        static_cast<unsigned>(f::kGetProjectionDataRva + kStolenBytes));
     return true;
 }
 
@@ -465,7 +470,7 @@ void HotkeyLoop() {
             const ULONGLONG now = GetTickCount64();
             if (g_patched_device.load() != nullptr) {
                 patched_logged = true;
-                Log("worker: device patched %llu ms after the hook was installed",
+                Log("worker: device patched %llu ms after the worker started",
                     static_cast<unsigned long long>(now - start));
             } else if (now >= next_progress) {
                 Log("worker: no patched device after %llu s (GEngine=%p). The game must be "
@@ -481,22 +486,32 @@ void HotkeyLoop() {
 
 }  // namespace
 
+bool InstallAtProcessStart() {
+    g_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    if (g_base == 0) {
+        Log("start: exe module not found; changing nothing");
+        return false;
+    }
+    if (!CheckExeBuild()) return false;
+    if (!InstallGetProjectionDataHook()) return false;
+    g_hook_installed.store(true, std::memory_order_release);
+    return true;
+}
+
 void RunStereoWorker(const Config& config) {
     g_config = config;
     g_req_swap.store(config.swap_eyes);
     g_swap.store(config.swap_eyes);
+    if (!g_hook_installed.load(std::memory_order_acquire)) {
+        Log("worker: the GetProjectionData hook is not installed; stereo takeover is off");
+        return;
+    }
     if (!config.enabled) {
-        Log("worker: enabled=0 in the ini; leaving the stereo device unchanged");
+        Log("worker: enabled=0 in the ini; the hook only forwards, the stereo device is unchanged");
         return;
     }
-
-    g_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(f::kExeName));
-    if (g_base == 0) {
-        Log("worker: %ls module not found; changing nothing", f::kExeName);
-        return;
-    }
-    if (!CheckExeBuild()) return;
-    if (!InstallGetProjectionDataHook()) return;
+    // Publishes the config to the game thread: the hook does nothing until this is set.
+    g_takeover_enabled.store(true, std::memory_order_release);
     HotkeyLoop();
 }
 
