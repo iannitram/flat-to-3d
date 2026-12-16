@@ -11,6 +11,7 @@
 //   `pe_pattern_scan.rs`, GPL-3.0, credit: Pyrrha Wills and Cauldron contributors)
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -352,6 +353,91 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
 
 // Crash logger (probe builds): the first few access violations / illegal instructions in DS2.exe or our module, with
 // the faulting RVA, the address touched, and a short stack, logged before the game's own crash handler runs.
+// #446 two-view test, upstream (file ds2_two_views_src.flag beside DS2.exe). RenderSystem's source-set consumer
+// 0x25d3150(rs, set) (called from RepresentationManagerGame at 0x6add74) takes a 0x18-byte view set
+// {int32 count, int32 size, 0xA60-byte records back to back, int32 flagsOR at +0x10}. With count 1 we pass our own set
+// of two records: the game's record 0 and a copy whose view index (+0x89c) is 1, flags ORed. 0x25d3540 then stages
+// both, publishes RenderSystem+0x8f0 = 2 and builds SetViews' pair list itself (ChatGPT trace, ds2-view-pools.md).
+std::atomic<bool> g_two_view_armed{false};
+using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+SourceSetFn g_orig_source_set = nullptr;
+std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8) {
+    static const bool on = GetFileAttributesA("ds2_two_views_src.flag") != INVALID_FILE_ATTRIBUTES;
+    struct ViewSet { std::int32_t count; std::int32_t size; std::uint8_t* records; std::int32_t flags; std::int32_t pad; };
+    if (on && set != nullptr) {
+        auto* game = static_cast<ViewSet*>(set);
+        alignas(16) static std::uint8_t recs[2][0xA60]{};
+        static ViewSet two{};
+        bool ok = false;
+        __try {
+            if (game->count == 1 && game->records != nullptr) {
+                std::memcpy(recs[0], game->records, 0xA60);
+                std::memcpy(recs[1], game->records, 0xA60);
+                *reinterpret_cast<std::int32_t*>(recs[1] + 0x89c) = 1;
+                two.count = 2; two.size = 2; two.records = &recs[0][0];
+                two.flags = *reinterpret_cast<std::int32_t*>(recs[0] + 0x898) | *reinterpret_cast<std::int32_t*>(recs[1] + 0x898);
+                ok = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+        static std::uint64_t n = 0;
+        if (ok) {
+            g_two_view_armed.store(true, std::memory_order_relaxed);
+            if ((n++ % 3000) == 0) {
+                Log("two-view src test: set count 2 (game idx0=%d flags=0x%x) call %llu", *reinterpret_cast<std::int32_t*>(recs[0] + 0x89c),
+                    two.flags, static_cast<unsigned long long>(n));
+            }
+            return g_orig_source_set(rs, &two, a3, a4, a5, a6, a7, a8);
+        }
+    }
+    return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
+}
+
+// Hang watchdog (probe builds): if no frame is presented for 3 s, log every game thread's RIP and the DS2.exe return
+// addresses on its stack, once. Threads are suspended only while their context is read.
+DWORD WINAPI HangWatchdog(void*) {
+    std::uint64_t last = GlobalRig().FrameIndex();
+    int still = 0;
+    for (;;) {
+        Sleep(500);
+        const std::uint64_t now = GlobalRig().FrameIndex();
+        if (now != last || now == 0 || !g_two_view_armed.load(std::memory_order_relaxed)) { last = now; still = 0; continue; }
+        if (++still < 6) continue;
+        Log("HANG: no frame for 3 s at frame %llu; thread dump:", static_cast<unsigned long long>(now));
+        const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te{}; te.dwSize = sizeof(te);
+        int shown = 0;
+        for (BOOL ok = Thread32First(snap, &te); ok && shown < 48; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                if (GetThreadContext(th, &ctx)) {
+                    char line[512]; int at = 0; int hits = 0;
+                    const auto* sp = reinterpret_cast<const std::uintptr_t*>(ctx.Rsp);
+                    for (int i = 0; i < 512 && hits < 10 && at < 470; ++i) {
+                        std::uintptr_t v = 0;
+                        __try { v = sp[i]; } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+                        if (v >= g_module_base && v < g_module_end) { at += std::snprintf(line + at, sizeof(line) - at, " +0x%llX", static_cast<unsigned long long>(v - g_module_base)); ++hits; }
+                    }
+                    const bool rip_in = ctx.Rip >= g_module_base && ctx.Rip < g_module_end;
+                    if (hits > 0 || rip_in) {
+                        Log("HANG   thread %lu rip=%s0x%llX stack:%s", te.th32ThreadID, rip_in ? "+" : "abs:",
+                            static_cast<unsigned long long>(rip_in ? ctx.Rip - g_module_base : ctx.Rip), line);
+                        ++shown;
+                    }
+                }
+                ResumeThread(th);
+            }
+            CloseHandle(th);
+        }
+        CloseHandle(snap);
+        Log("HANG: dump done (%d threads with DS2.exe frames)", shown);
+        return 0;
+    }
+}
+
 LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* info) {
     static std::atomic<int> logged{0};
     const DWORD code = info->ExceptionRecord->ExceptionCode;
@@ -653,6 +739,12 @@ bool InstallDecimaCameraHooks() {
                 const std::uintptr_t graph = g_module_base + 0x25A8E80;  // probe only: fixed RVA for 1.10.89.0, prologue checked
                 static constexpr std::uint8_t kSetViewsPrologue[] = {0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0xB8, 0x00, 0x10, 0x00, 0x00};
                 AddVectoredExceptionHandler(1, &CrashLogger);
+                if (HANDLE wd = CreateThread(nullptr, 0, &HangWatchdog, nullptr, 0, nullptr)) CloseHandle(wd);
+                static constexpr std::uint8_t kSourceSetPrologue[] = {0x48, 0x8B, 0xC4, 0x56, 0x41, 0x56, 0x48, 0x81, 0xEC, 0x48, 0x01, 0x00, 0x00,
+                                                                     0x48, 0x83, 0xB9, 0xA8, 0x00, 0x00, 0x00, 0x00};
+                Log("two-view src hook %s",
+                    InstallPrologueTrampoline(g_module_base + 0x25D3150, kSourceSetPrologue, sizeof(kSourceSetPrologue),
+                                              reinterpret_cast<void*>(&HookSourceSet), reinterpret_cast<void**>(&g_orig_source_set)) ? "installed" : "NOT installed (bytes differ)");
                 Log("setviews-probe: hook %s",
                     InstallPrologueTrampoline(g_module_base + 0x25A7840, kSetViewsPrologue, sizeof(kSetViewsPrologue),
                                               reinterpret_cast<void*>(&HookSetViews), reinterpret_cast<void**>(&g_orig_set_views)) ? "installed" : "NOT installed (bytes differ)");
