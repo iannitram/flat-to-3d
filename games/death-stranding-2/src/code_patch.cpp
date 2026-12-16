@@ -134,34 +134,4 @@ const char* DescribeApplyFailure(const patch::ApplyResult& r, const patch::CodeW
     return buf;
 }
 
-bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix,
-                               std::size_t copy_len, void* hook_fn, void** out_orig_fn) {
-    if (copy_len < kAbsJmpBytes || copy_len > 64 ||
-        std::memcmp(reinterpret_cast<const void*>(target_fn), expected_prefix, copy_len) != 0) {
-        return false;
-    }
-    std::uint8_t* tramp = BuildTrampoline(target_fn, copy_len);
-    if (tramp == nullptr) {
-        return false;
-    }
-    static std::uint8_t jump[64]{};
-    MakeHookJump(hook_fn, copy_len, jump);
-    // Publish the trampoline before the jump exists, so the hook never sees a null original.
-    *out_orig_fn = tramp;
-    MemoryBarrier();
-    const patch::CodeWrite write{"prologue", reinterpret_cast<std::uint8_t*>(target_fn), jump,
-                                 expected_prefix, copy_len};
-    const patch::ApplyResult r = ApplyCodeWrites(&write, 1);
-    if (r.ok) {
-        return true;
-    }
-    char msg[512];
-    Log("hook: %s", DescribeApplyFailure(r, &write, msg, sizeof(msg)));
-    if (!r.left_partly_patched()) {
-        *out_orig_fn = nullptr;
-        VirtualFree(tramp, 0, MEM_RELEASE);
-    }
-    return false;
-}
-
 }  // namespace ds2sbs

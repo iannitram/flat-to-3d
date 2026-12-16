@@ -88,15 +88,20 @@ logged (`ruling-52: two-views site ...`). Matches were counted in `.text` of the
 **Install at process start.** `DS2.exe` imports `version.dll` statically (its import table lists
 `VERSION.dll`). In `DllMain` (`DLL_PROCESS_ATTACH` with a non-null `lpReserved`, a static load)
 the loader is still resolving the exe's imports: the exe's entry point has not run and no game
-thread exists. All sites are found and written there, so nothing else can be executing the bytes
+thread exists. Every site the DLL needs is validated first, before anything is written: the
+StreamingManager ctor and store signatures (rows 1 and 2) and the ctor prologue bytes, then all 44
+two-view sites; any miss writes nothing. Only then are all sites written there, so nothing else can be executing the bytes
 being written and no thread suspension is needed. The install only reads PE headers, scans
 `.text` with fixed tables (no allocation), allocates the trampoline (`VirtualAlloc`), publishes
 it, and writes the 40 patches and then the hook jump as one transaction (`VirtualProtect`,
 `memcpy`, `FlushInstructionCache`). Each page's original protection is recorded on its first
 unprotect and put back on success and on rollback; if it cannot be put back the whole batch is
 rolled back, so success is never reported with a page left writable. A failed write rolls back
-every earlier one; anything that could not be put back is reported by site name or page and the
-hook stays dormant. Log lines from `DllMain` are formatted into a fixed buffer and written on the
+every earlier one; anything that could not be put back is reported by site name or page. The
+StreamingManager ctor hook jump is part of the same transaction. Stereo needs the whole
+transaction to succeed: the source-set hook does nothing but pass every call through to the game
+(through its trampoline) until the install has fully succeeded, so a jump left in place by a
+failed rollback stays a pass-through forever. Log lines from `DllMain` are formatted into a fixed buffer and written on the
 first normal `version.dll` call. A dynamic (late) load installs nothing and says so in the log.
 The hook passes the game's view set through unchanged until the ini has been read, and whenever
 `stereo_mode` is not `dual` or F9 has switched to flat.
@@ -161,11 +166,16 @@ ever sends more than one view on its own.
 | SunFlag | Patch | `0x26140ad` | `0F 94 44 24 50 4C 8B 44 24 70 41 0F B7 0E 49 0F BA F0 18` | +0 | `0F 94 44 24 50` -> `C6 44 24 50 01` | 1 | neutral: `sete byte ptr [rsp + 0x50]` after `cmp ecx, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | SecondarySun | Patch | `0x26153b8` | `75 2E 4C 89 54 24 30 48 8D 84 24 E0 00 00 00 48 89 74 24 28` | +0 | `75 2E` -> `90 90` | 1 | neutral: `jne 0x26153e8` after `cmp r13d, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 
-**Verified live, 2026-12-15:** three builds of this release DLL ran in the game: the first, the
-round-2 build (writes with other threads suspended) and the round-3 build (stable suspended set).
-Each time every site matched once in the running game, two views turned on after the warm-up and
-gameplay showed both eyes side by side. The AA patches those builds used are now data writes, and
-the install moved to process start; this build has not run in the game yet.
+**Verified live, 2026-12-15:** four builds of this release DLL ran in the game: the first, the
+round-2 build (writes with other threads suspended), the round-3 build (stable suspended set) and
+the round-4 build (install at process start, AA and DRS by data writes). Each time every site
+matched once in the running game, two views turned on after the warm-up and gameplay showed both
+eyes side by side. Round 4 logged the process-start install (44 sites, 40 patches) and
+`two-views: on ... anti-aliasing and dynamic resolution off`; F9 then switched to flat
+(`two-views: off (flat); the game's single view is used`, the full single view on screen) and
+back to two views, both working. The round-5 changes (all sites validated before any write, the
+hook gated on a fully successful install, cleanup when two views cannot be built) have not run in
+the game yet.
 
 **Not found uniquely:** none. Two sites had no unique forward pattern at the patched byte
 (`ComposePipeline`, `MainViewEarlyReturn`); their patterns start a few instructions earlier and

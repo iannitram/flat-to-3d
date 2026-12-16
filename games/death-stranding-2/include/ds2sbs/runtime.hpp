@@ -39,13 +39,6 @@ void PollStereoHotkeys();
 /// Applies the active stereo shift to a live `decima::CameraState` instance.
 void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye);
 
-/// Copies the `copy_len`-byte prologue at `target_fn` (checked against `expected_prefix`) into a
-/// trampoline, publishes it in `*out_orig_fn`, then writes a 14-byte absolute jump to `hook_fn`
-/// over the prologue with every other thread suspended. `copy_len` must cover whole instructions
-/// with no RIP-relative operand and be 14..64.
-bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix,
-                               std::size_t copy_len, void* hook_fn, void** out_orig_fn);
-
 /// Applies `writes` as one transaction (`patch::ApplyAll` over VirtualProtect / memcpy /
 /// FlushInstructionCache). Only called at process start, when no other thread exists.
 patch::ApplyResult ApplyCodeWrites(const patch::CodeWrite* writes, std::size_t n) noexcept;
@@ -60,12 +53,25 @@ bool MakeHookJump(void* hook_fn, std::size_t copy_len, std::uint8_t* out) noexce
 const char* DescribeApplyFailure(const patch::ApplyResult& r, const patch::CodeWrite* writes,
                                  char* buf, std::size_t size);
 
-/// Two real views in one frame (#446). Called from `DllMain` of a static load only (no game
-/// thread exists yet): finds every site in `two_views::kSites` (exactly one match each, ruling 52)
-/// and checks its bytes; only when all are present does it publish the trampoline and write the
-/// patches and the source-set hook. Results are kept for `LogTwoViewInstall`.
-bool InstallTwoViewRouteAtProcessStart(const pattern::SectionSpan& text,
-                                       std::uintptr_t module_end) noexcept;
+/// Two real views in one frame (#446), phase 1, from `DllMain` of a static load only: finds every
+/// site in `two_views::kSites` (exactly one match each, ruling 52), checks its bytes, resolves the
+/// call targets and builds (but does not publish) the trampoline. Writes no code.
+bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module_end) noexcept;
+
+enum class CommitOutcome : std::uint8_t {
+    Installed,
+    FailedNothingLeft,  // a write failed and everything was put back
+    FailedLeftChanged,  // a write failed and something could not be put back; hook stays dormant
+    NotPrepared,
+};
+
+/// Phase 2: publishes the source-set trampoline, then writes `extra` (other hook jumps whose
+/// trampolines the caller has already published), the 40 patches and the source-set hook jump as
+/// one transaction. Stereo can only ever activate after this returns `Installed`.
+CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_extra) noexcept;
+
+/// Records why the install stopped before any write (for the later log).
+void NoteTwoViewBlocked(const char* reason) noexcept;
 
 /// Logs what the process-start install found and did (call after `DllMain`, not under it).
 void LogTwoViewInstall();

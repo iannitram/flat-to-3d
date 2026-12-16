@@ -122,8 +122,14 @@ match exactly once in `.text` or its bytes differ, the DLL logs which, changes n
 runs flat (ruling 52).
 
 **Still owed:** the HUD. The game draws it once over the full side-by-side frame, so it spans both
-eyes; splitting it per eye is not done. `F9` back to flat and then to stereo again restarts the
-300-frame warm-up; that path has not been run on the device.
+eyes; splitting it per eye is not done.
+
+**Live, 2026-12-15 (round-4 build):** installed at process start (44 sites, 40 patches), two
+views on with anti-aliasing and dynamic resolution off, both eyes rendered; `F9` switched to flat
+(the full single view on screen, the user's AA values back) and back to two views (after the
+300-frame warm-up), both working. If two views cannot be built for a frame, the hook does the same
+cleanup as `F9` to flat. Nothing is written unless every required site (two-view and
+StreamingManager) is found first, and stereo never activates unless every write succeeded.
 
 | Hotkey | Action (`flat3d-ds2.log` records every transition) |
 |---|---|

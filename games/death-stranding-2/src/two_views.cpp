@@ -78,6 +78,8 @@ enum class InstallState : std::uint8_t {
     SitesMissing,
     NotResolved,
     TrampolineFailed,
+    Blocked,   // another required site (StreamingManager) failed first; nothing written
+    Prepared,  // all sites found, nothing written yet
     WriteFailed,
     Installed,
 };
@@ -90,6 +92,9 @@ struct InstallRecord {
     patch::ApplyResult apply{};
     std::uint8_t hook_jump[64]{};
     std::uint8_t* trampoline = nullptr;
+    std::size_t hook_index = 0;
+    std::size_t patch_count = 0;
+    const char* blocked_reason = nullptr;
 };
 InstallRecord g_install{};
 
@@ -216,7 +221,10 @@ std::int32_t ReadViewCount(const void* set) noexcept {
 
 std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, void* a6, void* a7,
                             void* a8) {
-    if (!g_config_ready.load(std::memory_order_acquire)) {
+    // Stereo only after a fully successful install and once the ini has been read. A hook whose
+    // install failed (jump left in place by a failed rollback) passes everything through forever.
+    if (!g_hook_live.load(std::memory_order_acquire) ||
+        !g_config_ready.load(std::memory_order_acquire)) {
         return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
     }
     // The process-start patches are neutral only while the game itself draws one view (index 0 is
@@ -259,6 +267,13 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
         }
         return g_orig_source_set(rs, &g_two_set, a3, a4, a5, a6, a7, a8);
     }
+    // Two views could not be built this frame: the same cleanup as going flat, and the warm-up
+    // starts over before two views return.
+    if (g_active.exchange(false, std::memory_order_relaxed)) {
+        Log("two-views: could not build two views; off (flat), the game's single view is used");
+    }
+    RestoreAntiAliasing(static_cast<std::uint8_t*>(rs));
+    g_single_view_frames = 0;
     return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
 }
 
@@ -282,8 +297,7 @@ bool TwoViewsActive() noexcept {
     return g_active.load(std::memory_order_relaxed);
 }
 
-bool InstallTwoViewRouteAtProcessStart(const pattern::SectionSpan& text,
-                                       std::uintptr_t module_end) noexcept {
+bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module_end) noexcept {
     InstallRecord& rec = g_install;
 
     // Phase 1: find and check every site. Nothing is written until all are good.
@@ -325,14 +339,12 @@ bool InstallTwoViewRouteAtProcessStart(const pattern::SectionSpan& text,
 
     // Resolve the calls and the view-mode array pointer.
     FoundSite* hook = nullptr;
-    const Site* hook_site = nullptr;
     for (std::size_t i = 0; i < kSiteCount; ++i) {
         const Site& site = kSites[i];
         FoundSite& f = rec.sites[i];
         const std::string_view name = site.name;
         if (site.kind == SiteKind::Hook) {
             hook = &f;
-            hook_site = &site;
         } else if (name == "CameraStateSetFromFrustum") {
             g_set_from_frustum = reinterpret_cast<SetFromFrustumFn>(f.at);
         } else if (name == "RecordFromCamera") {
@@ -352,17 +364,30 @@ bool InstallTwoViewRouteAtProcessStart(const pattern::SectionSpan& text,
         return false;
     }
 
-    // Phase 2: publish the trampoline, then write every patch and the hook jump (last) as one
-    // transaction; a failure rolls back the earlier writes and the pages' protection.
+    // Build (do not publish) the trampoline and the batch; nothing is written here.
     rec.trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(hook->at), hook->len);
     if (rec.trampoline == nullptr ||
         !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->len, rec.hook_jump)) {
+        if (rec.trampoline != nullptr) VirtualFree(rec.trampoline, 0, MEM_RELEASE);
+        rec.trampoline = nullptr;
         rec.state = InstallState::TrampolineFailed;
         return false;
     }
-    g_orig_source_set = reinterpret_cast<SourceSetFn>(rec.trampoline);
-    MemoryBarrier();
+    rec.hook_index = static_cast<std::size_t>(hook - rec.sites);
+    rec.state = InstallState::Prepared;
+    return true;
+}
 
+CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_extra) noexcept {
+    InstallRecord& rec = g_install;
+    if (rec.state != InstallState::Prepared || n_extra > 4) {
+        return CommitOutcome::NotPrepared;
+    }
+    const FoundSite& hook = rec.sites[rec.hook_index];
+    rec.write_count = 0;
+    for (std::size_t i = 0; i < n_extra; ++i) {
+        rec.writes[rec.write_count++] = extra[i];
+    }
     for (std::size_t i = 0; i < kSiteCount; ++i) {
         if (kSites[i].kind == SiteKind::Patch) {
             FoundSite& f = rec.sites[i];
@@ -370,23 +395,32 @@ bool InstallTwoViewRouteAtProcessStart(const pattern::SectionSpan& text,
                 patch::CodeWrite{kSites[i].name, f.at, f.new_bytes, f.old_bytes, f.len};
         }
     }
-    rec.writes[rec.write_count++] =
-        patch::CodeWrite{hook_site->name, hook->at, rec.hook_jump, hook->old_bytes, hook->len};
+    rec.patch_count = rec.write_count - n_extra;
+    rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.hook_index].name, hook.at,
+                                                     rec.hook_jump, hook.old_bytes, hook.len};
+
+    // Publish the trampoline before its jump can exist. The hook still does nothing but pass
+    // through until `g_hook_live` is set below, after the whole batch succeeded.
+    g_orig_source_set = reinterpret_cast<SourceSetFn>(rec.trampoline);
+    MemoryBarrier();
 
     rec.apply = ApplyCodeWrites(rec.writes, rec.write_count);
     if (!rec.apply.ok) {
         rec.state = InstallState::WriteFailed;
-        if (rec.apply.restore_failed_count == 0) {
-            // The jump is not in place: the trampoline is unused. Leave the hook dormant.
+        if (rec.apply.rollback_failures() == 0) {
+            // Nothing is left changed: the jump is not in place and the trampoline is unused.
             g_orig_source_set = nullptr;
             VirtualFree(rec.trampoline, 0, MEM_RELEASE);
             rec.trampoline = nullptr;
+            return CommitOutcome::FailedNothingLeft;
         }
-        return false;
+        // Something could not be put back (possibly the jump): the trampoline stays published,
+        // so the hook passes every call through to the game, forever (`g_hook_live` stays false).
+        return CommitOutcome::FailedLeftChanged;
     }
     rec.state = InstallState::Installed;
     g_hook_live.store(true, std::memory_order_release);
-    return true;
+    return CommitOutcome::Installed;
 }
 
 void LogTwoViewInstall() {
@@ -397,6 +431,10 @@ void LogTwoViewInstall() {
             return;
         case InstallState::NoTextSection:
             Log("two-views: DS2.exe .text not found; nothing changed, the game runs flat");
+            return;
+        case InstallState::Blocked:
+            Log("two-views: not installed: %s; nothing changed, the game runs flat",
+                rec.blocked_reason != nullptr ? rec.blocked_reason : "a required site failed");
             return;
         default:
             break;
@@ -428,15 +466,19 @@ void LogTwoViewInstall() {
                 DescribeApplyFailure(rec.apply, rec.writes, msg, sizeof(msg)));
             Log(rec.apply.rollback_failures() != 0
                     ? "two-views: not everything could be put back (see above); the hook stays "
-                      "dormant; restart the game without the DLL if it misbehaves"
+                      "dormant and passes everything through; restart the game without the DLL "
+                      "if it misbehaves"
                     : "two-views: nothing changed, the game runs flat");
             return;
         }
+        case InstallState::Prepared:
+            Log("two-views: sites found but never committed; nothing changed, the game runs flat");
+            return;
         case InstallState::Installed:
             Log("two-views: installed at process start (static load, before the exe entry point): "
                 "%zu sites, %zu patches and the source-set hook; two views start after %llu "
                 "single-view frames when stereo_mode=dual",
-                kSiteCount, rec.write_count - 1,
+                kSiteCount, rec.patch_count,
                 static_cast<unsigned long long>(two_views::kWarmupFrames));
             return;
         default:
@@ -450,6 +492,11 @@ void MarkTwoViewConfigReady() noexcept {
 
 void NoteTwoViewNoTextSection() noexcept {
     g_install.state = InstallState::NoTextSection;
+}
+
+void NoteTwoViewBlocked(const char* reason) noexcept {
+    g_install.state = InstallState::Blocked;
+    g_install.blocked_reason = reason;
 }
 
 }  // namespace ds2sbs
