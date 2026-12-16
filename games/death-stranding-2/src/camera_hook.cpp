@@ -236,12 +236,16 @@ bool InstallDecimaCameraHooks() {
     const auto text_span = pattern::FindModuleTextSection(exe_mod, &g_module_end);
     if (!text_span.has_value()) {
         Log("ruling-52: could not locate PE .text section in DS2.exe; aborting to flat");
+        NoteTwoViewNoTextSection();
         return false;
     }
     g_module_base = text_span->module_base;
     Log("pe: DS2.exe .text rva=+0x%llX size=0x%llX",
         static_cast<unsigned long long>(text_span->section_rva),
         static_cast<unsigned long long>(text_span->size));
+
+    // Two real views (#446): found and written here, at process start; logged later.
+    InstallTwoViewRouteAtProcessStart(*text_span, g_module_end);
 
     // Ruling 52 uniqueness gate: verify `StreamingManager::StreamingManager` matches `count == 1`.
     const pattern::UniqueMatch ctor_match =
@@ -281,7 +285,6 @@ bool InstallDecimaCameraHooks() {
         if (!RegisterStreamingListener(existing_manager, "existing gStreamingManager")) {
             return false;
         }
-        InstallTwoViewRoute(*text_span, g_module_end);
         return true;
     }
 
@@ -298,7 +301,6 @@ bool InstallDecimaCameraHooks() {
         return false;
     }
     Log("streaming: installed StreamingManager ctor hook cleanly");
-    InstallTwoViewRoute(*text_span, g_module_end);
     return true;
 }
 

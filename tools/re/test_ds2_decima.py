@@ -26,15 +26,15 @@ HOOKS_DOC = ROOT / "docs" / "hooks" / "3280350-death-stranding-2.md"
 DS2_EXE = ROOT / ".re" / "DS2.exe"
 
 SITE_RE = re.compile(
-    r'\{"(\w+)",\s*SiteGroup::(\w+),\s*SiteKind::(\w+),\s*"([^"]*)",\s*(\d+),\s*"([^"]*)",\s*"([^"]*)"\}'
+    r'\{"(\w+)",\s*SiteKind::(\w+),\s*"([^"]*)",\s*(\d+),\s*"([^"]*)",\s*"([^"]*)"\}'
 )
 
 
 def two_view_sites():
-    """(name, group, kind, pattern, offset, old, new) for every entry of two_views::kSites."""
+    """(name, kind, pattern, offset, old, new) for every entry of two_views::kSites."""
     text = TWO_VIEWS_HPP.read_text(encoding="utf-8")
     body = text[text.index("kSites[] = {"):text.index("// clang-format on")]
-    return [(n, g, k, p, int(o), old, new) for n, g, k, p, o, old, new in SITE_RE.findall(body)]
+    return [(n, k, p, int(o), old, new) for n, k, p, o, old, new in SITE_RE.findall(body)]
 
 
 def pattern_regex(pattern: str):
@@ -174,82 +174,6 @@ int main() {
         reset(); FakeMemory m;
         const ApplyResult r = ApplyAll(m, writes, kMaxWrites + 1);
         if (r.ok || r.failed_step != FailStep::TooMany || m.protect_calls != 0) return 70;
-    }
-    return 0;
-}
-"""
-
-FREEZE_HARNESS = r"""
-#include "ds2sbs/thread_freeze.hpp"
-using namespace ds2sbs::freeze;
-
-// Snapshots come from a script: list k is lists[min(k, n-1)].
-struct FakeThreads final : ThreadApi {
-    const std::uint32_t (*lists)[8] = nullptr;
-    const std::size_t* sizes = nullptr;
-    std::size_t n = 0, calls = 0;
-    std::uint32_t exited_id = 0, failing_id = 0;
-    bool list_error_on_second = false;
-    std::size_t suspended = 0, resumed_all = 0;
-    bool Snapshot(ThreadIds& out) noexcept override {
-        const std::size_t k = calls < n ? calls : n - 1;
-        if (list_error_on_second && calls == 1) { ++calls; return false; }
-        ++calls;
-        out.count = 0;
-        for (std::size_t i = 0; i < sizes[k]; ++i) out.ids[out.count++] = lists[k][i];
-        return true;
-    }
-    SuspendStatus Suspend(std::uint32_t id) noexcept override {
-        if (id == exited_id) return SuspendStatus::Exited;
-        if (id == failing_id) return SuspendStatus::Failed;
-        ++suspended;
-        return SuspendStatus::Ok;
-    }
-    void ResumeAll() noexcept override { ++resumed_all; suspended = 0; }
-};
-
-static ThreadIds list, frozen, exited;
-
-int main() {
-    const std::uint32_t self = 1;
-    {  // grows twice, then stable: all others frozen, 4 lists, nothing resumed
-        static const std::uint32_t l[4][8] = {{1, 2, 3}, {1, 2, 3, 4}, {1, 2, 3, 4, 5}, {1, 2, 3, 4, 5}};
-        static const std::size_t s[4] = {3, 4, 5, 5};
-        FakeThreads f; f.lists = l; f.sizes = s; f.n = 4;
-        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
-        if (r.status != FreezeStatus::Frozen || r.rounds != 4) return 1;
-        if (frozen.count != 4 || frozen.Contains(self) || !frozen.Contains(5)) return 2;
-        if (f.suspended != 4 || f.resumed_all != 0) return 3;
-    }
-    {  // a new thread in every list: never stable, refused and everything resumed
-        static std::uint32_t l[kMaxRounds + 2][8];
-        static std::size_t s[kMaxRounds + 2];
-        for (int k = 0; k < kMaxRounds + 2; ++k) { l[k][0] = 1; l[k][1] = 100 + static_cast<std::uint32_t>(k); s[k] = 2; }
-        FakeThreads f; f.lists = l; f.sizes = s; f.n = kMaxRounds + 2;
-        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
-        if (r.status != FreezeStatus::Unstable || r.rounds != kMaxRounds) return 10;
-        if (f.resumed_all != 1 || f.suspended != 0) return 11;
-    }
-    {  // a thread that exited before it could be opened is skipped, not counted as new again
-        static const std::uint32_t l[2][8] = {{1, 2, 7}, {1, 2, 7}};
-        static const std::size_t s[2] = {3, 3};
-        FakeThreads f; f.lists = l; f.sizes = s; f.n = 2; f.exited_id = 7;
-        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
-        if (r.status != FreezeStatus::Frozen || r.rounds != 2 || frozen.count != 1 || !exited.Contains(7)) return 20;
-    }
-    {  // a thread that cannot be opened or suspended refuses the whole freeze
-        static const std::uint32_t l[1][8] = {{1, 2, 3}};
-        static const std::size_t s[1] = {3};
-        FakeThreads f; f.lists = l; f.sizes = s; f.n = 1; f.failing_id = 3;
-        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
-        if (r.status != FreezeStatus::ThreadFailed || r.failed_id != 3 || f.resumed_all != 1) return 30;
-    }
-    {  // a list error after threads are suspended refuses and resumes them
-        static const std::uint32_t l[2][8] = {{1, 2}, {1, 2}};
-        static const std::size_t s[2] = {2, 2};
-        FakeThreads f; f.lists = l; f.sizes = s; f.n = 2; f.list_error_on_second = true;
-        const FreezeResult r = FreezeStable(f, self, list, frozen, exited);
-        if (r.status != FreezeStatus::ListFailed || f.resumed_all != 1) return 40;
     }
     return 0;
 }
@@ -522,18 +446,18 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_two_view_site_table_is_well_formed(self):
         sites = two_view_sites()
-        self.assertEqual(len(sites), 48)
+        self.assertEqual(len(sites), 44)
         names = [s[0] for s in sites]
         self.assertEqual(len(names), len(set(names)))
-        kinds = {s[0]: s[2] for s in sites}
+        kinds = {s[0]: s[1] for s in sites}
         self.assertEqual(kinds["SourceSetConsumer"], "Hook")
         self.assertEqual(kinds["CameraStateSetFromFrustum"], "Function")
         self.assertEqual(kinds["RecordFromCamera"], "Function")
         self.assertEqual(kinds["ViewModeArrayRead"], "RipRead")
-        self.assertEqual(sum(1 for s in sites if s[2] == "Patch"), 44)
-        self.assertEqual(sum(1 for s in sites if s[1] == "AntiAliasOff"), 4)
+        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 40)
+        self.assertFalse(any(n.startswith("Aa") for n in names), "AA is a runtime data write now")
         doc = HOOKS_DOC.read_text(encoding="utf-8")
-        for name, _group, kind, pattern, offset, old, new in sites:
+        for name, kind, pattern, offset, old, new in sites:
             toks = pattern.split()
             old_b = old.split()
             self.assertTrue(old_b, name)
@@ -552,7 +476,7 @@ class Ds2DecimaTests(unittest.TestCase):
     @unittest.skipUnless(DS2_EXE.exists(), "no local DS2.exe in .re/ (research copy, never committed)")
     def test_two_view_sites_match_once_in_ds2_exe(self):
         text = text_section(DS2_EXE)
-        for name, _group, _kind, pattern, offset, old, _new in two_view_sites():
+        for name, _kind, pattern, offset, old, _new in two_view_sites():
             hits = [m.start() for m in pattern_regex(pattern).finditer(text)]
             self.assertEqual(len(hits), 1, f"{name}: {len(hits)} matches in .text")
             at = hits[0] + offset
@@ -578,9 +502,6 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_code_patch_rollback_with_injected_failures(self):
         self._run_host_harness(CODE_PATCH_HARNESS, "code_patch_rollback")
-
-    def test_thread_freeze_waits_for_a_stable_set(self):
-        self._run_host_harness(FREEZE_HARNESS, "thread_freeze")
 
     def test_two_view_math_host_cxx20(self):
         cxx = shutil.which("clang++") or shutil.which("g++")

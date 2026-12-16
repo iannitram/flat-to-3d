@@ -10,7 +10,6 @@
 #include "ds2sbs/decima_types.hpp"
 #include "ds2sbs/pattern_scan.hpp"
 #include "ds2sbs/stereo_camera.hpp"
-#include "ds2sbs/thread_freeze.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -25,7 +24,9 @@ void Log(const char* fmt, ...);
 /// Scans `DS2.exe`'s `.text` section for unique (`count == 1`) Decima `StreamingManager`
 /// signatures and registers the `IStreamingSystem` (`+0x578`) camera listener. If any pattern fails
 /// to match uniquely, logs a Ruling-52 diagnostic, patches zero bytes, and returns `false` so
-/// `DS2.exe` continues running flat.
+/// `DS2.exe` continues running flat. Also installs the two-view route. Called only from `DllMain`
+/// of a static load (before the exe's entry point and before any game thread); its log lines are
+/// buffered and written on the first normal `version.dll` call.
 bool InstallDecimaCameraHooks();
 
 /// Wraps DXGI factory / swapchain `Present` for `3840x1080` `[0..1920)` / `[1920..3840)` Full-SBS
@@ -45,26 +46,9 @@ void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye);
 bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix,
                                std::size_t copy_len, void* hook_fn, void** out_orig_fn);
 
-enum class SuspendedApply : std::uint8_t {
-    Done,              // `out` holds the result of `patch::ApplyAll`
-    ThreadListFailed,  // thread listing unavailable; nothing written
-    NotFrozen,         // no stable suspended set (see `SuspendReport`); nothing written
-    ContextFailed,     // a suspended thread's context could not be read; nothing written
-    Busy,              // a thread stayed inside a range to be written; nothing written
-};
-
-struct SuspendReport {
-    freeze::FreezeStatus freeze = freeze::FreezeStatus::Frozen;
-    std::uint32_t failed_thread = 0;
-    int rounds = 0;
-    int attempts = 0;
-};
-
-/// Suspends a stable set of every other thread (`freeze::FreezeStable`), and when none is
-/// executing inside a range in `writes`, applies them all with `patch::ApplyAll` (rollback
-/// included), then resumes. Retries a few times while a thread is inside a range.
-SuspendedApply ApplyCodeWritesSuspended(const patch::CodeWrite* writes, std::size_t n,
-                                        patch::ApplyResult& out, SuspendReport* report = nullptr);
+/// Applies `writes` as one transaction (`patch::ApplyAll` over VirtualProtect / memcpy /
+/// FlushInstructionCache). Only called at process start, when no other thread exists.
+patch::ApplyResult ApplyCodeWrites(const patch::CodeWrite* writes, std::size_t n) noexcept;
 
 /// A trampoline holding the first `copy_len` bytes of `target_fn` and a jump back after them.
 std::uint8_t* BuildTrampoline(std::uintptr_t target_fn, std::size_t copy_len);
@@ -73,14 +57,27 @@ std::uint8_t* BuildTrampoline(std::uintptr_t target_fn, std::size_t copy_len);
 bool MakeHookJump(void* hook_fn, std::size_t copy_len, std::uint8_t* out) noexcept;
 
 /// One log-ready sentence for a failed `ApplyCodeWritesSuspended`; names the sites left patched.
-const char* DescribeApplyFailure(SuspendedApply how, const SuspendReport& rep,
-                                 const patch::ApplyResult& r, const patch::CodeWrite* writes,
+const char* DescribeApplyFailure(const patch::ApplyResult& r, const patch::CodeWrite* writes,
                                  char* buf, std::size_t size);
 
-/// Two real views in one frame (#446). Finds every site in `two_views::kSites` (exactly one match
-/// each, ruling 52) and checks its bytes; only when all are present does it patch and hook. If
-/// any is missing it logs which, changes nothing and returns false: the game runs flat.
-bool InstallTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module_end);
+/// Two real views in one frame (#446). Called from `DllMain` of a static load only (no game
+/// thread exists yet): finds every site in `two_views::kSites` (exactly one match each, ruling 52)
+/// and checks its bytes; only when all are present does it publish the trampoline and write the
+/// patches and the source-set hook. Results are kept for `LogTwoViewInstall`.
+bool InstallTwoViewRouteAtProcessStart(const pattern::SectionSpan& text,
+                                       std::uintptr_t module_end) noexcept;
+
+/// Logs what the process-start install found and did (call after `DllMain`, not under it).
+void LogTwoViewInstall();
+
+/// The ini has been read: the source-set hook may now act on `stereo_mode`.
+void MarkTwoViewConfigReady() noexcept;
+
+/// Records that `.text` could not be found at process start.
+void NoteTwoViewNoTextSection() noexcept;
+
+/// Ends `DllMain` log buffering (if still on) and writes the buffered lines to the log file.
+void FlushDeferredLog();
 
 /// True while the game is drawing two views side by side in its own frame.
 [[nodiscard]] bool TwoViewsActive() noexcept;

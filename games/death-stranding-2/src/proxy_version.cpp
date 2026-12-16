@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -37,6 +38,14 @@ std::once_flag g_real_version_once;
 HMODULE g_real_version_dll = nullptr;
 std::once_flag g_hooks_once;
 stereo::StereoCameraRig g_rig{};
+bool g_static_load = false;
+bool g_hooks_installed = false;
+
+// While `DllMain` runs, `Log` only formats into this fixed buffer (no allocation, no file I/O);
+// `FlushDeferredLog` writes it out on the first normal `version.dll` call.
+std::atomic<bool> g_defer_log{false};
+char g_deferred_log[32768];
+std::size_t g_deferred_len = 0;
 
 std::string TrimAscii(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
@@ -121,6 +130,11 @@ void LoadIniConfig() {
         }
     }
     std::fclose(f);
+    if (params.two_views && !params.aa_off) {
+        Log("config: ds2_aa_off=0 overridden; anti-aliasing and dynamic resolution are forced off "
+            "while two views are on (no per-eye temporal history yet)");
+        params.aa_off = true;
+    }
     g_rig.SetParams(params);
     Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s ds2_aa_off=%d sbs=%ux%u "
         "eye=%ux%u",
@@ -156,9 +170,14 @@ FARPROC ResolveVersionExport(const char* symbol) {
     // post-attach version.dll call inside `DS2.exe`.
     if (g_is_ds2_process.load(std::memory_order_acquire)) {
         std::call_once(g_hooks_once, []() {
+            FlushDeferredLog();
             LoadIniConfig();
-            const bool cam_ok = InstallDecimaCameraHooks();
-            if (cam_ok) {
+            MarkTwoViewConfigReady();
+            LogTwoViewInstall();
+            if (!g_static_load) {
+                Log("flat3d-ds2-proxy: loaded late (dynamic LoadLibrary), so nothing was installed; "
+                    "forwarding only, the game runs flat");
+            } else if (g_hooks_installed) {
                 InstallDxgiSbsHooks();
             } else {
                 Log("ruling-52: camera pattern gate did not match uniquely; running unmodified flat");
@@ -178,10 +197,42 @@ void Log(const char* fmt, ...) {
     if (!g_is_ds2_process.load(std::memory_order_acquire) || g_game_dir.empty()) {
         return;
     }
+    if (g_defer_log.load(std::memory_order_acquire)) {
+        // DllMain: only this thread runs; format into the fixed buffer.
+        if (g_deferred_len + 2 < sizeof(g_deferred_log)) {
+            va_list args;
+            va_start(args, fmt);
+            const int n = std::vsnprintf(g_deferred_log + g_deferred_len,
+                                         sizeof(g_deferred_log) - g_deferred_len - 1, fmt, args);
+            va_end(args);
+            if (n > 0) {
+                g_deferred_len += std::min<std::size_t>(static_cast<std::size_t>(n),
+                                                        sizeof(g_deferred_log) - g_deferred_len - 2);
+                g_deferred_log[g_deferred_len++] = '\n';
+                g_deferred_log[g_deferred_len] = '\0';
+            }
+        }
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_log_mutex);
     const std::wstring path = g_game_dir + kLogFileName;
     FILE* f = _wfopen(path.c_str(), L"ab");
     if (!f) return;
+
+    // Lines buffered in DllMain come first, whichever thread logs first after it.
+    if (g_deferred_len != 0) {
+        const char* line = g_deferred_log;
+        while (*line != '\0') {
+            const char* end = std::strchr(line, '\n');
+            const std::size_t len =
+                end != nullptr ? static_cast<std::size_t>(end - line) : std::strlen(line);
+            std::fprintf(f, "[process start] %.*s\n", static_cast<int>(len), line);
+            if (end == nullptr) break;
+            line = end + 1;
+        }
+        g_deferred_len = 0;
+        g_deferred_log[0] = '\0';
+    }
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -197,6 +248,12 @@ void Log(const char* fmt, ...) {
     va_end(args);
     std::fputc('\n', f);
     std::fclose(f);
+}
+
+void FlushDeferredLog() {
+    // DllMain is over: from now on `Log` writes the file, starting with the buffered lines.
+    g_defer_log.store(false, std::memory_order_release);
+    Log("flat3d-ds2-proxy: first version.dll call; process-start lines are above");
 }
 
 stereo::StereoCameraRig& GlobalRig() noexcept {
@@ -326,7 +383,7 @@ BOOL WINAPI VerQueryValueW(LPCVOID pBlock, LPCWSTR lpSubBlock, LPVOID* lplpBuffe
 
 }  // extern "C"
 
-BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
+BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
 
@@ -350,9 +407,24 @@ BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
         if (sep != nullptr) {
             ds2sbs::g_game_dir.assign(exe_path, static_cast<std::size_t>((sep + 1) - exe_path));
         }
-        ds2sbs::g_is_ds2_process.store(true, std::memory_order_release);
         DeleteFileW((ds2sbs::g_game_dir + ds2sbs::kLogFileName).c_str());
-        ds2sbs::Log("flat3d-ds2-proxy: attached to DS2.exe (loader-lock safe; hooks arm on first version.dll call)");
+        ds2sbs::g_defer_log.store(true, std::memory_order_release);
+        ds2sbs::g_is_ds2_process.store(true, std::memory_order_release);
+
+        // `DS2.exe` imports `version.dll` statically. A non-null `reserved` means a static load:
+        // the loader attaches us while it resolves the exe's imports, before the exe's entry point
+        // runs and before any game thread exists, so every code write happens now, with nothing
+        // else executing. A dynamic (late) load installs nothing.
+        ds2sbs::g_static_load = reserved != nullptr;
+        if (ds2sbs::g_static_load) {
+            ds2sbs::Log("flat3d-ds2-proxy: attached to DS2.exe (static load); installing at process "
+                        "start");
+            ds2sbs::g_hooks_installed = ds2sbs::InstallDecimaCameraHooks();
+        } else {
+            ds2sbs::Log("flat3d-ds2-proxy: attached to DS2.exe (dynamic load); installing nothing");
+        }
+        // Leaving DllMain: later lines (from any thread) write the file and flush the buffer first.
+        ds2sbs::g_defer_log.store(false, std::memory_order_release);
     }
     return TRUE;
 }
