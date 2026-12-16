@@ -478,6 +478,26 @@ void __fastcall HookedRenderDevicePresent(void* render_device) {
             eye0,
             eye1,
             other);
+        // Read-only gate probe (#294 plan, build 27297822): the renderer gate, the VR device flags and counts.
+        void* const dummy = g_captured_dummy.load(std::memory_order_acquire);
+        __try {
+            const auto* rd = static_cast<const std::uint8_t*>(render_device);
+            const auto* vd = static_cast<const std::uint8_t*>(dummy);
+            if (vd != nullptr) {
+                Log("gates: rd=%p rd+0x4c=%08x | vr=%p +0x1e0 views=%u +0x298 mode=%u +0x2a9=%u +0x2aa=%u +0x2ab=%u +0x2ad=%u "
+                    "+0x2ae=%u +0x2af=%u +0x2cc=%08x +0x468=%u +0x780=%u",
+                    render_device, *reinterpret_cast<const std::uint32_t*>(rd + 0x4c), dummy,
+                    *reinterpret_cast<const std::uint32_t*>(vd + 0x1e0), *reinterpret_cast<const std::uint32_t*>(vd + 0x298),
+                    vd[0x2a9], vd[0x2aa], vd[0x2ab], vd[0x2ad], vd[0x2ae], vd[0x2af],
+                    *reinterpret_cast<const std::uint32_t*>(vd + 0x2cc), *reinterpret_cast<const std::uint32_t*>(vd + 0x468),
+                    vd[0x780]);
+            } else {
+                Log("gates: rd=%p rd+0x4c=%08x | no VR device captured yet", render_device,
+                    *reinterpret_cast<const std::uint32_t*>(rd + 0x4c));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("gates: read faulted");
+        }
     }
 
     g_orig_render_present(render_device);
