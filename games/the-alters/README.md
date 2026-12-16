@@ -13,15 +13,20 @@ stays the engine's own.
 1. `DllMain` checks that the process is `TheAlters-Win64-Shipping.exe` (other processes only get
    forwarding), clears `flat3d-alters.log` and starts a worker thread. Nothing is read or patched
    under the loader lock.
-2. The worker reads `flat3d-alters.ini`, checks the build (the GEngine RVA lies in `.data`; the
-   `GetProjectionData` return RVA lies in `.text` right after a `call rbx`), then polls
-   `*(GEngine + 0xfa8)`, the engine's stereo device, every 50 ms for up to 10 minutes, logging
-   progress every 10 s.
-3. When the device appears, it copies the vtable the object actually has (every slot that points
-   into `.text`, at least 24, plus the RTTI locator in front), checks the first bytes of slot 11
-   and slot 12 against this build, replaces both slots in the copy, and writes the copy's address
-   into the object's first qword. If any check fails, it logs why and changes nothing: the game
-   keeps running flat, or with the built-in stereo.
+2. The worker reads `flat3d-alters.ini` and refuses any exe that is not this exact build before
+   dereferencing anything in it: the PE header's TimeDateStamp, SizeOfImage and CheckSum must
+   match, the GEngine RVA must lie in `.data`, and the `GetProjectionData` return RVA must follow
+   a `call rbx` in `.text`. It then polls the engine's stereo device, the `TSharedPtr` pair
+   {object, reference controller} at `GEngine + 0xfa8` / `+0xfb0`, every 50 ms for up to
+   10 minutes, logging progress every 10 s.
+3. When the device appears, its vtable must be `FFakeStereoRenderingDevice`'s (RVA `0x7fbd598`)
+   and the first bytes of slots 11 and 12 must match this build. The proxy then adds one shared
+   reference to the device's controller (so the object cannot be freed while our vtable is on
+   it; the reference is never released and leaks at exit), re-reads the pair, copies the vtable
+   (every slot that points into `.text`, plus the qword in front), replaces slots 11 and 12 in
+   the copy, and writes the copy's address into the object's first qword. If any check fails, it
+   logs why and changes nothing: the game keeps running flat, or with the built-in stereo. If
+   `GEngine + 0xfa8` later points at a new device, it is checked and patched the same way.
 4. **Slot 11, `CalculateStereoViewOffset`:** for view 0 (left) and view 1 (right), the view
    location moves by `R · (0, ∓ipd/2, 0)`, with `R` built from the `FRotator` the way
    `FRotationMatrix` builds it and `ipd` in Unreal units (`ipd_mm / 1000 · WorldToMeters`).
@@ -35,9 +40,10 @@ stays the engine's own.
    original ignores the view index; ours uses it.
 
 The GEngine RVA (`0x9d26990`) and the `GetProjectionData` return RVA (`0x3a38905`) are fixed
-addresses for one build of `TheAlters-Win64-Shipping.exe` (171,967,896 bytes); the research step
-under ruling 52 still owes byte patterns for them. The slot functions are found through the live
-vtable, not fixed addresses, and their prologues are checked before anything is written.
+addresses for one build of `TheAlters-Win64-Shipping.exe` (171,967,896 bytes, file version
+5.5.4.0). The hook map with the unique byte patterns for every hook is
+[`docs/hooks/1601570-the-alters.md`](../../docs/hooks/1601570-the-alters.md); scanning for them
+instead of the build check is the remaining ruling 52 step.
 
 ## Why `dxgi.dll`
 
@@ -94,8 +100,11 @@ explicit. To uninstall, delete `dxgi.dll` from the game folder.
 | `fov_from_game` | 1 | 1 uses the game camera's FOV per eye; 0 keeps the device's own FOV |
 | `swap_eyes` | 0 | 1 starts with the eyes swapped |
 
-- **F9** toggles between our vtable and the original one (a single pointer write).
+- **F9** toggles bypass: our slots forward to the original ones (our vtable stays installed).
 - **F8** swaps the eyes.
+
+Both keys take effect at the next eye pair: our slot 11 latches them when it is called for
+view 0, and all four calls of that pair (slots 11 and 12, views 0 and 1) use the latched values.
 
 ## Log (`flat3d-alters.log`, beside the exe)
 

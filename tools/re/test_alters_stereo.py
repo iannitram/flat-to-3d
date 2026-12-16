@@ -19,6 +19,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ALTERS_DIR = ROOT / "games" / "the-alters"
 BUILD_WIN_SH = ROOT / "tools" / "build-win.sh"
+HOOKS_DOC = ROOT / "docs" / "hooks" / "1601570-the-alters.md"
 
 DXGI_EXPORTS = [
     "CreateDXGIFactory",
@@ -146,6 +147,18 @@ class AltersStereoTests(unittest.TestCase):
             self.assertRegex(src, rf"HRESULT WINAPI {name}\(", name)
             self.assertIn(f'RealDxgiExport("{name}")', src)
         self.assertIn("GetSystemDirectoryW", src)
+
+    def test_build_facts_match_hook_map(self) -> None:
+        facts = (ALTERS_DIR / "include" / "alters" / "build_facts.hpp").read_text(encoding="utf-8")
+        doc = HOOKS_DOC.read_text(encoding="utf-8").lower()
+        for name in ("kTimeDateStamp", "kSizeOfImage", "kCheckSum", "kGEngineRva",
+                     "kGetProjectionDataRetRva", "kFakeStereoVtableRva"):
+            m = re.search(rf"{name} = (0x[0-9a-fA-F]+);", facts)
+            self.assertIsNotNone(m, name)
+            self.assertIn(f"`0x{int(m.group(1), 16):x}`", doc.replace("0x0a40f00e", "0xa40f00e"), name)
+        for name, off in (("kEngineStereoDeviceOffset", 0xFA8), ("kEngineStereoControllerOffset", 0xFB0),
+                          ("kControllerSharedCountOffset", 0x8), ("kControllerWeakCountOffset", 0xC)):
+            self.assertRegex(facts, rf"{name} = 0x{off:x};")
 
     def test_no_absolute_image_addresses(self) -> None:
         for path in [*(ALTERS_DIR / "include").rglob("*.hpp"), *(ALTERS_DIR / "src").rglob("*.cpp")]:
