@@ -434,21 +434,32 @@ class VtablePatchSetHostTests(unittest.TestCase):
         source = r"""
 #include <cstdio>
 #include "glaciersbs/vtable_patch.hpp"
-static int g_fail_on = -1, g_calls = 0;
-static bool Write(void** e, void* v) { if (g_calls++ == g_fail_on) return false; *e = v; return true; }
+static int g_fail_on = -1, g_calls = 0, g_published_late = 0;
+static void** g_orig_slot = nullptr;
+static int h = 0;
+static bool Write(void** e, void* v) {
+    // When a hook is written, its original must already be published.
+    if (v == &h && g_orig_slot != nullptr && *g_orig_slot == nullptr) g_published_late++;
+    if (g_calls++ == g_fail_on) return false;
+    *e = v;
+    return true;
+}
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d\n", __LINE__); return 1; } } while (0)
 int main() {
-    int a = 0, b = 0, h = 0;
+    int a = 0, b = 0;
     void* table[3] = {&a, &b, &a};
     glaciersbs::VtablePatchSet<2> set;
     void* orig = nullptr;
+    g_orig_slot = &orig;
     // A failed write records nothing and leaves the slot alone.
     g_calls = 0; g_fail_on = 0;
     CHECK(!set.Patch(&table[0], &h, &orig, Write));
-    CHECK(set.Count() == 0 && table[0] == &a);
+    CHECK(set.Count() == 0 && table[0] == &a && orig == nullptr);
     // Two good patches; the third is over capacity and refused.
     g_calls = 0; g_fail_on = -1;
+    orig = nullptr;
     CHECK(set.Patch(&table[0], &h, &orig, Write) && orig == &a);
+    orig = nullptr;
     CHECK(set.Patch(&table[1], &h, &orig, Write) && orig == &b);
     CHECK(!set.Patch(&table[2], &h, &orig, Write) && table[2] == &a);
     // A failed restore keeps that record and reports false; the other slot is restored.
@@ -459,6 +470,7 @@ int main() {
     g_calls = 0; g_fail_on = -1;
     CHECK(set.RestoreAll(Write));
     CHECK(set.Count() == 0 && table[1] == &b);
+    CHECK(g_published_late == 0);
     std::printf("ok\n");
     return 0;
 }

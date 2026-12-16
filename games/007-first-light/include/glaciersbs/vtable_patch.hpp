@@ -24,9 +24,13 @@ public:
     bool Patch(void** entry, void* hook, void** out_original, Writer&& write) noexcept {
         if (count_ >= Capacity || entry == nullptr) return false;
         void* const original = *entry;
-        if (!write(entry, hook)) return false;
-        records_[count_++] = {entry, original};
+        // Publish the original first: once `write` lands, the game may call the hook at once.
         if (out_original != nullptr) *out_original = original;
+        if (!write(entry, hook)) {
+            if (out_original != nullptr) *out_original = nullptr;
+            return false;
+        }
+        records_[count_++] = {entry, original};
         return true;
     }
 

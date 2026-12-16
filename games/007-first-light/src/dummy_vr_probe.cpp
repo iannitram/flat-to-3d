@@ -92,6 +92,9 @@ std::atomic<void*> g_captured_dummy{nullptr};
 std::atomic<bool> g_dummy_initialized{false};
 std::atomic<bool> g_toggle_requested{false};
 std::atomic<bool> g_desired_stereo3d{true};
+// Set only after every hook is in. Until then the hooks observe but never write to the device or activate it,
+// so a failed install leaves the game exactly as it was.
+std::atomic<bool> g_install_complete{false};
 std::atomic<std::uint64_t> g_engine_frame{0};
 std::atomic<std::uint32_t> g_blocked_net_calls{0};
 
@@ -367,7 +370,8 @@ std::uint32_t __fastcall HookedDummySlot14(const void* dummy) {
 
 std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
     CaptureDummyFromSlot(dummy, 61);
-    if (dummy != nullptr && g_desired_stereo3d.load(std::memory_order_relaxed)) {
+    if (dummy != nullptr && g_install_complete.load(std::memory_order_acquire) &&
+        g_desired_stereo3d.load(std::memory_order_relaxed)) {
         auto* mut = const_cast<void*>(dummy);
         WriteField<std::uint8_t>(mut, hooks::kOffsetDummyHmdPresentByte, 1U);
         WriteField<std::uint32_t>(mut, hooks::kOffsetDummyViewCount, 2U);
@@ -471,8 +475,10 @@ void InspectAndDriveDummyDevice(void* render_device) {
 }
 
 void __fastcall HookedRenderDevicePresent(void* render_device) {
-    PollGlacierHotkeys();
-    InspectAndDriveDummyDevice(render_device);
+    if (g_install_complete.load(std::memory_order_acquire)) {
+        PollGlacierHotkeys();
+        InspectAndDriveDummyDevice(render_device);
+    }
 
     const std::uint32_t eye0 = g_cur_eye_calls[0].exchange(0, std::memory_order_acq_rel);
     const std::uint32_t eye1 = g_cur_eye_calls[1].exchange(0, std::memory_order_acq_rel);
@@ -684,6 +690,7 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         PinThisModule();
     }
 
+    g_install_complete.store(true, std::memory_order_release);
     Log("ruling-52: all 11 Glacier hook specs verified and 3 inline hooks installed cleanly");
     return true;
 }
