@@ -46,7 +46,7 @@ In the glasses everything looks squeezed: people tall and thin, the scene about 
 
 ## Root Cause
 
-In borderless fullscreen the game ignores its resolution setting and sizes the swapchain and the camera projection from the display: 3840x1080. The projection is 32:9 (`m00` about 0.76 instead of about 1.51 at 16:9). Splitting that one wide picture into two 16:9 halves leaves each eye with a 32:9 field of view squeezed into 16:9.
+In borderless fullscreen the game ignores its resolution setting and sizes the swapchain and the camera projection from the display: 3840x1080. The projection is 32:9 (`m00` about 0.76 instead of about 1.51 at 16:9). The side-by-side composite then rescales each eye's full 3840-wide render into its 1920-wide half. That squeezes a 32:9 field of view horizontally by 2x into a 16:9 half (it does not crop it).
 
 Spoofing only the window (`WM_SIZE`, `GetClientRect`) is not enough. The engine reads the size from several places, and each one has to say 1920x1080:
 

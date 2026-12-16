@@ -63,6 +63,8 @@ Build the UI layer as a difference:
 3. Sample both at the same shifted position as the left half, so the HUD sits at screen depth in both halves.
 4. Find the UI target at the real backbuffer size; a size hard-coded for the laptop panel misses it on the glasses.
 
+Limitation: the mask finds changed pixels; it does not recover the UI's own colour and alpha. Under translucent UI (panels, fades) the right half takes the left eye's scene from beneath the UI, so a translucent panel shows a little of the left eye. Opaque HUD text and icons are exact. A clean fix needs alpha reconstruction, for example from the UI over two known backgrounds, or a hook on the UI blend.
+
 Measured result: the scene differs by 9-11 levels between the halves, the HUD areas match within 2-3 levels, and the owner confirmed the HUD in both eyes.
 
 ## Related Pitfalls & Guardrails
