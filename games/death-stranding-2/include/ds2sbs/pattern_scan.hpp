@@ -17,7 +17,6 @@
 #include <cstring>
 #include <optional>
 #include <string_view>
-#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -63,11 +62,23 @@ struct UniqueMatch {
     return -1;
 }
 
+/// A parsed pattern in a fixed table, so parsing and scanning never allocate (the two-view install
+/// runs in `DllMain` at process start).
+inline constexpr std::size_t kMaxPatternBytes = 128;
+struct ParsedPattern {
+    MaskedByte bytes[kMaxPatternBytes]{};
+    std::size_t count = 0;
+
+    [[nodiscard]] std::size_t size() const noexcept { return count; }
+    [[nodiscard]] const MaskedByte& operator[](std::size_t i) const noexcept { return bytes[i]; }
+    [[nodiscard]] const MaskedByte* begin() const noexcept { return bytes; }
+    [[nodiscard]] const MaskedByte* end() const noexcept { return bytes + count; }
+};
+
 /// Parses an IDA-style byte pattern accepting both single-`?` (`"48 89 05 ? ? ? ?"`) and
 /// double-`??` (`"48 89 05 ?? ?? ?? ??"`) wildcard tokens separated by ASCII whitespace.
-[[nodiscard]] inline std::optional<std::vector<MaskedByte>> ParsePattern(
-    std::string_view signature) {
-    std::vector<MaskedByte> out;
+[[nodiscard]] inline std::optional<ParsedPattern> ParsePattern(std::string_view signature) noexcept {
+    ParsedPattern out{};
     std::size_t i = 0;
     while (i < signature.size()) {
         while (i < signature.size() &&
@@ -82,9 +93,12 @@ struct UniqueMatch {
                signature[i] != '\r' && signature[i] != '\n') {
             ++i;
         }
+        if (out.count == kMaxPatternBytes) {
+            return std::nullopt;
+        }
         const std::string_view tok = signature.substr(start, i - start);
         if (tok == "?" || tok == "??") {
-            out.push_back(MaskedByte{0, true});
+            out.bytes[out.count++] = MaskedByte{0, true};
             continue;
         }
         if (tok.size() != 2) {
@@ -95,9 +109,9 @@ struct UniqueMatch {
         if (hi < 0 || lo < 0) {
             return std::nullopt;
         }
-        out.push_back(MaskedByte{static_cast<std::uint8_t>((hi << 4) | lo), false});
+        out.bytes[out.count++] = MaskedByte{static_cast<std::uint8_t>((hi << 4) | lo), false};
     }
-    if (out.empty()) {
+    if (out.count == 0) {
         return std::nullopt;
     }
     return out;

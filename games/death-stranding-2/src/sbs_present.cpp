@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Flat to 3D — Death Stranding 2 (`steam:3280350`) DXGI swapchain `Present` hook, `3840x1080`
-// `[0..1920)` / `[1920..3840)` Full-SBS viewport/backbuffer staging, and `VK_F8`/`VK_F9` hotkey
-// polling (#445, #446, SPEC M37, rulings 44, 64, 66, 71).
+// `[0..1920)` / `[1920..3840)` Full-SBS viewport geometry (logging only), and `VK_F8`/`VK_F9`
+// hotkey polling (#445, #446, SPEC M37, rulings 44, 64, 66, 71). With two views on, the game
+// draws the side-by-side frame itself and `Present` passes it through unchanged.
 //
 // DX12 Full-SBS composition & viewport/window design derived from:
 // - `AndrewGaspar/threshold` (`third_party/threshold-sbs/gpu.h`, `eyestate.h`, `window.h`,
@@ -114,6 +115,13 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_in
                 right_vp.viewport.TopLeftX,
                 right_vp.viewport.TopLeftX + right_vp.viewport.Width);
         }
+    }
+
+    // Two real views (#446): the game itself draws both eyes side by side in its own frame, so
+    // that frame is presented unchanged. Nothing here re-splits, copies or alternates it.
+    static std::atomic<bool> said_two_views{false};
+    if (TwoViewsActive() && !said_two_views.exchange(true, std::memory_order_relaxed)) {
+        Log("dxgi: two views active; presenting the game's side-by-side frame unchanged");
     }
 
     // Honor `vsync=0` in `flat3d-decima.ini` when stereo is active so swapchain submission never

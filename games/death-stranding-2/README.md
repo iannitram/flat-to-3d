@@ -28,9 +28,12 @@ the offline gate note lives in
    proxy logs a `ruling-52:` diagnostic line to `flat3d-ds2.log`, patches **zero** bytes, and lets
    `DS2.exe` play unmodified flat.
 3. **Crash-reporter & loader-lock isolation:** `DllMain` checks `GetModuleFileNameW(nullptr)` for
-   `DS2.exe` (ignoring crash-reporter child executables in the game directory) and defers
-   `<SystemDirectory>\version.dll` `LoadLibraryW` and hook setup until the first post-attach
-   `version.dll` export call outside the NT PEB loader lock.
+   `DS2.exe` (ignoring crash-reporter child executables in the game directory). Code hooks and
+   patches are written only in `DllMain` of a static load (`lpReserved != NULL`: `DS2.exe`
+   imports `version.dll`, so this runs before the exe's entry point and before any game thread
+   exists); a dynamic (late) load installs nothing. Log lines from `DllMain` go into a fixed buffer
+   and are written later. Loading `<SystemDirectory>\version.dll`, reading the ini and the DXGI
+   hooks wait for the first post-attach `version.dll` export call, outside the loader lock.
 
 ## Module Layout
 
@@ -43,6 +46,8 @@ the offline gate note lives in
 | `include/ds2sbs/stereo_camera.hpp` | Lateral `±0.5 * ipd_m` shift along `WorldTransform.Orientation.Col0` (camera right vector), asymmetric frustum convergence shear (`Left`/`Right` `+0x50`/`+0x54` and `CameraToProjected.m[2][0]`), per-eye `prev_world_to_projected[2]` history cache, and `F8`/`F9` state machine |
 | `src/proxy_version.cpp` | Loader-lock-safe 17-export `version.dll` forwarder, `DS2.exe` process filter, `flat3d-decima.ini` reader, and `flat3d-ds2.log` logger |
 | `src/camera_hook.cpp` | Pattern-scanned `StreamingManager` hook and `IStreamingSystem` (`+0x578`) RTTI listener tracking `DSCameraParameter` (`Around == 12`) and `CameraEntity` objects |
+| `include/ds2sbs/two_views.hpp` | Two-real-views site table (44 patterns, each `count == 1`, with checked old and new bytes), view-record layout, side-by-side rect split, and per-eye frustum offset |
+| `src/two_views.cpp` | Two real views in one frame (`#446`): finds and checks every site before writing anything, hooks the RenderSystem source-set consumer, and passes a two-record set with a per-eye camera in each half |
 | `src/sbs_present.cpp` | DXGI factory / `IDXGISwapChain::Present` wrapper, `3840x1080` `[0..1920)` / `[1920..3840)` Full-SBS viewport geometry, `vsync=0` override, and `VK_F8` / `VK_F9` polling |
 
 ## Cross-Compiling & Installing on Linux (`tools/build-win.sh --ds2`)
@@ -81,6 +86,7 @@ recipe's optional `decima-ipd-mm` (`40.0..=85.0`, default `64.0`), `decima-conve
 ipd_mm=64.0
 convergence_m=3.0
 stereo_mode=dual
+ds2_aa_off=1
 sbs_width=3840
 sbs_height=1080
 eye_width=1920
@@ -90,7 +96,42 @@ chromatic_aberration=0
 vsync=0
 ```
 
+`stereo_mode=dual` turns on two real views (`stereo_mode=flat` leaves the game alone);
+While two views are on, anti-aliasing and dynamic resolution are off: each frame the hook writes the
+RenderSystem's AA mode (`+0x90 = 0`), DRS switch (`+0x9c8 = 0`) and DRS scale (`+0x5d4 = 1.0`), and
+puts the user's values back when two views turn off. `ds2_aa_off=0` is overridden (the log says
+so): both eyes would share one temporal history until each gets its own.
+
+## Two Real Views (`#446`, ruling 78)
+
+With `stereo_mode=dual`, the game itself renders both eyes side by side in one frame: after 300
+single-view frames the DLL hands the RenderSystem a view set of two records, each with half of the
+screen rect and its own eye camera (moved `-IPD/2` / `+IPD/2` along the camera's right vector,
+off-axis frustum for `convergence_m`). Patches make view 1 get the same lighting, fog, grading and
+post-processing as view 0. `Present` passes the game's frame through unchanged.
+
+The hook and the 40 patches are written at process start (static load, before any game thread),
+whatever the ini says: the hook passes the game's view set through unchanged until the ini is read
+and whenever `stereo_mode` is not `dual` or F9 is flat, and every patch is neutral with one view
+(each only changes what happens when a view's index differs from the main-view index, and with one
+view both are 0; the hook map lists the comparison for each). The writes are one transaction: a
+failed write rolls back the earlier ones and the pages' original protection, and anything that
+could not be put back is logged by site name or page. Every site is in
+`include/ds2sbs/two_views.hpp` and in the hook map's "Two real views" section; if any one does not
+match exactly once in `.text` or its bytes differ, the DLL logs which, changes nothing, and the game
+runs flat (ruling 52).
+
+**Still owed:** the HUD. The game draws it once over the full side-by-side frame, so it spans both
+eyes; splitting it per eye is not done.
+
+**Live, 2026-12-15 (round-4 and round-5 builds):** installed at process start (44 sites, 40 patches), two
+views on with anti-aliasing and dynamic resolution off, both eyes rendered; `F9` switched to flat
+(the full single view on screen, the user's AA values back) and back to two views (after the
+300-frame warm-up), both working. If two views cannot be built for a frame, the hook does the same
+cleanup as `F9` to flat. Nothing is written unless every required site (two-view and
+StreamingManager) is found first, and stereo never activates unless every write succeeded.
+
 | Hotkey | Action (`flat3d-ds2.log` records every transition) |
 |---|---|
 | `F8` (`VK_F8`) | Cycles single-view `D2` (`#445`) camera verification shifts: `left (-0.5*IPD)` -> `flat (center)` -> `right (+0.5*IPD)` ([../../sessions/ds2-d2-shift.toml](../../sessions/ds2-d2-shift.toml)) |
-| `F9` (`VK_F9`) | Toggles between `stereo-sbs (3840x1080)` (`dual`) and `flat (center)` |
+| `F9` (`VK_F9`) | Toggles between `stereo-sbs (3840x1080)` (`dual`, two views) and `flat (center)` (the game's single view) |

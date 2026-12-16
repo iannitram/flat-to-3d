@@ -44,6 +44,11 @@ struct StereoParams {
     bool disable_motion_blur = true;
     bool disable_chromatic_aberration = true;
     bool disable_vsync = true;
+    /// `stereo_mode=dual`: the game draws two real views side by side in one frame (#446).
+    bool two_views = true;
+    /// `ds2_aa_off` (default 1). Two views always force anti-aliasing off and DRS off; a 0 here
+    /// is overridden and logged until each eye has its own temporal history.
+    bool aa_off = true;
 
     [[nodiscard]] constexpr float ipd_metres() const noexcept { return ipd_mm * 0.001f; }
 };

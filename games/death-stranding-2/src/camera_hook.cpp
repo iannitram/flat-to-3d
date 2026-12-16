@@ -35,7 +35,6 @@ constexpr const char* kSigStreamingManagerCtor =
 // self-contained 14-byte x64 absolute jump trampoline without external Detours libraries when
 // `gStreamingManager` is not yet constructed.
 constexpr std::size_t kCtorPrologueCopyBytes = 20;
-constexpr std::size_t kAbsJmpBytes = 14;
 
 constexpr const char* kSigStreamingManagerStore =
     "48 89 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 D2 41 B8 F8 0A 00 00 48 8B C8 48 8B D8 E8";
@@ -59,17 +58,6 @@ std::atomic<std::uint64_t> g_camera_updates{0};
 [[nodiscard]] bool InMainModule(const void* ptr) noexcept {
     const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
     return addr >= g_module_base && addr < g_module_end;
-}
-
-void WriteAbsJump64(std::uint8_t* dst, std::uintptr_t target) noexcept {
-    // FF 25 00 00 00 00 <u64 target>  (jmp qword ptr [rip+0])
-    dst[0] = 0xFF;
-    dst[1] = 0x25;
-    dst[2] = 0x00;
-    dst[3] = 0x00;
-    dst[4] = 0x00;
-    dst[5] = 0x00;
-    std::memcpy(dst + 6, &target, sizeof(target));
 }
 
 void TrackLoadedObject(decima::RTTIRefObject* object) {
@@ -218,42 +206,6 @@ void* StreamingManagerCtorHook(void* manager) {
     return result;
 }
 
-bool InstallPrologueTrampoline(std::uintptr_t target_fn,
-                               const std::uint8_t* expected_prefix,
-                               std::size_t copy_len,
-                               void* hook_fn,
-                               void** out_orig_fn) {
-    if (std::memcmp(reinterpret_cast<const void*>(target_fn), expected_prefix, copy_len) != 0) {
-        return false;
-    }
-    auto* tramp = static_cast<std::uint8_t*>(
-        VirtualAlloc(nullptr, copy_len + kAbsJmpBytes, MEM_COMMIT | MEM_RESERVE,
-                     PAGE_EXECUTE_READWRITE));
-    if (tramp == nullptr) {
-        return false;
-    }
-    std::memcpy(tramp, reinterpret_cast<const void*>(target_fn), copy_len);
-    WriteAbsJump64(tramp + copy_len, target_fn + copy_len);
-    FlushInstructionCache(GetCurrentProcess(), tramp, copy_len + kAbsJmpBytes);
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(target_fn), kAbsJmpBytes, PAGE_EXECUTE_READWRITE,
-                        &old_prot)) {
-        VirtualFree(tramp, 0, MEM_RELEASE);
-        return false;
-    }
-    WriteAbsJump64(reinterpret_cast<std::uint8_t*>(target_fn),
-                   reinterpret_cast<std::uintptr_t>(hook_fn));
-    for (std::size_t i = kAbsJmpBytes; i < copy_len; ++i) {
-        reinterpret_cast<std::uint8_t*>(target_fn)[i] = 0x90;  // NOP remaining instruction bytes
-    }
-    DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(target_fn), kAbsJmpBytes, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target_fn), copy_len);
-
-    *out_orig_fn = tramp;
-    return true;
-}
 
 }  // namespace
 
@@ -284,6 +236,7 @@ bool InstallDecimaCameraHooks() {
     const auto text_span = pattern::FindModuleTextSection(exe_mod, &g_module_end);
     if (!text_span.has_value()) {
         Log("ruling-52: could not locate PE .text section in DS2.exe; aborting to flat");
+        NoteTwoViewNoTextSection();
         return false;
     }
     g_module_base = text_span->module_base;
@@ -291,13 +244,15 @@ bool InstallDecimaCameraHooks() {
         static_cast<unsigned long long>(text_span->section_rva),
         static_cast<unsigned long long>(text_span->size));
 
-    // Ruling 52 uniqueness gate: verify `StreamingManager::StreamingManager` matches `count == 1`.
+    // Phase 1, nothing written yet: every site this DLL needs is found and checked first, the
+    // StreamingManager signatures and every two-view site. Any miss leaves DS2.exe unmodified.
     const pattern::UniqueMatch ctor_match =
         pattern::FindUniqueInSpan(*text_span, kSigStreamingManagerCtor);
     if (!ctor_match.ok()) {
         Log("ruling-52: StreamingManager ctor signature matched %zu time(s) (expected 1, status=%u); "
             "leaving DS2.exe unmodified flat",
             ctor_match.match_count, static_cast<unsigned>(ctor_match.status));
+        NoteTwoViewBlocked("StreamingManager ctor signature not unique");
         return false;
     }
     Log("ruling-52: StreamingManager::StreamingManager unique match (1) at DS2.exe+0x%llX",
@@ -310,12 +265,14 @@ bool InstallDecimaCameraHooks() {
         Log("ruling-52: gStreamingManager store signature matched %zu time(s) (expected 1, status=%u); "
             "leaving DS2.exe unmodified flat",
             store_match.match_count, static_cast<unsigned>(store_match.status));
+        NoteTwoViewBlocked("gStreamingManager store signature not unique");
         return false;
     }
     const std::uintptr_t singleton_slot = pattern::ResolveRipRelative(store_match.address, 3, 7);
     if (!InMainModule(reinterpret_cast<const void*>(singleton_slot))) {
         Log("ruling-52: resolved gStreamingManager slot %p lies outside DS2.exe image; aborting to flat",
             reinterpret_cast<const void*>(singleton_slot));
+        NoteTwoViewBlocked("gStreamingManager slot outside DS2.exe");
         return false;
     }
     Log("ruling-52: gStreamingManager store unique match (1) at DS2.exe+0x%llX -> slot DS2.exe+0x%llX",
@@ -323,25 +280,68 @@ bool InstallDecimaCameraHooks() {
         static_cast<unsigned long long>(singleton_slot - g_module_base));
 
     void* existing_manager = *reinterpret_cast<void* const*>(singleton_slot);
-    if (existing_manager != nullptr) {
-        Log("streaming: gStreamingManager already constructed (%p); registering directly",
-            existing_manager);
-        return RegisterStreamingListener(existing_manager, "existing gStreamingManager");
-    }
-
     static constexpr std::uint8_t kExpectedPrologue[kCtorPrologueCopyBytes] = {
         0x48, 0x89, 0x5C, 0x24, 0x08,  // mov [rsp+08h], rbx
         0x48, 0x89, 0x6C, 0x24, 0x10,  // mov [rsp+10h], rbp
         0x48, 0x89, 0x74, 0x24, 0x18,  // mov [rsp+18h], rsi
         0x48, 0x89, 0x7C, 0x24, 0x20,  // mov [rsp+20h], rdi
     };
-    if (!InstallPrologueTrampoline(ctor_match.address, kExpectedPrologue, kCtorPrologueCopyBytes,
-                                   reinterpret_cast<void*>(&StreamingManagerCtorHook),
-                                   reinterpret_cast<void**>(&g_orig_streaming_ctor))) {
-        Log("streaming: failed to install StreamingManager ctor trampoline; aborting to flat");
+    if (existing_manager == nullptr &&
+        std::memcmp(reinterpret_cast<const void*>(ctor_match.address), kExpectedPrologue,
+                    kCtorPrologueCopyBytes) != 0) {
+        Log("ruling-52: StreamingManager ctor prologue bytes differ; leaving DS2.exe unmodified flat");
+        NoteTwoViewBlocked("StreamingManager ctor prologue bytes differ");
         return false;
     }
-    Log("streaming: installed StreamingManager ctor hook cleanly");
+
+    // Two real views (#446): every site found, checked and resolved; trampoline built, not yet
+    // published; nothing written.
+    if (!PrepareTwoViewRoute(*text_span, g_module_end)) {
+        Log("two-views: a required site is missing; leaving DS2.exe unmodified flat (details follow "
+            "on the first version.dll call)");
+        return false;
+    }
+
+    // Phase 2: one transaction for every code write (the ctor hook jump, the 40 patches, the
+    // source-set hook jump). Trampolines are published before their jumps are written.
+    patch::CodeWrite extra{};
+    std::size_t extra_count = 0;
+    std::uint8_t* ctor_tramp = nullptr;
+    static std::uint8_t ctor_jump[kCtorPrologueCopyBytes]{};
+    if (existing_manager == nullptr) {
+        ctor_tramp = BuildTrampoline(ctor_match.address, kCtorPrologueCopyBytes);
+        if (ctor_tramp == nullptr ||
+            !MakeHookJump(reinterpret_cast<void*>(&StreamingManagerCtorHook), kCtorPrologueCopyBytes,
+                          ctor_jump)) {
+            Log("streaming: could not build the StreamingManager ctor trampoline; leaving DS2.exe "
+                "unmodified flat");
+            NoteTwoViewBlocked("StreamingManager ctor trampoline could not be built");
+            if (ctor_tramp != nullptr) VirtualFree(ctor_tramp, 0, MEM_RELEASE);
+            return false;
+        }
+        g_orig_streaming_ctor = reinterpret_cast<StreamingManagerCtorFn>(ctor_tramp);
+        MemoryBarrier();
+        extra = patch::CodeWrite{"StreamingManagerCtor",
+                                 reinterpret_cast<std::uint8_t*>(ctor_match.address), ctor_jump,
+                                 kExpectedPrologue, kCtorPrologueCopyBytes};
+        extra_count = 1;
+    }
+    const CommitOutcome outcome = CommitTwoViewRoute(&extra, extra_count);
+    if (outcome != CommitOutcome::Installed) {
+        if (ctor_tramp != nullptr && outcome == CommitOutcome::FailedNothingLeft) {
+            g_orig_streaming_ctor = nullptr;
+            VirtualFree(ctor_tramp, 0, MEM_RELEASE);
+        }
+        Log("streaming: process-start writes failed; see the two-views lines");
+        return false;
+    }
+    if (existing_manager != nullptr) {
+        Log("streaming: gStreamingManager already constructed (%p); registering directly",
+            existing_manager);
+        RegisterStreamingListener(existing_manager, "existing gStreamingManager");
+    } else {
+        Log("streaming: installed StreamingManager ctor hook cleanly");
+    }
     return true;
 }
 
