@@ -36,6 +36,16 @@ SRWLOCK g_log_lock = SRWLOCK_INIT;
 std::once_flag g_real_once;
 HMODULE g_real = nullptr;
 std::uintptr_t g_base = 0;
+DWORD g_main_tid = 0;
+std::uintptr_t g_engine = 0;
+std::uintptr_t g_orig_vtable = 0;
+std::atomic<bool> g_init_done{false};
+DWORD g_start_tick = 0;
+DWORD g_delay_ms = 20000;
+std::atomic<int> g_trigger_slot{-1};
+constexpr int kMaxSlots = 1024;
+std::atomic<std::uint32_t> g_main_counts[kMaxSlots];
+std::atomic<std::uint32_t> g_other_counts[kMaxSlots];
 
 void Log(const char* fmt, ...) {
     if (!g_game.load(std::memory_order_acquire)) return;
@@ -100,15 +110,96 @@ bool CallInitHmd(std::uintptr_t engine, bool* result) {
     }
 }
 
+void DoInitHmd(std::uintptr_t engine) {
+    // The game never calls InitializeHMDDevice and blanks FCommandLine after startup (CmdLine[0] = 0), so
+    // Param("emulatestereo") fails. Put " -emulatestereo" in the buffer for this one call, then restore it.
+    auto* cmd = reinterpret_cast<wchar_t*>(g_base + 0xAF1A700);
+    static constexpr wchar_t kArg[] = L" -emulatestereo";
+    wchar_t saved[sizeof(kArg) / sizeof(wchar_t)];
+    std::memcpy(saved, cmd, sizeof(saved));
+    std::memcpy(cmd, kArg, sizeof(kArg));
+    bool r = false;
+    LogGates("before");
+    const bool ok = CallInitHmd(engine, &r);
+    LogGates("after");
+    std::memcpy(cmd, saved, sizeof(saved));
+    const std::uintptr_t d = LoadPtr(engine + kStereoDeviceOffset);
+    Log("probe: called InitializeHMDDevice ok=%d returned=%d device=%p vtable_rva=0x%llx (fake=0x%llx)", ok ? 1 : 0, r ? 1 : 0,
+        reinterpret_cast<void*>(d), static_cast<unsigned long long>(d ? LoadPtr(d) - g_base : 0),
+        static_cast<unsigned long long>(kFakeDeviceVtableRva));
+}
+
+// Called by the per-slot stubs, with every volatile argument register saved around it.
+extern "C" void OnEngineCall(std::uint32_t slot) {
+    if (slot >= kMaxSlots) return;
+    if (GetCurrentThreadId() != g_main_tid) { g_other_counts[slot].fetch_add(1, std::memory_order_relaxed); return; }
+    const std::uint32_t n = g_main_counts[slot].fetch_add(1, std::memory_order_relaxed) + 1;
+    // Early in loading the device crashes a background worker; wait until the title screen (g_delay_ms after start).
+    if (n >= 30 && GetTickCount() - g_start_tick >= g_delay_ms && !g_init_done.exchange(true)) {
+        g_trigger_slot.store(static_cast<int>(slot));
+        Log("probe: slot %u: main-thread call after the delay (tid %lu); calling InitializeHMDDevice here", slot, g_main_tid);
+        DoInitHmd(g_engine);
+        *reinterpret_cast<std::uintptr_t*>(g_engine) = g_orig_vtable;  // put the game's vtable back
+        Log("probe: original vtable restored");
+    }
+}
+
+// Builds a copy of the engine vtable whose every slot goes through a stub that calls OnEngineCall(slot) and then
+// jumps to the original function. Returns the slot count, 0 on failure.
+int SwapEngineVtable(std::uintptr_t engine) {
+    const std::uintptr_t vt = LoadPtr(engine);
+    const std::uintptr_t lo = g_base + 0x1000, hi = g_base + 0x899C000;
+    int n = 0;
+    while (n < kMaxSlots && Readable(vt + n * 8, 8)) {
+        const std::uintptr_t f = LoadPtr(vt + n * 8);
+        if (f < lo || f >= hi) break;
+        ++n;
+    }
+    if (n < 64) { Log("probe: engine vtable has only %d code slots; not swapping", n); return 0; }
+    constexpr std::size_t kStub = 0x80;
+    auto* mem = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, n * kStub + (n + 1) * 8, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!mem) return 0;
+    auto* table = reinterpret_cast<std::uintptr_t*>(mem + n * kStub);  // table[0] = RTTI locator, table[1..n] = stubs
+    table[0] = LoadPtr(vt - 8);
+    static const std::uint8_t kPre[] = {
+        0x51, 0x52, 0x41, 0x50, 0x41, 0x51,  // push rcx, rdx, r8, r9
+        0x48, 0x83, 0xEC, 0x68,              // sub rsp, 0x68
+        0x0F, 0x11, 0x44, 0x24, 0x20, 0x0F, 0x11, 0x4C, 0x24, 0x30, 0x0F, 0x11, 0x54, 0x24, 0x40, 0x0F, 0x11, 0x5C, 0x24, 0x50};
+    static const std::uint8_t kPost[] = {
+        0x0F, 0x10, 0x44, 0x24, 0x20, 0x0F, 0x10, 0x4C, 0x24, 0x30, 0x0F, 0x10, 0x54, 0x24, 0x40, 0x0F, 0x10, 0x5C, 0x24, 0x50,
+        0x48, 0x83, 0xC4, 0x68,              // add rsp, 0x68
+        0x41, 0x59, 0x41, 0x58, 0x5A, 0x59};  // pop r9, r8, rdx, rcx
+    for (int i = 0; i < n; ++i) {
+        std::uint8_t* p = mem + i * kStub;
+        std::uint8_t* const data = mem + i * kStub + kStub - 16;  // [fn][orig]
+        const std::uintptr_t fn = reinterpret_cast<std::uintptr_t>(&OnEngineCall);
+        const std::uintptr_t orig = LoadPtr(vt + i * 8);
+        std::memcpy(data, &fn, 8);
+        std::memcpy(data + 8, &orig, 8);
+        std::memcpy(p, kPre, sizeof(kPre)); p += sizeof(kPre);
+        *p++ = 0xB9; const std::uint32_t slot = static_cast<std::uint32_t>(i); std::memcpy(p, &slot, 4); p += 4;  // mov ecx, slot
+        *p++ = 0xFF; *p++ = 0x15; std::int32_t d = static_cast<std::int32_t>(data - (p + 4)); std::memcpy(p, &d, 4); p += 4;  // call [fn]
+        std::memcpy(p, kPost, sizeof(kPost)); p += sizeof(kPost);
+        *p++ = 0xFF; *p++ = 0x25; d = static_cast<std::int32_t>((data + 8) - (p + 4)); std::memcpy(p, &d, 4); p += 4;  // jmp [orig]
+        table[i + 1] = reinterpret_cast<std::uintptr_t>(mem + i * kStub);
+    }
+    FlushInstructionCache(GetCurrentProcess(), mem, n * kStub);
+    g_engine = engine;
+    g_orig_vtable = vt;
+    *reinterpret_cast<std::uintptr_t*>(engine) = reinterpret_cast<std::uintptr_t>(table + 1);
+    return n;
+}
+
 DWORD WINAPI Worker(LPVOID) {
     g_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     const bool init = GetFileAttributesW((g_dir + L"mafia_init_hmd.flag").c_str()) != INVALID_FILE_ATTRIBUTES;
     DWORD delay_ms = 20000;
     if (FILE* f = _wfopen((g_dir + L"mafia_init_hmd.flag").c_str(), L"rb")) {
         char buf[32]{};
-        if (std::fgets(buf, sizeof(buf), f) != nullptr && std::atoi(buf) > 0) delay_ms = static_cast<DWORD>(std::atoi(buf));
+        if (std::fgets(buf, sizeof(buf), f) != nullptr && std::atoi(buf) > 1000) delay_ms = static_cast<DWORD>(std::atoi(buf));
         std::fclose(f);
     }
+    g_delay_ms = delay_ms;
     Log("probe: base=%p init_hmd=%d delay_ms=%lu cmdline=%ls", reinterpret_cast<void*>(g_base), init ? 1 : 0, delay_ms, GetCommandLineW());
     std::uintptr_t engine = 0;
     const DWORD t0 = GetTickCount();
@@ -121,6 +212,11 @@ DWORD WINAPI Worker(LPVOID) {
     Log("probe: GEngine=%p after %lu ms, device=%p", reinterpret_cast<void*>(engine), GetTickCount() - t0,
         reinterpret_cast<void*>(LoadPtr(engine + kStereoDeviceOffset)));
     bool called = false;
+    if (init) {
+        const int n = SwapEngineVtable(engine);
+        Log("probe: engine vtable swapped (%d slots); main tid %lu", n, g_main_tid);
+        called = true;  // the game-thread hook makes the call
+    }
     for (int s = 0; s < 600; ++s) {
         const std::uintptr_t dev = LoadPtr(engine + kStereoDeviceOffset);
         if (init && !called && GetTickCount() - t0 >= delay_ms) {
@@ -131,20 +227,13 @@ DWORD WINAPI Worker(LPVOID) {
                        std::memcmp(reinterpret_cast<const void*>(g_base + kInitHmdRva), kInitHmdPrologue, sizeof(kInitHmdPrologue)) != 0) {
                 Log("probe: InitializeHMDDevice prologue does not match this build; not calling it");
             } else {
-                bool r = false;
-                // The game blanks FCommandLine after startup (CmdLine[0] = 0), so Param("emulatestereo") fails.
-                // Put the leading space back for this one call, then restore the blank.
-                auto* cmd = reinterpret_cast<wchar_t*>(g_base + 0xAF1A700);
-                const wchar_t saved = cmd[0];
-                if (saved == 0 && cmd[1] == L'-') cmd[0] = L' ';
-                LogGates("before");
-                const bool ok = CallInitHmd(engine, &r);
-                LogGates("after");
-                cmd[0] = saved;
-                const std::uintptr_t d = LoadPtr(engine + kStereoDeviceOffset);
-                Log("probe: called InitializeHMDDevice ok=%d returned=%d device=%p vtable_rva=0x%llx (fake=0x%llx)", ok ? 1 : 0, r ? 1 : 0,
-                    reinterpret_cast<void*>(d), static_cast<unsigned long long>(d ? LoadPtr(d) - g_base : 0),
-                    static_cast<unsigned long long>(kFakeDeviceVtableRva));
+                Log("probe: worker-thread call is off; the game-thread hook makes the call");
+            }
+        }
+        if (s == 20) {
+            for (int i = 0; i < kMaxSlots; ++i) {
+                const std::uint32_t m = g_main_counts[i].load(), o = g_other_counts[i].load();
+                if (m || o) Log("probe: slot %d main=%u other=%u", i, m, o);
             }
         }
         static std::uintptr_t last = 1;
@@ -182,6 +271,8 @@ void Attach() {
     if (_wcsicmp(name, L"MafiaTheOldCountry.exe") != 0 || sep == nullptr) return;
     g_dir.assign(exe, static_cast<std::size_t>(sep + 1 - exe));
     g_game.store(true, std::memory_order_release);
+    g_main_tid = GetCurrentThreadId();
+    g_start_tick = GetTickCount();
     DeleteFileW((g_dir + L"flat3d-mafia.log").c_str());
     Log("flat3d-mafia probe: attached (#500)");
     if (HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr)) CloseHandle(t);
