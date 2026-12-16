@@ -35,6 +35,10 @@ inline constexpr std::size_t kEngineStereoControllerOffset = 0xfb0;
 inline constexpr std::size_t kControllerSharedCountOffset = 0x8;
 inline constexpr std::size_t kControllerWeakCountOffset = 0xc;
 
+// ULocalPlayer::GetProjectionData entry (game thread, every frame, before slot 11). The proxy
+// hooks it there; its first 18 bytes are checked before the hook is written.
+inline constexpr std::uint32_t kGetProjectionDataRva = 0x3a38480;
+
 // Return address of the CalculateStereoViewOffset call in ULocalPlayer::GetProjectionData
 // (`call rbx`, bytes FF D3 just before it). There, the FRotator* argument points at
 // FMinimalViewInfo.Rotation and the float at +0x18 is FMinimalViewInfo.FOV (inferred).

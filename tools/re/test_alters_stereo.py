@@ -152,13 +152,21 @@ class AltersStereoTests(unittest.TestCase):
         facts = (ALTERS_DIR / "include" / "alters" / "build_facts.hpp").read_text(encoding="utf-8")
         doc = HOOKS_DOC.read_text(encoding="utf-8").lower()
         for name in ("kTimeDateStamp", "kSizeOfImage", "kCheckSum", "kGEngineRva",
-                     "kGetProjectionDataRetRva", "kFakeStereoVtableRva"):
+                     "kGetProjectionDataRetRva", "kFakeStereoVtableRva", "kGetProjectionDataRva"):
             m = re.search(rf"{name} = (0x[0-9a-fA-F]+);", facts)
             self.assertIsNotNone(m, name)
             self.assertIn(f"`0x{int(m.group(1), 16):x}`", doc.replace("0x0a40f00e", "0xa40f00e"), name)
         for name, off in (("kEngineStereoDeviceOffset", 0xFA8), ("kEngineStereoControllerOffset", 0xFB0),
                           ("kControllerSharedCountOffset", 0x8), ("kControllerWeakCountOffset", 0xC)):
             self.assertRegex(facts, rf"{name} = 0x{off:x};")
+
+    def test_get_projection_data_entry_bytes_match_hook_map(self) -> None:
+        src = (ALTERS_DIR / "src" / "stereo_device.cpp").read_text(encoding="utf-8")
+        m = re.search(r"kGetProjectionDataEntry\[\] = \{([^}]*)\}", src)
+        self.assertIsNotNone(m)
+        entry = " ".join(f"{int(x, 16):02X}" for x in re.findall(r"0x[0-9A-Fa-f]{2}", m.group(1)))
+        self.assertEqual(entry, "40 55 56 57 41 54 41 56 41 57 48 8D AC 24 18 F4 FF FF")
+        self.assertIn(entry, HOOKS_DOC.read_text(encoding="utf-8"))
 
     def test_no_absolute_image_addresses(self) -> None:
         for path in [*(ALTERS_DIR / "include").rglob("*.hpp"), *(ALTERS_DIR / "src").rglob("*.cpp")]:

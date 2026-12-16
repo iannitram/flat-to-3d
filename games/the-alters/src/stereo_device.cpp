@@ -2,13 +2,16 @@
 // Flat to 3D — The Alters (`steam:1601570`) stereo device patch (#490).
 //
 // With `-emulatestereo`, Unreal Engine 5 creates FFakeStereoRenderingDevice and renders two real
-// views per frame side by side (no alternate-eye rendering, ruling 78). This file waits for that
-// device behind GEngine, takes a shared reference on it so it cannot be freed under us, copies
-// its IStereoRendering vtable into our memory, replaces slot 11 (CalculateStereoViewOffset) and
-// slot 12 (GetStereoProjectionMatrix) with ours, and points the object's vtable pointer at the
-// copy. Our vtable stays installed; F9 (bypass) makes our slots forward to the originals.
-// The exe must be this exact build (PE header fields, vtable RVA, slot prologues, call site);
-// otherwise it logs why and changes nothing.
+// views per frame side by side (no alternate-eye rendering, ruling 78).
+//
+// The worker thread checks that the exe is this exact build and installs an entry hook on
+// ULocalPlayer::GetProjectionData. Everything that touches the device happens inside that hook,
+// on the game thread, which is the thread that creates and replaces the device: read the
+// TSharedPtr pair at GEngine+0xfa8, take one shared reference, check the vtable, and point the
+// object at our vtable copy, in which slot 11 (CalculateStereoViewOffset) and slot 12
+// (GetStereoProjectionMatrix) are ours. Our vtable stays installed; F9 (bypass) makes our slots
+// forward to the originals. The worker afterwards only polls hotkeys and logs; it never
+// dereferences the device or its controller. Any mismatch logs why and changes nothing.
 
 #include <windows.h>
 
@@ -33,7 +36,7 @@ using CalcOffsetFn = void (*)(void* self, int view_index, double* view_rotation,
                               float world_to_meters, double* view_location);
 using GetProjFn = double* (*)(void* self, double* out_matrix, int view_index);
 
-constexpr DWORD kWaitTimeoutMs = 10U * 60U * 1000U;
+constexpr ULONGLONG kWaitLogUntilMs = 2U * 60U * 1000U;
 constexpr DWORD kPollMs = 50;
 constexpr DWORD kProgressEveryMs = 10U * 1000U;
 constexpr std::uint64_t kDetailedCalls = 8;
@@ -47,18 +50,12 @@ struct Range {
     }
 };
 
-struct DevicePair {
-    void* object = nullptr;
-    void* controller = nullptr;
-};
-
 std::uintptr_t g_base = 0;
 Range g_image;
 Range g_text;
 Range g_data;
 
 Config g_config;
-void* g_device = nullptr;  // the object our vtable is installed on (worker thread only)
 std::uintptr_t g_vtable_block[1 + f::kMaxVtableSlots]{};
 bool g_vtable_built = false;
 CalcOffsetFn g_orig_calc = nullptr;
@@ -79,15 +76,6 @@ std::atomic<std::uint64_t> g_fov_captures{0};
 std::atomic<std::uint64_t> g_proj_calls{0};
 std::atomic<std::uint64_t> g_proj_game_fov{0};
 std::atomic<std::uint64_t> g_bypassed_pairs{0};
-
-bool Readable(const void* p, std::size_t n) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
-    const auto region_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return reinterpret_cast<std::uintptr_t>(p) + n <= region_end;
-}
 
 // Reads the PE header and refuses any exe that is not the exact build the RVAs belong to.
 bool CheckExeBuild() {
@@ -152,28 +140,12 @@ void* LoadPtr(std::uintptr_t addr) {
     return *reinterpret_cast<void* volatile*>(addr);
 }
 
-// Reads the TSharedPtr {object, controller} at GEngine+0xfa8. The two qwords are read twice and
-// accepted only when both reads agree, so a pair torn by a concurrent assignment is rejected.
-DevicePair ReadDevicePair() {
-    void* engine = LoadPtr(g_base + f::kGEngineRva);
-    if (engine == nullptr) return {};
-    const auto slot = reinterpret_cast<std::uintptr_t>(engine) + f::kEngineStereoDeviceOffset;
-    if (!Readable(reinterpret_cast<void*>(slot), 2 * sizeof(void*))) return {};
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        const DevicePair a{LoadPtr(slot), LoadPtr(slot + sizeof(void*))};
-        const DevicePair b{LoadPtr(slot), LoadPtr(slot + sizeof(void*))};
-        if (a.object == b.object && a.controller == b.controller) return a;
-    }
-    return {};
-}
-
 // Adds one shared reference to the device's controller (FReferenceControllerBase +0x8), only
-// while the count is above zero. The reference is never released: the device then outlives any
-// reset of GEngine's pointer, and at process exit it simply leaks, which is harmless.
+// while the count is above zero. Called on the game thread inside our GetProjectionData hook:
+// that is the thread that creates and replaces the device (UEngine::InitializeHMDDevice), so
+// the pair cannot be released under us here. The reference is never released: the device then
+// outlives any later reset of GEngine's pointer, and at process exit it simply leaks.
 bool TakeSharedReference(void* controller) {
-    if (controller == nullptr || !Readable(controller, f::kControllerWeakCountOffset + 4)) {
-        return false;
-    }
     auto* count = reinterpret_cast<volatile LONG*>(static_cast<char*>(controller) +
                                                    f::kControllerSharedCountOffset);
     for (;;) {
@@ -333,58 +305,144 @@ bool CheckVtableAndBuildCopy(const std::uintptr_t* vtable) {
     return true;
 }
 
+using GetProjectionDataFn = std::uint64_t (*)(void* self, void* viewport, void* projection_data,
+                                              std::uint64_t stereo_view_index);
+
+// Entry of ULocalPlayer::GetProjectionData in this build. The first 18 bytes are six pushes and
+// one `lea rbp, [rsp-0xbe8]`: no RIP-relative operand, no branch, so they run unchanged from the
+// trampoline. They end on an instruction boundary (2+1+1+2+2+2+8), which the 14-byte jump needs.
+constexpr std::uint8_t kGetProjectionDataEntry[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x54,
+                                                    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
+                                                    0xAC, 0x24, 0x18, 0xF4, 0xFF, 0xFF};
+constexpr std::size_t kStolenBytes = sizeof(kGetProjectionDataEntry);
+constexpr std::size_t kAbsJumpBytes = 14;  // FF 25 00000000 <8-byte target>
+
+GetProjectionDataFn g_gpd_trampoline = nullptr;
+std::atomic<void*> g_patched_device{nullptr};  // written on the game thread only
+void* g_refused_device = nullptr;              // game thread only
+void* g_retry_logged = nullptr;                // game thread only
+
+void WriteAbsJump(std::uint8_t* at, const void* target) {
+    at[0] = 0xFF;
+    at[1] = 0x25;
+    std::memset(at + 2, 0, 4);
+    const auto t = reinterpret_cast<std::uint64_t>(target);
+    std::memcpy(at + 6, &t, sizeof(t));
+}
+
 enum class PatchResult { kInstalled, kRetry, kRefused };
 
-// Validates the pair, takes a shared reference, re-reads the pair, and installs our vtable.
-PatchResult PatchDevice(const DevicePair& pair) {
-    if (pair.object == nullptr) return PatchResult::kRetry;
-    if (pair.controller == nullptr) {
-        Log("patch: device %p has no reference controller; changing nothing", pair.object);
+// Game thread only. Takes over the device GEngine currently holds.
+PatchResult PatchDeviceOnGameThread(void* engine) {
+    auto* slot = static_cast<char*>(engine) + f::kEngineStereoDeviceOffset;
+    void* object = *reinterpret_cast<void**>(slot);
+    void* controller = *reinterpret_cast<void**>(slot + sizeof(void*));
+    if (controller == nullptr) {
+        Log("patch: device %p has no reference controller; changing nothing", object);
         return PatchResult::kRefused;
     }
-    if (!Readable(pair.object, f::kFakeDeviceHeightOffset + 4)) {
-        Log("patch: device %p is not readable; changing nothing", pair.object);
-        return PatchResult::kRefused;
-    }
-    const auto* vtable = *static_cast<std::uintptr_t* const*>(pair.object);
-    if (reinterpret_cast<const void*>(vtable) == static_cast<const void*>(&g_vtable_block[1])) {
-        g_device = pair.object;  // already ours
-        return PatchResult::kInstalled;
+    const auto* vtable = *static_cast<std::uintptr_t* const*>(object);
+    if (static_cast<const void*>(vtable) == static_cast<const void*>(&g_vtable_block[1])) {
+        return PatchResult::kInstalled;  // already ours
     }
     if (!CheckVtableAndBuildCopy(vtable)) return PatchResult::kRefused;
-
-    if (!TakeSharedReference(pair.controller)) {
-        Log("patch: could not take a reference on controller %p; changing nothing",
-            pair.controller);
-        return PatchResult::kRetry;
-    }
-    const DevicePair again = ReadDevicePair();
-    if (again.object != pair.object || again.controller != pair.controller) {
-        // Our reference keeps the old object alive (leaked); the caller retries with the new one.
-        Log("patch: device pointer changed while taking the reference; retrying");
+    if (!TakeSharedReference(controller)) {
+        if (g_retry_logged != object) {
+            g_retry_logged = object;
+            Log("patch: shared count of controller %p is not above zero; retrying next frame",
+                controller);
+        }
         return PatchResult::kRetry;
     }
 
     int width = 0, height = 0;
     float fov = 0.0f;
-    std::memcpy(&fov, static_cast<const char*>(pair.object) + f::kFakeDeviceFovOffset, 4);
-    std::memcpy(&width, static_cast<const char*>(pair.object) + f::kFakeDeviceWidthOffset, 4);
-    std::memcpy(&height, static_cast<const char*>(pair.object) + f::kFakeDeviceHeightOffset, 4);
-    Log("patch: device=%p controller=%p (reference taken) fov=%.2f width=%d height=%d",
-        pair.object, pair.controller, static_cast<double>(fov), width, height);
-
-    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(pair.object),
+    std::memcpy(&fov, static_cast<const char*>(object) + f::kFakeDeviceFovOffset, 4);
+    std::memcpy(&width, static_cast<const char*>(object) + f::kFakeDeviceWidthOffset, 4);
+    std::memcpy(&height, static_cast<const char*>(object) + f::kFakeDeviceHeightOffset, 4);
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(object),
                                static_cast<void*>(&g_vtable_block[1]));
-    g_device = pair.object;
-    Log("patch: installed our vtable copy at %p (F9 bypass, F8 swap eyes)",
-        static_cast<void*>(&g_vtable_block[1]));
+    Log("patch: on the game thread (tid %lu, in GetProjectionData): device=%p controller=%p "
+        "(reference taken) fov=%.2f width=%d height=%d; our vtable copy at %p",
+        static_cast<unsigned long>(GetCurrentThreadId()), object, controller,
+        static_cast<double>(fov), width, height, static_cast<void*>(&g_vtable_block[1]));
     return PatchResult::kInstalled;
 }
 
-// Hotkeys, and re-patching if the engine recreates its stereo device.
-void MonitorLoop() {
+// Our GetProjectionData: runs on the game thread every frame, before slot 11 is called.
+std::uint64_t HookGetProjectionData(void* self, void* viewport, void* projection_data,
+                                    std::uint64_t stereo_view_index) {
+    void* engine = LoadPtr(g_base + f::kGEngineRva);
+    if (engine != nullptr) {
+        void* object =
+            *reinterpret_cast<void**>(static_cast<char*>(engine) + f::kEngineStereoDeviceOffset);
+        void* patched = g_patched_device.load(std::memory_order_relaxed);
+        if (object != nullptr && object != patched && object != g_refused_device) {
+            if (patched != nullptr) {
+                Log("patch: GEngine's stereo device changed from %p to %p", patched, object);
+            }
+            const PatchResult r = PatchDeviceOnGameThread(engine);
+            if (r == PatchResult::kInstalled) {
+                g_patched_device.store(object, std::memory_order_relaxed);
+            } else if (r == PatchResult::kRefused) {
+                g_refused_device = object;
+            }
+        }
+    }
+    return g_gpd_trampoline(self, viewport, projection_data, stereo_view_index);
+}
+
+// Worker thread, right after the exact-build check (normally long before GEngine exists, while
+// the game thread is still in startup, so it cannot be inside this prologue).
+bool InstallGetProjectionDataHook() {
+    auto* entry = reinterpret_cast<std::uint8_t*>(g_base + f::kGetProjectionDataRva);
+    if (!g_text.Contains(reinterpret_cast<std::uintptr_t>(entry), kStolenBytes) ||
+        std::memcmp(entry, kGetProjectionDataEntry, kStolenBytes) != 0) {
+        Log("hook: GetProjectionData entry bytes do not match this build; changing nothing");
+        return false;
+    }
+    auto* tramp = static_cast<std::uint8_t*>(VirtualAlloc(
+        nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (tramp == nullptr) {
+        Log("hook: VirtualAlloc for the trampoline failed (%lu); changing nothing", GetLastError());
+        return false;
+    }
+    std::memcpy(tramp, entry, kStolenBytes);
+    WriteAbsJump(tramp + kStolenBytes, entry + kStolenBytes);
+    FlushInstructionCache(GetCurrentProcess(), tramp, kStolenBytes + kAbsJumpBytes);
+    g_gpd_trampoline = reinterpret_cast<GetProjectionDataFn>(tramp);
+
+    std::uint8_t patch[kStolenBytes];
+    WriteAbsJump(patch, reinterpret_cast<const void*>(&HookGetProjectionData));
+    std::memset(patch + kAbsJumpBytes, 0xCC, kStolenBytes - kAbsJumpBytes);
+
+    const void* engine = LoadPtr(g_base + f::kGEngineRva);
+    DWORD old_protect = 0;
+    if (!VirtualProtect(entry, kStolenBytes, PAGE_EXECUTE_READWRITE, &old_protect)) {
+        Log("hook: VirtualProtect failed (%lu); changing nothing", GetLastError());
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        g_gpd_trampoline = nullptr;
+        return false;
+    }
+    std::memcpy(entry, patch, kStolenBytes);
+    DWORD ignored = 0;
+    VirtualProtect(entry, kStolenBytes, old_protect, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), entry, kStolenBytes);
+    Log("hook: GetProjectionData RVA 0x%x -> %p, trampoline %p (18 bytes + jump back to RVA 0x%x); "
+        "GEngine was %s at install",
+        static_cast<unsigned>(f::kGetProjectionDataRva),
+        reinterpret_cast<const void*>(&HookGetProjectionData), static_cast<void*>(tramp),
+        static_cast<unsigned>(f::kGetProjectionDataRva + kStolenBytes),
+        engine == nullptr ? "null (game not started)" : "already set");
+    return true;
+}
+
+// Worker thread: hotkeys and logging only. It never touches the device or its controller.
+void HotkeyLoop() {
     bool f8_down = false, f9_down = false;
-    void* refused = nullptr;
+    bool patched_logged = false;
+    const ULONGLONG start = GetTickCount64();
+    ULONGLONG next_progress = start + kProgressEveryMs;
     for (;;) {
         Sleep(kPollMs);
         const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
@@ -403,11 +461,20 @@ void MonitorLoop() {
         f8_down = f8;
         f9_down = f9;
 
-        const DevicePair pair = ReadDevicePair();
-        if (pair.object != nullptr && pair.object != g_device && pair.object != refused) {
-            Log("monitor: GEngine's stereo device changed from %p to %p; patching the new one",
-                g_device, pair.object);
-            if (PatchDevice(pair) == PatchResult::kRefused) refused = pair.object;
+        if (!patched_logged) {
+            const ULONGLONG now = GetTickCount64();
+            if (g_patched_device.load() != nullptr) {
+                patched_logged = true;
+                Log("worker: device patched %llu ms after the hook was installed",
+                    static_cast<unsigned long long>(now - start));
+            } else if (now >= next_progress) {
+                Log("worker: no patched device after %llu s (GEngine=%p). The game must be "
+                    "launched with -emulatestereo.",
+                    static_cast<unsigned long long>((now - start) / 1000ULL),
+                    LoadPtr(g_base + f::kGEngineRva));
+                next_progress += (now - start < kWaitLogUntilMs) ? kProgressEveryMs
+                                                                 : 6U * kProgressEveryMs;
+            }
         }
     }
 }
@@ -429,43 +496,8 @@ void RunStereoWorker(const Config& config) {
         return;
     }
     if (!CheckExeBuild()) return;
-
-    Log("worker: waiting for GEngine (RVA 0x%x) and its stereo device (+0x%zx/+0x%zx)",
-        static_cast<unsigned>(f::kGEngineRva), f::kEngineStereoDeviceOffset,
-        f::kEngineStereoControllerOffset);
-    const ULONGLONG start = GetTickCount64();
-    ULONGLONG next_progress = start + kProgressEveryMs;
-    void* last_seen = nullptr;
-    for (;;) {
-        const DevicePair pair = ReadDevicePair();
-        if (pair.object != nullptr) {
-            if (pair.object != last_seen) {
-                last_seen = pair.object;
-                Log("worker: stereo device found after %llu ms: object=%p controller=%p",
-                    static_cast<unsigned long long>(GetTickCount64() - start), pair.object,
-                    pair.controller);
-            }
-            const PatchResult r = PatchDevice(pair);
-            if (r == PatchResult::kInstalled) break;
-            if (r == PatchResult::kRefused) return;  // not this build's device: change nothing
-        }
-        const ULONGLONG now = GetTickCount64();
-        if (now - start >= kWaitTimeoutMs) {
-            Log("worker: gave up after %lu s (GEngine=%p, no patched device). Was the game "
-                "launched with -emulatestereo? Changing nothing.",
-                static_cast<unsigned long>(kWaitTimeoutMs / 1000U),
-                LoadPtr(g_base + f::kGEngineRva));
-            return;
-        }
-        if (now >= next_progress) {
-            Log("worker: still waiting after %llu s (GEngine=%p)",
-                static_cast<unsigned long long>((now - start) / 1000ULL),
-                LoadPtr(g_base + f::kGEngineRva));
-            next_progress += kProgressEveryMs;
-        }
-        Sleep(kPollMs);
-    }
-    MonitorLoop();
+    if (!InstallGetProjectionDataHook()) return;
+    HotkeyLoop();
 }
 
 }  // namespace alters

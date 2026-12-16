@@ -16,24 +16,38 @@ stays the engine's own.
 2. The worker reads `flat3d-alters.ini` and refuses any exe that is not this exact build before
    dereferencing anything in it: the PE header's TimeDateStamp, SizeOfImage and CheckSum must
    match, the GEngine RVA must lie in `.data`, and the `GetProjectionData` return RVA must follow
-   a `call rbx` in `.text`. It then polls the engine's stereo device, the `TSharedPtr` pair
-   {object, reference controller} at `GEngine + 0xfa8` / `+0xfb0`, every 50 ms for up to
-   10 minutes, logging progress every 10 s.
-3. When the device appears, its vtable must be `FFakeStereoRenderingDevice`'s (RVA `0x7fbd598`)
-   and the first bytes of slots 11 and 12 must match this build. The proxy then adds one shared
-   reference to the device's controller (so the object cannot be freed while our vtable is on
-   it; the reference is never released and leaks at exit), re-reads the pair, copies the vtable
-   (every slot that points into `.text`, plus the qword in front), replaces slots 11 and 12 in
-   the copy, and writes the copy's address into the object's first qword. If any check fails, it
-   logs why and changes nothing: the game keeps running flat, or with the built-in stereo. If
-   `GEngine + 0xfa8` later points at a new device, it is checked and patched the same way.
-4. **Slot 11, `CalculateStereoViewOffset`:** for view 0 (left) and view 1 (right), the view
+   a `call rbx` in `.text`.
+3. Right after that check (normally before GEngine exists, while the game is still starting), the
+   worker hooks the entry of `ULocalPlayer::GetProjectionData` (RVA `0x3a38480`). Its first
+   18 bytes must be `40 55 56 57 41 54 41 56 41 57 48 8D AC 24 18 F4 FF FF` (six pushes and
+   `lea rbp, [rsp-0xbe8]`: no RIP-relative operand, no branch). They are copied to a trampoline
+   followed by a 14-byte absolute jump (`FF 25 00000000` + address) back to RVA `0x3a38492`; the
+   entry gets a 14-byte absolute jump to our hook plus four `int3` bytes, written under
+   `VirtualProtect` and followed by `FlushInstructionCache`. After that the worker only polls
+   the hotkeys and logs; it never touches the device or its controller.
+4. Our `GetProjectionData` runs on the game thread every frame, before slot 11, and the game
+   thread is the one that creates and replaces the stereo device. When `GEngine + 0xfa8` holds a
+   device we have not patched, the hook reads the `TSharedPtr` pair {object, controller}
+   (`+0xfa8` / `+0xfb0`), checks that the vtable is `FFakeStereoRenderingDevice`'s (RVA
+   `0x7fbd598`) and that slots 11 and 12 start with this build's bytes, adds one shared
+   reference to the controller (compare-and-swap, only while the count is above zero; never
+   released, so it leaks at exit), copies the vtable (every slot that points into `.text`, plus
+   the qword in front), replaces slots 11 and 12 in the copy, and writes the copy's address into
+   the object's first qword. Then it calls the original. The log names the thread that patched.
+   If any check fails, it logs why and changes nothing: the game keeps running flat, or with the
+   built-in stereo.
+
+   Residual risk: the 18-byte entry write is not atomic. If the hook were installed while a
+   thread was executing those first instructions, that thread could run a half-written jump.
+   The worker installs it right after the build check, when GEngine is normally still null and
+   no local player exists yet, and logs whether GEngine was already set at install time.
+5. **Slot 11, `CalculateStereoViewOffset`:** for view 0 (left) and view 1 (right), the view
    location moves by `R · (0, ∓ipd/2, 0)`, with `R` built from the `FRotator` the way
    `FRotationMatrix` builds it and `ipd` in Unreal units (`ipd_mm / 1000 · WorldToMeters`).
    Parallel cameras: the rotation is not changed. Any other view index goes to the original.
    When called from `ULocalPlayer::GetProjectionData`, it records the game camera's FOV
    (`FMinimalViewInfo.FOV`, the float 0x18 bytes after the rotation) for that eye.
-5. **Slot 12, `GetStereoProjectionMatrix`:** calls the original (reversed-Z, infinite far), then,
+6. **Slot 12, `GetStereoProjectionMatrix`:** calls the original (reversed-Z, infinite far), then,
    if a usable game FOV (finite, 20 to 170 degrees) was recorded, rebuilds `M[0][0] = 1/tan(fov/2)`
    and `M[1][1] = M[0][0] · W/H` (W/H taken from the original as `M[1][1] / M[0][0]`), and sets the off-axis
    convergence term `M[2][0] = ∓M[0][0] · (ipd/2) / convergence` (left minus, right plus). The
