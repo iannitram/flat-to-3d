@@ -96,13 +96,19 @@ struct GlacierConfig {
     bool skip_ui_min_count_no_depth = false;
     /** @brief Draw probe: hook pipeline creation, render targets and draws; log draws per pixel shader hash. */
     bool draw_probe = false;
+    /** @brief Draw probe statistics and logs (off = only the skip rules run, for frame-rate runs). */
+    bool draw_stats = true;
     /** @brief Draw probe: the target size whose draws are listed one by one. */
     std::uint32_t draw_log_w = 1920U;
     std::uint32_t draw_log_h = 1200U;
     /** @brief Skip draws with these pixel shader hashes (0 = unused), only into skip_rt_w x skip_rt_h if set. */
-    std::uint64_t skip_ps_hash[4]{};
+    std::uint64_t skip_ps_hash[16]{};
     /** @brief Skip draws made under GPU events (PIX markers) whose name contains one of these. */
     char skip_event[4][40]{};
+    /** @brief Apply skip_ps_hash only to draws without a depth buffer bound. */
+    bool skip_ps_no_depth_only = false;
+    /** @brief Pixel shader hashes whose draws are skipped with or without a depth buffer bound. */
+    std::uint64_t skip_ps_any[8]{};
     std::uint32_t skip_rt_w = 0U;
     std::uint32_t skip_rt_h = 0U;
     /** @brief Which clears of that size to replace, numbered from 0 after each Present (bit n = clear n). */

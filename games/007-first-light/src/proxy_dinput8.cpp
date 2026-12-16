@@ -141,12 +141,16 @@ void LoadIniConfig() {
             g_config.skip_ui_depth_draws = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
         } else if (key == "hud_from_ui") {
             g_config.hud_from_ui = (val == "1");
+        } else if (key == "draw_stats") {
+            g_config.draw_stats = (val != "0");
         } else if (key == "draw_probe") {
             g_config.draw_probe = (val == "1");
         } else if (key == "draw_log_w") {
             g_config.draw_log_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
         } else if (key == "draw_log_h") {
             g_config.draw_log_h = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "skip_ps_no_depth_only") {
+            g_config.skip_ps_no_depth_only = (val == "1");
         } else if (key == "skip_rt_w") {
             g_config.skip_rt_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
         } else if (key == "skip_rt_h") {
@@ -158,12 +162,32 @@ void LoadIniConfig() {
                     break;
                 }
             }
+        } else if (key == "skip_ps_any") {
+            const char* t = val.c_str();
+            std::size_t n = 0;
+            while (*t != '\0' && n < 8) {
+                char* end = nullptr;
+                const unsigned long long h = std::strtoull(t, &end, 16);
+                if (end == t) break;
+                g_config.skip_ps_any[n++] = h;
+                t = end;
+                while (*t == ',' || *t == ' ') ++t;
+            }
         } else if (key.rfind("skip_ps_hash", 0) == 0) {
-            for (auto& slot : g_config.skip_ps_hash) {
-                if (slot == 0) {
-                    slot = std::strtoull(val.c_str(), nullptr, 16);
-                    break;
+            // One hash or a comma-separated list, appended to the free slots.
+            const char* t = val.c_str();
+            while (*t != '\0') {
+                char* end = nullptr;
+                const unsigned long long h = std::strtoull(t, &end, 16);
+                if (end == t) break;
+                for (auto& slot : g_config.skip_ps_hash) {
+                    if (slot == 0) {
+                        slot = h;
+                        break;
+                    }
                 }
+                t = end;
+                while (*t == ',' || *t == ' ') ++t;
             }
         } else if (key == "hud_depth_mask") {
             g_config.hud_depth_mask = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 0));
