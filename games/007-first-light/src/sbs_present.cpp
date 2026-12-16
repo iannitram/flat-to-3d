@@ -19,6 +19,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <intrin.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -29,7 +30,12 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cwchar>
 #include <utility>
+#include <vector>
 
 #include "glaciersbs/detour.hpp"
 #include "glaciersbs/runtime.hpp"
@@ -510,6 +516,52 @@ std::size_t g_key_next = 0;
 std::uint64_t g_turn_until = 0;
 std::uint64_t g_mouse_until = 0;
 
+void LogClearStats() noexcept;
+
+// Present callers (return address as an exe offset) with counts, logged with the frame rate.
+struct PresentCaller {
+    std::uintptr_t rva = 0;
+    std::uint32_t count = 0;
+};
+PresentCaller g_present_callers[4];
+
+std::uint32_t g_quick_presents = 0;  // presents less than 2 ms after the previous one
+std::uint64_t g_last_present_qpc = 0;
+
+void NotePresentCaller(std::uintptr_t ret) noexcept {
+    static const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    static bool named = false;
+    if (!named) {
+        named = true;
+        HMODULE m = nullptr;
+        wchar_t path[MAX_PATH]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(ret), &m) &&
+            m != nullptr) {
+            GetModuleFileNameW(m, path, MAX_PATH);
+        }
+        Log("dxgi: Present called from %ls +%llx", path,
+            static_cast<unsigned long long>(ret - reinterpret_cast<std::uintptr_t>(m)));
+    }
+    LARGE_INTEGER c{};
+    LARGE_INTEGER f{};
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    const auto now = static_cast<std::uint64_t>(c.QuadPart);
+    if (g_last_present_qpc != 0 && (now - g_last_present_qpc) * 500U < static_cast<std::uint64_t>(f.QuadPart)) {
+        ++g_quick_presents;
+    }
+    g_last_present_qpc = now;
+    const std::uintptr_t rva = ret - base;
+    for (PresentCaller& c : g_present_callers) {
+        if (c.rva == rva || c.count == 0) {
+            c.rva = rva;
+            ++c.count;
+            return;
+        }
+    }
+}
+
 // Frame time: presents per 5 s window, logged with the gate stage.
 std::uint64_t g_fps_window_start = 0;
 std::uint64_t g_fps_window_presents = 0;
@@ -519,8 +571,16 @@ void LogFrameRate() noexcept {
     ++g_fps_window_presents;
     if (now - g_fps_window_start >= 5000U) {
         const double secs = static_cast<double>(now - g_fps_window_start) / 1000.0;
-        Log("perf: stage %u %.1f fps (%.2f ms/frame) over %.1f s", ActiveConfig().gate_stage,
-            static_cast<double>(g_fps_window_presents) / secs, secs * 1000.0 / static_cast<double>(g_fps_window_presents), secs);
+        Log("perf: stage %u %.1f fps (%.2f ms/frame) over %.1f s; %u presents < 2 ms after the last; presents by caller "
+            "%llx:%u %llx:%u %llx:%u",
+            ActiveConfig().gate_stage, static_cast<double>(g_fps_window_presents) / secs,
+            secs * 1000.0 / static_cast<double>(g_fps_window_presents), secs, g_quick_presents,
+            static_cast<unsigned long long>(g_present_callers[0].rva), g_present_callers[0].count,
+            static_cast<unsigned long long>(g_present_callers[1].rva), g_present_callers[1].count,
+            static_cast<unsigned long long>(g_present_callers[2].rva), g_present_callers[2].count);
+        for (PresentCaller& c : g_present_callers) c = PresentCaller{};
+        g_quick_presents = 0;
+        if (ActiveConfig().depth_clear_hooks) LogClearStats();
         g_fps_window_start = now;
         g_fps_window_presents = 0;
     }
@@ -601,8 +661,22 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
     if (tex[0] == nullptr || tex[1] == nullptr || g_direct_queue == nullptr) return;
     ComPtr<IDXGISwapChain3> sc3;
     if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
+    const UINT bb_index = sc3->GetCurrentBackBufferIndex();
+    {
+        // Build 27297822 in gameplay: each frame calls Present twice on the same back buffer index (the game's own
+        // call through sl.interposer.dll, then the FidelityFX frame-generation module's), and only the second one
+        // follows the copy of the game's frame into the back buffer. At the first one the back buffer still holds an
+        // older composite, so compositing there lays the old output over the eyes as the "HUD". With
+        // composite_repeat_only, once a repeated index was seen, composite only on the repeat (live-gates-7).
+        static UINT s_last_index = ~0U;
+        static bool s_repeats_seen = false;
+        const bool repeat = bb_index == s_last_index;
+        s_last_index = bb_index;
+        if (repeat) s_repeats_seen = true;
+        if (ActiveConfig().composite_repeat_only && s_repeats_seen && !repeat) return;
+    }
     ComPtr<ID3D12Resource> backbuffer;
-    if (FAILED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))) || !backbuffer) return;
+    if (FAILED(sc3->GetBuffer(bb_index, IID_PPV_ARGS(&backbuffer))) || !backbuffer) return;
     AcquireSRWLockExclusive(&g_sbs_lock);
     for (int e = 0; e < 2; ++e) {
         if (tex[e] != g_eye_tex_seen[e]) {
@@ -832,6 +906,302 @@ void Barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* r, UINT sub, D3D12_R
     cl->ResourceBarrier(1, &x);
 }
 
+// GPU capture for live checks (#294 gates 7): at Present, after the composite draw, copy eye L, eye R, the HUD layer
+// (the game's own frame) and the composited output into a readback buffer. A worker thread waits for the copy, logs a
+// line per capture (detail per eye, change since the last capture, left-right difference, eye passes since the last
+// Present, camera), appends quarter-size eye images to small.raw, and writes full-size raw dumps every
+// capture_full_every captures or when an eye's detail drops below capture_trigger x its recent median.
+struct CaptureSlot {
+    ComPtr<ID3D12Resource> buf;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[4]{};
+    UINT rows[4]{};
+    std::atomic<int> state{0};  // 0 free, 1 in flight, 2 processing
+    std::uint64_t fence_value = 0;
+    std::uint64_t seq = 0;
+    std::uint64_t present_no = 0;
+    double t_ms = 0.0;
+    double frame_ms = 0.0;
+    std::uint32_t eye_passes = 0;
+    float cam[7]{};
+};
+
+constexpr int kCaptureSlots = 3;
+constexpr UINT kSmallDiv = 4;
+
+struct GpuCapture {
+    bool tried = false;
+    bool ready = false;
+    CaptureSlot slot[kCaptureSlots];
+    ComPtr<ID3D12Fence> fence;
+    HANDLE wake = nullptr;
+    std::atomic<std::uint64_t> fence_next{0};
+    std::uint64_t seq = 0;
+    int next_slot = 0;
+    std::wstring dir;
+    FILE* csv = nullptr;
+    FILE* small_raw = nullptr;
+    std::uint32_t full_written = 0;
+    std::uint64_t last_qpc = 0;
+    double qpc_ms = 0.0;
+    std::uint64_t qpc0 = 0;
+    // Worker-side history (per eye) for the trigger.
+    float detail_hist[2][31]{};
+    int hist_n = 0;
+    std::vector<std::uint8_t> prev_small[2];
+    std::uint32_t skipped_busy = 0;
+
+    bool Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* backbuffer) noexcept;
+    void Schedule(ID3D12GraphicsCommandList* cl, ID3D12Resource* eye_l, ID3D12Resource* eye_r, ID3D12Resource* hud,
+                  ID3D12Resource* backbuffer, D3D12_RESOURCE_STATES eye_state) noexcept;
+    void AfterSubmit() noexcept;
+    void Process(CaptureSlot& s) noexcept;
+};
+GpuCapture g_capture;
+
+DWORD WINAPI CaptureWorker(LPVOID) {
+    for (;;) {
+        WaitForSingleObject(g_capture.wake, 50);
+        for (int i = 0; i < kCaptureSlots; ++i) {
+            CaptureSlot& s = g_capture.slot[i];
+            if (s.state.load(std::memory_order_acquire) != 1) continue;
+            if (g_capture.fence->GetCompletedValue() < s.fence_value) continue;
+            s.state.store(2, std::memory_order_release);
+            g_capture.Process(s);
+            s.state.store(0, std::memory_order_release);
+        }
+    }
+}
+
+bool GpuCapture::Init(ID3D12Device* dev, ID3D12Resource* eye, ID3D12Resource* backbuffer) noexcept {
+    if (tried) return ready;
+    tried = true;
+    const GlacierConfig& cfg = ActiveConfig();
+    if (cfg.capture_dir[0] != '\0') {
+        wchar_t w[260]{};
+        MultiByteToWideChar(CP_UTF8, 0, cfg.capture_dir, -1, w, 260);
+        dir = w;
+    } else {
+        dir = RetailFilePath(L"flat3d-cap");
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    csv = _wfopen((dir + L"\\capture.csv").c_str(), L"wb");
+    small_raw = _wfopen((dir + L"\\small.raw").c_str(), L"wb");
+    if (csv == nullptr || small_raw == nullptr || FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        Log("capture: cannot open the output folder or fence");
+        return false;
+    }
+    std::fprintf(csv, "seq,present,t_ms,frame_ms,eye_passes,detail_l,detail_r,change_l,change_r,lr_diff,luma_l,luma_r,"
+                      "full,cam_x,cam_y,cam_z,q_x,q_y,q_z,q_w\n");
+    const D3D12_RESOURCE_DESC ed = eye->GetDesc();
+    const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
+    for (CaptureSlot& s : slot) {
+        UINT64 offset = 0;
+        for (int k = 0; k < 4; ++k) {
+            D3D12_RESOURCE_DESC d = k < 2 ? ed : bd;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            UINT64 row_bytes = 0;
+            UINT64 total = 0;
+            dev->GetCopyableFootprints(&d, 0, 1, offset, &s.fp[k], &s.rows[k], &row_bytes, &total);
+            offset += (total + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        }
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC bdsc{};
+        bdsc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bdsc.Width = offset;
+        bdsc.Height = 1;
+        bdsc.DepthOrArraySize = 1;
+        bdsc.MipLevels = 1;
+        bdsc.SampleDesc.Count = 1;
+        bdsc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bdsc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&s.buf)))) {
+            Log("capture: readback buffer (%llu bytes) failed", static_cast<unsigned long long>(offset));
+            return false;
+        }
+    }
+    LARGE_INTEGER f{};
+    LARGE_INTEGER c{};
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    qpc_ms = 1000.0 / static_cast<double>(f.QuadPart);
+    qpc0 = static_cast<std::uint64_t>(c.QuadPart);
+    wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE th = CreateThread(nullptr, 0, CaptureWorker, nullptr, 0, nullptr);
+    if (th == nullptr) return false;
+    CloseHandle(th);
+    ready = true;
+    Log("capture: every %u presents, full dumps every %u captures, trigger %.2f, eyes %llux%u, output %llux%u",
+        cfg.capture_every, cfg.capture_full_every, cfg.capture_trigger, static_cast<unsigned long long>(ed.Width),
+        ed.Height, static_cast<unsigned long long>(bd.Width), bd.Height);
+    return true;
+}
+
+void GpuCapture::Schedule(ID3D12GraphicsCommandList* cl, ID3D12Resource* eye_l, ID3D12Resource* eye_r,
+                          ID3D12Resource* hud, ID3D12Resource* backbuffer, D3D12_RESOURCE_STATES eye_state) noexcept {
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    const auto now = static_cast<std::uint64_t>(c.QuadPart);
+    const double frame_ms = last_qpc != 0 ? static_cast<double>(now - last_qpc) * qpc_ms : 0.0;
+    last_qpc = now;
+    float cam[7];
+    const std::uint32_t passes = StereoFrameStats(cam);
+    const std::uint32_t every = ActiveConfig().capture_every;
+    const std::uint64_t present_no = g_present_count.load(std::memory_order_relaxed);
+    if (every == 0U || present_no % every != 0U) return;
+    CaptureSlot& s = slot[next_slot];
+    if (s.state.load(std::memory_order_acquire) != 0) {
+        ++skipped_busy;
+        return;
+    }
+    next_slot = (next_slot + 1) % kCaptureSlots;
+    ID3D12Resource* src[4]{eye_l, eye_r, hud, backbuffer};
+    const D3D12_RESOURCE_STATES before[4]{eye_state, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET};
+    for (int k = 0; k < 4; ++k) {
+        Barrier(cl, src[k], 0, before[k], D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION d{};
+        d.pResource = s.buf.Get();
+        d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        d.PlacedFootprint = s.fp[k];
+        D3D12_TEXTURE_COPY_LOCATION sl{};
+        sl.pResource = src[k];
+        sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        sl.SubresourceIndex = 0;
+        cl->CopyTextureRegion(&d, 0, 0, 0, &sl, nullptr);
+        Barrier(cl, src[k], 0, D3D12_RESOURCE_STATE_COPY_SOURCE, before[k]);
+    }
+    s.seq = seq++;
+    s.present_no = present_no;
+    s.t_ms = static_cast<double>(now - qpc0) * qpc_ms;
+    s.frame_ms = frame_ms;
+    s.eye_passes = passes;
+    std::memcpy(s.cam, cam, sizeof(cam));
+    s.fence_value = 0;
+    s.state.store(3, std::memory_order_release);  // recorded, waiting for the submit
+}
+
+void GpuCapture::AfterSubmit() noexcept {
+    for (CaptureSlot& s : slot) {
+        if (s.state.load(std::memory_order_acquire) != 3) continue;
+        const std::uint64_t v = fence_next.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_direct_queue->Signal(fence.Get(), v);
+        s.fence_value = v;
+        s.state.store(1, std::memory_order_release);
+        SetEvent(wake);
+    }
+}
+
+void GpuCapture::Process(CaptureSlot& s) noexcept {
+    std::uint8_t* base = nullptr;
+    const D3D12_RANGE whole{0, static_cast<SIZE_T>(s.fp[3].Offset + static_cast<UINT64>(s.fp[3].Footprint.RowPitch) * s.rows[3])};
+    if (FAILED(s.buf->Map(0, &whole, reinterpret_cast<void**>(&base))) || base == nullptr) return;
+    const GlacierConfig& cfg = ActiveConfig();
+    // Quarter-size RGB of each eye (box filter), detail = mean absolute luma gradient on it.
+    float detail[2]{};
+    float change[2]{};
+    float luma[2]{};
+    float lr = 0.0f;
+    std::vector<std::uint8_t> sm[2];
+    const UINT ew = s.fp[0].Footprint.Width;
+    const UINT eh = s.fp[0].Footprint.Height;
+    const UINT sw = ew / kSmallDiv;
+    const UINT sh = eh / kSmallDiv;
+    for (int e = 0; e < 2; ++e) {
+        const std::uint8_t* img = base + s.fp[e].Offset;
+        const UINT pitch = s.fp[e].Footprint.RowPitch;
+        sm[e].resize(static_cast<std::size_t>(sw) * sh * 3U);
+        for (UINT y = 0; y < sh; ++y) {
+            for (UINT x = 0; x < sw; ++x) {
+                unsigned acc[3]{};
+                for (UINT dy = 0; dy < kSmallDiv; ++dy) {
+                    const std::uint8_t* p = img + static_cast<std::size_t>(y * kSmallDiv + dy) * pitch + x * kSmallDiv * 4U;
+                    for (UINT dx = 0; dx < kSmallDiv; ++dx) {
+                        acc[0] += p[dx * 4U];
+                        acc[1] += p[dx * 4U + 1U];
+                        acc[2] += p[dx * 4U + 2U];
+                    }
+                }
+                std::uint8_t* o = &sm[e][(static_cast<std::size_t>(y) * sw + x) * 3U];
+                for (int c = 0; c < 3; ++c) o[c] = static_cast<std::uint8_t>(acc[c] / (kSmallDiv * kSmallDiv));
+            }
+        }
+        double g = 0.0;
+        double l = 0.0;
+        double ch = 0.0;
+        auto lum = [&](const std::vector<std::uint8_t>& v, UINT x, UINT y) {
+            const std::uint8_t* p = &v[(static_cast<std::size_t>(y) * sw + x) * 3U];
+            return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
+        };
+        const bool have_prev = prev_small[e].size() == sm[e].size();
+        for (UINT y = 0; y + 1 < sh; ++y) {
+            for (UINT x = 0; x + 1 < sw; ++x) {
+                const float c0 = lum(sm[e], x, y);
+                g += std::fabs(c0 - lum(sm[e], x + 1, y)) + std::fabs(c0 - lum(sm[e], x, y + 1));
+                l += c0;
+                if (have_prev) ch += std::fabs(c0 - lum(prev_small[e], x, y));
+            }
+        }
+        const double n = static_cast<double>(sw - 1) * static_cast<double>(sh - 1);
+        detail[e] = static_cast<float>(g / n);
+        luma[e] = static_cast<float>(l / n);
+        change[e] = have_prev ? static_cast<float>(ch / n) : 0.0f;
+    }
+    {
+        double d = 0.0;
+        for (std::size_t i = 0; i < sm[0].size(); ++i) d += std::abs(static_cast<int>(sm[0][i]) - static_cast<int>(sm[1][i]));
+        lr = static_cast<float>(d / static_cast<double>(sm[0].size()));
+    }
+    // Trigger: detail below capture_trigger x the median of the last 31 captures (either eye).
+    bool trig = false;
+    if (cfg.capture_trigger > 0.0f && hist_n >= 15) {
+        for (int e = 0; e < 2; ++e) {
+            float tmp[31];
+            const int n = hist_n < 31 ? hist_n : 31;
+            std::memcpy(tmp, detail_hist[e], sizeof(float) * static_cast<std::size_t>(n));
+            std::nth_element(tmp, tmp + n / 2, tmp + n);
+            if (detail[e] < cfg.capture_trigger * tmp[n / 2]) trig = true;
+        }
+    }
+    for (int e = 0; e < 2; ++e) detail_hist[e][hist_n % 31] = detail[e];
+    ++hist_n;
+    const bool periodic = cfg.capture_full_every != 0U && s.seq % cfg.capture_full_every == 0U;
+    const bool full = (trig || periodic) && full_written < cfg.capture_full_max;
+    if (full) {
+        static const wchar_t* const kNames[4]{L"L", L"R", L"H", L"O"};
+        for (int k = 0; k < 4; ++k) {
+            wchar_t name[64];
+            std::swprintf(name, 64, L"\\full_%06llu_%ls_%ux%u.raw", static_cast<unsigned long long>(s.seq), kNames[k],
+                          s.fp[k].Footprint.Width, s.fp[k].Footprint.Height);
+            FILE* f = _wfopen((dir + name).c_str(), L"wb");
+            if (f == nullptr) continue;
+            const std::uint8_t* img = base + s.fp[k].Offset;
+            for (UINT y = 0; y < s.fp[k].Footprint.Height; ++y) {
+                std::fwrite(img + static_cast<std::size_t>(y) * s.fp[k].Footprint.RowPitch, 1,
+                            static_cast<std::size_t>(s.fp[k].Footprint.Width) * 4U, f);
+            }
+            std::fclose(f);
+        }
+        ++full_written;
+    }
+    const D3D12_RANGE none{0, 0};
+    s.buf->Unmap(0, &none);
+    std::fwrite(sm[0].data(), 1, sm[0].size(), small_raw);
+    std::fwrite(sm[1].data(), 1, sm[1].size(), small_raw);
+    std::fprintf(csv, "%llu,%llu,%.2f,%.2f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f\n",
+                 static_cast<unsigned long long>(s.seq), static_cast<unsigned long long>(s.present_no), s.t_ms,
+                 s.frame_ms, s.eye_passes, detail[0], detail[1], change[0], change[1], lr, luma[0], luma[1],
+                 full ? (trig ? 2 : 1) : 0, s.cam[0], s.cam[1], s.cam[2], s.cam[3], s.cam[4], s.cam[5], s.cam[6]);
+    if ((s.seq % 64U) == 0U) {
+        std::fflush(csv);
+        std::fflush(small_raw);
+    }
+    prev_small[0] = std::move(sm[0]);
+    prev_small[1] = std::move(sm[1]);
+    if (trig && full) Log("capture: seq %llu detail L %.2f R %.2f below trigger, full dump written",
+                          static_cast<unsigned long long>(s.seq), detail[0], detail[1]);
+}
+
 // Returns true if it drew; false to fall back to the copy composite.
 bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept {
     const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
@@ -902,14 +1272,56 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
 
     Barrier(cl, eye_l, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
     Barrier(cl, eye_r, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
+    const bool capture = ActiveConfig().capture_every != 0U && g_capture.Init(g_d3d12_device, eye_l, backbuffer);
+    if (capture) g_capture.Schedule(cl, eye_l, eye_r, sc.hud_tex.Get(), backbuffer, eye_state);
     Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     g_ring.Submit(g_direct_queue);
+    if (capture) g_capture.AfterSubmit();
     return true;
+}
+
+// Diagnostics: a few Presents now and then with their back buffer index, eye passes seen so far and call stack.
+void LogPresentStack(IDXGISwapChain* swap_chain) noexcept {
+    const std::uint64_t n = g_present_count.load(std::memory_order_relaxed);
+    if (ActiveConfig().capture_every == 0U || n % 3000U >= 6U) return;
+    ComPtr<IDXGISwapChain3> sc3;
+    UINT idx = 99U;
+    void* bb = nullptr;
+    if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) {
+        idx = sc3->GetCurrentBackBufferIndex();
+        ComPtr<ID3D12Resource> r;
+        if (SUCCEEDED(sc3->GetBuffer(idx, IID_PPV_ARGS(&r)))) bb = r.Get();
+    }
+    DXGI_SWAP_CHAIN_DESC sd{};
+    (void)swap_chain->GetDesc(&sd);
+    void* frames[12]{};
+    const USHORT got = RtlCaptureStackBackTrace(1, 12, frames, nullptr);
+    char line[640];
+    int len = 0;
+    for (USHORT i = 0; i < got && len < static_cast<int>(sizeof(line)) - 64; ++i) {
+        HMODULE m = nullptr;
+        wchar_t path[MAX_PATH]{};
+        const wchar_t* name = L"?";
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(frames[i]), &m) && m != nullptr) {
+            GetModuleFileNameW(m, path, MAX_PATH);
+            const wchar_t* slash = std::wcsrchr(path, L'\\');
+            name = slash != nullptr ? slash + 1 : path;
+        }
+        len += std::snprintf(line + len, sizeof(line) - static_cast<std::size_t>(len), " %ls+%llx", name,
+                             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(frames[i]) -
+                                                             reinterpret_cast<std::uintptr_t>(m)));
+    }
+    Log("dxgi: present #%llu swapchain %p hwnd %p buffers %u buffer %u (%p) eye passes pending %u stack%s",
+        static_cast<unsigned long long>(n), static_cast<void*>(swap_chain), static_cast<void*>(sd.OutputWindow),
+        sd.BufferCount, idx, bb, StereoEyePassesPending(), line);
 }
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
                                         UINT sync_interval,
                                         UINT flags) {
+    NotePresentCaller(reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    LogPresentStack(swap_chain);
     PollGlacierHotkeys();
     CompositeEyesIntoBackbuffer(swap_chain);
     CompositeExtraPass(swap_chain);
@@ -961,6 +1373,132 @@ void STDMETHODCALLTYPE HookedExecuteCommandLists(ID3D12CommandQueue* queue,
     g_orig_execute_lists(queue, num_lists, lists);
 }
 
+// Depth clears (#294 gates 7): map depth-stencil views to their texture size, count clears per (size, value) for the
+// frame-rate log, and with hud_depth_clear clear the depth target of the given size to hud_depth_value instead (the
+// normal pass's depth when its scene is skipped, so depth-tested world draws it still makes fail).
+constexpr std::size_t kId3d12DeviceCreateDepthStencilView = 21;
+constexpr std::size_t kCmdListClearDepthStencilView = 47;
+using CreateDsvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*,
+                                             D3D12_CPU_DESCRIPTOR_HANDLE);
+using ClearDsvFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS,
+                                            FLOAT, UINT8, UINT, const D3D12_RECT*);
+CreateDsvFn g_orig_create_dsv = nullptr;
+ClearDsvFn g_orig_clear_dsv = nullptr;
+struct DsvEntry {
+    SIZE_T ptr = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+};
+constexpr std::size_t kDsvSlots = 8192;
+DsvEntry g_dsv[kDsvSlots];
+SRWLOCK g_dsv_lock = SRWLOCK_INIT;
+struct ClearStat {
+    SIZE_T dsv = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    float depth = 0.0f;
+    std::uint32_t count = 0;
+    std::uint32_t replaced = 0;
+};
+constexpr std::size_t kClearStats = 16;
+ClearStat g_clear_stats[kClearStats];
+SRWLOCK g_clear_lock = SRWLOCK_INIT;
+
+std::size_t DsvSlot(SIZE_T ptr) noexcept {
+    return static_cast<std::size_t>((ptr >> 4) * 2654435761ULL) % kDsvSlots;
+}
+
+void STDMETHODCALLTYPE HookedCreateDsv(ID3D12Device* dev, ID3D12Resource* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+    g_orig_create_dsv(dev, res, desc, handle);
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    if (res != nullptr) {
+        const D3D12_RESOURCE_DESC d = res->GetDesc();
+        w = static_cast<std::uint32_t>(d.Width);
+        h = d.Height;
+    }
+    AcquireSRWLockExclusive(&g_dsv_lock);
+    std::size_t i = DsvSlot(handle.ptr);
+    for (std::size_t n = 0; n < kDsvSlots; ++n, i = (i + 1) % kDsvSlots) {
+        if (g_dsv[i].ptr == handle.ptr || g_dsv[i].ptr == 0) {
+            g_dsv[i] = DsvEntry{handle.ptr, w, h};
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dsv_lock);
+}
+
+void STDMETHODCALLTYPE HookedClearDsv(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                                      D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT nrects,
+                                      const D3D12_RECT* rects) {
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    AcquireSRWLockShared(&g_dsv_lock);
+    std::size_t i = DsvSlot(dsv.ptr);
+    for (std::size_t n = 0; n < kDsvSlots; ++n, i = (i + 1) % kDsvSlots) {
+        if (g_dsv[i].ptr == dsv.ptr) {
+            w = g_dsv[i].w;
+            h = g_dsv[i].h;
+            break;
+        }
+        if (g_dsv[i].ptr == 0) break;
+    }
+    ReleaseSRWLockShared(&g_dsv_lock);
+    const GlacierConfig& cfg = ActiveConfig();
+    const bool replace = cfg.hud_depth_clear && cfg.skip_normal_scene && (flags & D3D12_CLEAR_FLAG_DEPTH) != 0 &&
+                         w == cfg.hud_depth_w && h == cfg.hud_depth_h;
+    AcquireSRWLockExclusive(&g_clear_lock);
+    for (ClearStat& c : g_clear_stats) {
+        if ((c.dsv == dsv.ptr && c.depth == depth) || c.count == 0) {
+            c.dsv = dsv.ptr;
+            c.w = w;
+            c.h = h;
+            c.depth = depth;
+            ++c.count;
+            if (replace) ++c.replaced;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_clear_lock);
+    g_orig_clear_dsv(cl, dsv, flags, replace ? cfg.hud_depth_value : depth, stencil, nrects, rects);
+}
+
+void LogClearStats() noexcept {
+    char line[1024];
+    int n = 0;
+    AcquireSRWLockExclusive(&g_clear_lock);
+    for (ClearStat& c : g_clear_stats) {
+        if (c.count == 0) continue;
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %llx=%ux%u@%.2f:%u/%u",
+                           static_cast<unsigned long long>(c.dsv), c.w, c.h, c.depth, c.count, c.replaced);
+        if (n >= static_cast<int>(sizeof(line)) - 64) break;
+    }
+    for (ClearStat& c : g_clear_stats) c = ClearStat{};
+    ReleaseSRWLockExclusive(&g_clear_lock);
+    if (n > 0) Log("perf: depth clears (size@value:count/replaced)%s", line);
+}
+
+void HookDepthClears(ID3D12Device* dev) noexcept {
+    static bool done = false;
+    if (done || dev == nullptr) return;
+    done = true;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        return;
+    }
+    list->Close();
+    const bool a = detour::SwapVtableSlot(dev, kId3d12DeviceCreateDepthStencilView,
+                                          reinterpret_cast<void*>(&HookedCreateDsv),
+                                          reinterpret_cast<void**>(&g_orig_create_dsv));
+    const bool b = detour::SwapVtableSlot(list.Get(), kCmdListClearDepthStencilView,
+                                          reinterpret_cast<void*>(&HookedClearDsv),
+                                          reinterpret_cast<void**>(&g_orig_clear_dsv));
+    Log("dxgi: depth view/clear hooks %d %d", a ? 1 : 0, b ? 1 : 0);
+}
+
 void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
     if (device_or_queue == nullptr) {
         return;
@@ -978,6 +1516,7 @@ void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
                 }
             }
             ReleaseSRWLockExclusive(&g_sbs_lock);
+            if (ActiveConfig().depth_clear_hooks) HookDepthClears(g_d3d12_device);
 
             (void)detour::SwapVtableSlot(queue.Get(),
                                          kId3d12QueueExecuteCommandLists,

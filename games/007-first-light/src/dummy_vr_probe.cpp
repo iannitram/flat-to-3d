@@ -535,6 +535,11 @@ constexpr std::size_t kViewCloneBytes = 0x1600;
 void* g_eye_view[2]{nullptr, nullptr};
 bool g_eye_view_init[2]{false, false};
 thread_local void* t_pass_view = nullptr;  // the ZRenderView of the extra pass in flight
+// Frame stats for the Present-side capture log: eye passes run since the last read, and the left eye's camera
+// (position xyz, quaternion xyzw) before its offset.
+std::atomic<std::uint32_t> g_eye_passes{0};
+SRWLOCK g_frame_stats_lock = SRWLOCK_INIT;
+float g_frame_cam[7]{};
 std::atomic<std::uint32_t> g_proj_logs{0};
 std::atomic<float> g_eye_m00{0.0f};  // stage 6: 0 = left eye pass, 1 = right eye pass
 std::atomic<void*> g_eye_tex[2]{nullptr, nullptr};
@@ -1092,6 +1097,13 @@ std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg
         const float d = GateStage() >= 6U ? (t_eye == 0 ? -half_ipd : half_ipd) : ActiveConfig().smoke_shift_m;
         pos = reinterpret_cast<float*>(const_cast<std::uint8_t*>(entry) + hooks::kOffsetSpatialPos);
         std::memcpy(saved, pos, sizeof(saved));
+        if (t_eye == 0) {
+            AcquireSRWLockExclusive(&g_frame_stats_lock);
+            std::memcpy(g_frame_cam, saved, sizeof(saved));
+            std::memcpy(g_frame_cam + 3, q, sizeof(q));
+            ReleaseSRWLockExclusive(&g_frame_stats_lock);
+        }
+        g_eye_passes.fetch_add(1, std::memory_order_relaxed);
         pos[0] = saved[0] + d * rx;
         pos[1] = saved[1] + d * ry;
         pos[2] = saved[2] + d * rz;
@@ -1645,6 +1657,17 @@ void __fastcall HookedCameraDataReceiver(const void* camera_data, std::uint32_t 
 
 void* DebugExtraPassTexture() noexcept {
     return GateStage() >= 4U && GateStage() <= 5U ? g_extra_pass_tex.load(std::memory_order_acquire) : nullptr;
+}
+
+std::uint32_t StereoEyePassesPending() noexcept {
+    return g_eye_passes.load(std::memory_order_relaxed);
+}
+
+std::uint32_t StereoFrameStats(float cam[7]) noexcept {
+    AcquireSRWLockShared(&g_frame_stats_lock);
+    std::memcpy(cam, g_frame_cam, sizeof(g_frame_cam));
+    ReleaseSRWLockShared(&g_frame_stats_lock);
+    return g_eye_passes.exchange(0, std::memory_order_relaxed);
 }
 
 int StereoConvergenceShiftPx() noexcept {

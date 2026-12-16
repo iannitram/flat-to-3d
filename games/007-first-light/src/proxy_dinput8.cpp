@@ -119,6 +119,28 @@ void LoadIniConfig() {
             g_config.skip_normal_scene = (val == "1");
         } else if (key == "eye_view_clone") {
             g_config.eye_view_clone = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10) % 3UL);
+        } else if (key == "composite_repeat_only") {
+            g_config.composite_repeat_only = (val == "1");
+        } else if (key == "depth_clear_hooks") {
+            g_config.depth_clear_hooks = (val == "1");
+        } else if (key == "hud_depth_clear") {
+            g_config.hud_depth_clear = (val == "1");
+        } else if (key == "hud_depth_w") {
+            g_config.hud_depth_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "hud_depth_h") {
+            g_config.hud_depth_h = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "hud_depth_value") {
+            g_config.hud_depth_value = std::strtof(val.c_str(), nullptr);
+        } else if (key == "capture_every") {
+            g_config.capture_every = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "capture_full_every") {
+            g_config.capture_full_every = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "capture_full_max") {
+            g_config.capture_full_max = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "capture_trigger") {
+            g_config.capture_trigger = std::strtof(val.c_str(), nullptr);
+        } else if (key == "capture_dir") {
+            std::snprintf(g_config.capture_dir, sizeof(g_config.capture_dir), "%s", val.c_str());
         } else if (key == "eye_view_reset") {
             g_config.eye_view_reset = (val == "1");
         } else if (key == "composite_shader") {

@@ -73,6 +73,25 @@ struct GlacierConfig {
     bool eye_view_reset = false;
     /** @brief Stage 6: per-eye ZRenderView clones (0 off, 1 copy every frame, 2 copy once and keep). */
     std::uint32_t eye_view_clone = 0U;
+    /** @brief Stage 6: when Present comes twice per frame on one back buffer index, composite only on the second. */
+    bool composite_repeat_only = false;
+    /** @brief Hook depth-stencil view creation and depth clears (clear counts in the frame-rate log). */
+    bool depth_clear_hooks = false;
+    /** @brief With skip_normal_scene: clear depth targets of hud_depth_w x hud_depth_h to hud_depth_value. */
+    bool hud_depth_clear = false;
+    std::uint32_t hud_depth_w = 0U;
+    std::uint32_t hud_depth_h = 0U;
+    float hud_depth_value = 1.0f;
+    /** @brief GPU capture (Present): read the eye textures back every N presents (0 = off). */
+    std::uint32_t capture_every = 0U;
+    /** @brief GPU capture: also write full-size eye/HUD/output dumps every N captures (0 = only on a trigger). */
+    std::uint32_t capture_full_every = 0U;
+    /** @brief GPU capture: full dump when an eye's detail drops below this share of its recent median (0 = off). */
+    float capture_trigger = 0.0f;
+    /** @brief GPU capture: most full dumps per run. */
+    std::uint32_t capture_full_max = 40U;
+    /** @brief GPU capture output folder (Windows path; empty = Retail\\flat3d-cap). */
+    char capture_dir[260]{};
 
     /** @brief Converts `ipd_mm` into Glacier's metres representation (`0.0640f` for `64.0 mm`). */
     [[nodiscard]] constexpr float ipd_metres() const noexcept {
@@ -164,6 +183,13 @@ void SetInjectedTestKey(UINT vk) noexcept;
 
 /** @brief Test input: hold pad 0's right stick X at `rx` (0 = release) through XInputGetState. */
 void SetInjectedTurn(int rx) noexcept;
+
+/** @brief Stage 6 capture log: eye passes since the last call (reset to 0); `cam` = left-eye camera position xyz and
+ *         quaternion xyzw before the eye offset. */
+std::uint32_t StereoFrameStats(float cam[7]) noexcept;
+
+/** @brief Eye passes run since the last StereoFrameStats call (not reset). */
+std::uint32_t StereoEyePassesPending() noexcept;
 
 /** @brief Test input: add `dx` to every DirectInput mouse X read (0 = stop). */
 void SetInjectedMouseTurn(int dx) noexcept;
