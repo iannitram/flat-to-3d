@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace sm2sbs {
 namespace {
@@ -231,10 +232,16 @@ void dump_views(uintptr_t primary) noexcept {
 // once the map view stops being drawn. Found by a live view diff and memory write, 2026-12-15.
 constexpr uintptr_t kViewNameOff = 0x1da90;
 constexpr uintptr_t kViewLookOff = 0x1e30;
-constexpr uint64_t  kMapLookStaleFrames = 4;
-std::atomic<uint64_t> g_map_look{0};
-std::atomic<uint64_t> g_map_look_frame{0};
-uint64_t g_eye_look_written = 0;  // the ID we last wrote into the eyes (0: none)
+constexpr uint64_t  kMapLookStaleFrames = 4;  // cleared once the map view has not been seen for 4 stereo frames
+
+// The map view's ID and the frame it was last seen, written by display_setup and read by place_eyes: one lock keeps
+// the pair coherent (both run a few times per frame at most, so it is uncontended).
+std::mutex g_map_look_mutex;
+uint64_t g_map_look = 0;
+uint64_t g_map_look_frame = 0;
+// What place_eyes last wrote, per eye slot and for which eye view (a level load replaces the eye views).
+void* g_look_eye[2]{};
+uint64_t g_look_written[2]{};
 
 bool view_named(uintptr_t view, const char* want) noexcept {
     const uintptr_t name = read_ptr(view + kViewNameOff);
@@ -245,38 +252,71 @@ bool view_named(uintptr_t view, const char* want) noexcept {
 }
 
 void note_map_look(void* view_ctx) noexcept {
+    if (!g_running.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
     const auto addr = reinterpret_cast<uintptr_t>(view_ctx);
-    if (view_ctx == g_eye_views[0].load(std::memory_order_relaxed) || view_ctx == g_eye_views[1].load(std::memory_order_relaxed)) return;
+    if (view_ctx == g_eye_views[0].load(std::memory_order_acquire) || view_ctx == g_eye_views[1].load(std::memory_order_acquire)) return;
     int32_t idx = 0;
     if (!rva::safe_read_bytes(addr + kViewIndexOff, &idx, sizeof(idx)) || idx >= 0) return;
     uint64_t look = 0;
     if (!rva::safe_read_bytes(addr + kViewLookOff, &look, sizeof(look)) || look == 0) return;
     if (!view_named(addr, "PauseMapDisplayer")) return;
-    g_map_look.store(look, std::memory_order_relaxed);
-    g_map_look_frame.store(g_frame_counter.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_map_look_mutex);
+    g_map_look = look;
+    g_map_look_frame = g_frame_counter.load(std::memory_order_acquire);
 }
 
-void write_eye_look(void* eye, uint64_t look) noexcept {
-    if (!eye) return;
+bool write_eye_look(void* eye, uint64_t look) noexcept {
+    if (!eye) return false;
     __try {
         *reinterpret_cast<volatile uint64_t*>(reinterpret_cast<uintptr_t>(eye) + kViewLookOff) = look;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
-// Once per frame from place_eyes: give the eyes the map's look while the map view is live, clear it after.
-void sync_eye_map_look() noexcept {
+// Writes `want` into each eye view whose slot does not already hold it, or whose view was replaced by a level load.
+void apply_eye_look(void* const eyes[2], uint64_t want) noexcept {
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!eyes[i] || (g_look_eye[i] == eyes[i] && g_look_written[i] == want)) continue;
+        if (!write_eye_look(eyes[i], want)) continue;  // not cached: retried next frame
+        const bool same_view = g_look_eye[i] == eyes[i];
+        if (want != 0 || same_view) {
+            Logger::instance().write("[flat3d-sm2] map look: eye %u %s (0x%llx)", i, want ? "set" : "cleared",
+                                     static_cast<unsigned long long>(want ? want : g_look_written[i]));
+        }
+        g_look_eye[i] = eyes[i];
+        g_look_written[i] = want;
+    }
+}
+
+// Once per frame from place_eyes, with both eye views valid: give the eyes the map's look while the map view is
+// live, clear it after.
+void sync_eye_map_look(void* left_view, void* right_view) noexcept {
     if (!g_cfg.eye_map_look) return;
-    const uint64_t now = g_frame_counter.load(std::memory_order_relaxed);
-    const uint64_t look = g_map_look.load(std::memory_order_relaxed);
-    const bool live = look != 0 && now - g_map_look_frame.load(std::memory_order_relaxed) <= kMapLookStaleFrames;
-    const uint64_t want = live ? look : 0;
-    if (want == g_eye_look_written) return;
-    write_eye_look(g_eye_views[0].load(std::memory_order_relaxed), want);
-    write_eye_look(g_eye_views[1].load(std::memory_order_relaxed), want);
-    Logger::instance().write("[flat3d-sm2] map look: eyes %s (0x%llx)", want ? "set" : "cleared",
-                             static_cast<unsigned long long>(want ? want : g_eye_look_written));
-    g_eye_look_written = want;
+    const uint64_t now = g_frame_counter.load(std::memory_order_acquire);
+    uint64_t look = 0, seen = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_map_look_mutex);
+        look = g_map_look;
+        seen = g_map_look_frame;
+    }
+    const bool live = look != 0 && now - seen < kMapLookStaleFrames;
+    void* const eyes[2] = {left_view, right_view};
+    apply_eye_look(eyes, live ? look : 0);
+}
+
+// On stop: put the eyes back to no look and forget the map state.
+void reset_eye_map_look() noexcept {
+    void* const eyes[2] = {g_eye_views[0].load(std::memory_order_acquire), g_eye_views[1].load(std::memory_order_acquire)};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (eyes[i] && g_look_eye[i] == eyes[i] && g_look_written[i] != 0) write_eye_look(eyes[i], 0);
+        g_look_eye[i] = nullptr;
+        g_look_written[i] = 0;
+    }
+    std::lock_guard<std::mutex> lock(g_map_look_mutex);
+    g_map_look = 0;
+    g_map_look_frame = 0;
 }
 
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
@@ -435,7 +475,7 @@ void place_eyes() noexcept {
         return;
     }
 
-    sync_eye_map_look();
+    sync_eye_map_look(left_view, right_view);
 
     FrustumBounds base_bounds{
         main_desc.left_tan(),
@@ -737,6 +777,7 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
 
 void StereoRig::stop() noexcept {
     g_stopping.store(true, std::memory_order_release);
+    reset_eye_map_look();
     g_running.store(false, std::memory_order_release);
 }
 
