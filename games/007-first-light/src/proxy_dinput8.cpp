@@ -64,7 +64,7 @@ void LoadIniConfig() {
     const std::wstring ini_path = g_retail_dir + kConfigFileName;
     FILE* f = _wfopen(ini_path.c_str(), L"rb");
     if (f == nullptr) {
-        Log("config: %ls not found; using defaults (ipd_mm=64.0, checked_build=27297822, offline=1)",
+        Log("config: %ls not found; using defaults (ipd_mm=64.0, checked_build=27382578, offline=1)",
             kConfigFileName);
         return;
     }

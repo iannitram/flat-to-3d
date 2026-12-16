@@ -33,8 +33,10 @@ GAME_DIR = ROOT / "games" / "007-first-light"
 BUILD_WIN_SH = ROOT / "tools" / "build-win.sh"
 
 
-# The re-found addresses for Steam build 27297822 (1.4.0.0); same row format, counted apart.
+# The re-found addresses for Steam build 27297822 (1.4.0.0), kept as history, and for the current
+# build 27382578 (1.4.1.0); same row format, counted apart. Only the current section pins code.
 MAP_27297822 = "Map for build 27297822 (1.4.0.0)"
+MAP_CURRENT = "Map for build 27382578 (1.4.1.0)"
 
 def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
     """Mechanically parses `docs/hooks/3768760-007-first-light.md` into verified vs lead sets."""
@@ -67,7 +69,7 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
         if not line.startswith("|") or line.startswith("|---"):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
-        if section in ("Map", MAP_27297822) and len(cells) >= 7:
+        if section in ("Map", MAP_27297822, MAP_CURRENT) and len(cells) >= 7:
             if cells[0] == "#":
                 continue
             status_cell = cells[5].lower()
@@ -75,7 +77,7 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
             if is_verified:
                 if section == "Map":
                     verified_row_count += 1
-                else:
+                elif section == MAP_CURRENT:
                     for tok in hex_re.findall(line):
                         current_build_hex.add(int(tok, 16))
                     for off_hex in plus_off_re.findall(line):
@@ -188,13 +190,13 @@ class Glacier007Tests(unittest.TestCase):
                 )
                 # Every hex literal >= 0x100 in games/007-first-light/ must be a verified RVA,
                 # `.text` section bound, or verified Glacier struct/vtable offset.
-                # RVAs and other large values must be ones re-found on the current build (27297822),
+                # RVAs and other large values must be ones re-found on the current build (27382578),
                 # so an old-build address cannot pass because the original map still lists it.
                 if val >= 0x10000 and val != 0x3D83126F:
                     self.assertIn(
                         val,
                         parsed["current_build_hex"],
-                        f"{path.relative_to(ROOT)} contains {token}, absent from the build 27297822 section "
+                        f"{path.relative_to(ROOT)} contains {token}, absent from the build 27382578 section "
                         f"of docs/hooks/3768760-007-first-light.md",
                     )
                 if val >= 0x100:
@@ -236,29 +238,33 @@ class Glacier007Tests(unittest.TestCase):
             )
 
         # Confirm all required verified RVAs from the specification are wired in glacier_hooks.hpp.
-        # Every struct offset constant must be one the build 27297822 section lists as `+0x...`.
+        # Every struct offset constant must be one the build 27382578 section lists as `+0x...`.
         for name, value in re.findall(r"inline constexpr std::size_t (kOffset\w+) = (0x[0-9a-fA-F]+);", hooks_hpp):
             self.assertIn(
                 int(value, 16),
                 parsed["current_build_offsets"],
-                f"{name} = {value} is not an offset listed in the build 27297822 section of the hook map",
+                f"{name} = {value} is not an offset listed in the build 27382578 section of the hook map",
             )
 
-        # (build 27297822 values; see "Map for build 27297822 (1.4.0.0)" in the hook map)
+        # (build 27382578 values; see "Map for build 27382578 (1.4.1.0)" in the hook map)
         required_rvas = {
-            0x2E79748,  # Row 1: ZRenderVRDeviceDummy vtable
-            0xF123D0,   # Row 2: Activate
-            0xF12480,   # Row 3: Deactivate
-            0xF11090,   # Row 4: SetMode
-            0xF111B0,   # Row 4: GetMode
-            0xF111C0,   # Row 4: GetViewCount
-            0xEF99F0,   # Row 6: GetIpd
-            0xF119D0,   # Row 7: IsHmdPresent
-            0xE9ECA0,   # Row 9: GetVRDeviceDummy
-            0xE9DE6B,   # Row 10: CreateVRDeviceDummy (pattern site inside 0xe9cd80)
-            0x3CA90,    # Row 13: GetApplicationOptionBool
-            0xD3D0E0,   # Row 14: ZRenderDevice::Present
-            0xFAC130,   # Row 16: SRenderCameraData receiver
+            0x2E7AA38,  # Row 1: ZRenderVRDeviceDummy vtable
+            0xF12A00,   # Row 2: Activate
+            0xF12AB0,   # Row 3: Deactivate
+            0xF116C0,   # Row 4: SetMode
+            0xF117E0,   # Row 4: GetMode
+            0xF117F0,   # Row 4: GetViewCount
+            0xEFA020,   # Row 6: GetIpd
+            0xF12000,   # Row 7: IsHmdPresent
+            0xE9F2D0,   # Row 9: GetVRDeviceDummy
+            0xE9E49B,   # Row 10: CreateVRDeviceDummy (pattern site inside 0xe9d3b0)
+            0x3CBB0,    # Row 13: GetApplicationOptionBool
+            0xD3D710,   # Row 14: ZRenderDevice::Present
+            0xFAC760,   # Row 16: SRenderCameraData receiver
+            0xEA2C00,   # Row 18: RenderViewports
+            0xEFA600,   # Row 21: scene view setup
+            0xEFA150,   # Row 29: scene traversal
+            0x64C5128,  # Row 18: render device global
         }
         missing = sorted(hex(v) for v in required_rvas - seen_hex)
         self.assertEqual(missing, [], f"required RVAs not wired in the 007 sources: {missing}")

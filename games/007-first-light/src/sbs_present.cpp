@@ -663,7 +663,7 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
     if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
     const UINT bb_index = sc3->GetCurrentBackBufferIndex();
     {
-        // Build 27297822 in gameplay: each frame calls Present twice on the same back buffer index (the game's own
+        // Builds 27297822 and 27382578 in gameplay: each frame calls Present twice on the same back buffer index (the game's own
         // call through sl.interposer.dll, then the FidelityFX frame-generation module's), and only the second one
         // follows the copy of the game's frame into the back buffer. At the first one the back buffer still holds an
         // older composite, so compositing there lays the old output over the eyes as the "HUD". With

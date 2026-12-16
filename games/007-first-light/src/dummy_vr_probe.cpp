@@ -11,7 +11,7 @@
  * - `OrfeasZ/ZKntSDK` (GPL-3.0-or-later) & `OrfeasZ/ZHMModSDK` (GPL-3.0): Glacier `ZString`,
  *   `GetApplicationOptionBool`, `ZRenderDevice::Present`, and `SRenderCameraData` hook design.
  * - `docs/hooks/3768760-007-first-light.md` (`FR`, `#288`): All 17 independently verified
- *   `007FirstLight.exe` (v1.4.0.0, Steam build `27297822`) RVAs, struct offsets, and unique
+ *   `007FirstLight.exe` (v1.4.1.0, Steam build `27382578`) RVAs, struct offsets, and unique
  *   `.text` masked byte signatures.
  */
 
@@ -1313,9 +1313,9 @@ std::uintptr_t __fastcall HookedFrameGraphExecute(void* a1, void* a2, void* a3, 
 }
 
 std::uintptr_t __fastcall HookedFrameGraphStep2(void* a1, void* a2, void* a3, void* a4) {
-    Trace("frame graph step 2 (0xe1cb50) entry");
+    Trace("frame graph step 2 (0xe1d180) entry");
     const std::uintptr_t r = g_orig_frame_graph_step2(a1, a2, a3, a4);
-    Trace("frame graph step 2 (0xe1cb50) returned");
+    Trace("frame graph step 2 (0xe1d180) returned");
     return r;
 }
 
@@ -1584,7 +1584,7 @@ void __fastcall HookedRenderDevicePresent(void* render_device) {
             eye0,
             eye1,
             other);
-        // Read-only gate probe (#294 plan, build 27297822): the renderer gate, the VR device flags and counts.
+        // Read-only gate probe (#294 plan, build 27382578): the renderer gate, the VR device flags and counts.
         void* const dummy = g_captured_dummy.load(std::memory_order_acquire);
         __try {
             const auto* rd = static_cast<const std::uint8_t*>(render_device);
@@ -1639,7 +1639,7 @@ void __fastcall HookedCameraDataReceiver(const void* camera_data, std::uint32_t 
             const float dz = eye1_vec70[2] - g_eye0_vec70[2];
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
             g_baseline_logged = true;
-            Log("camera-probe: SRenderCameraData(0xfac130) dual-eye active; |vec70(eye1)-vec70(eye0)|"
+            Log("camera-probe: SRenderCameraData(0xfac760) dual-eye active; |vec70(eye1)-vec70(eye0)|"
                 "=%.4f m vec90=(%.3f,%.3f,%.3f)",
                 dist,
                 eye1_right[0],
