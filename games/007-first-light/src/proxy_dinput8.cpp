@@ -109,9 +109,12 @@ void LoadIniConfig() {
             }
         } else if (key == "gate_stage") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
-            if (parsed <= 5UL) {
+            if (parsed <= 6UL) {
                 g_config.gate_stage = static_cast<std::uint32_t>(parsed);
             }
+        } else if (key == "convergence_m") {
+            const float parsed = std::strtof(val.c_str(), nullptr);
+            if (parsed >= 0.0f && parsed <= 1000.0f) g_config.convergence_m = parsed;
         } else if (key == "test_keep_focus") {
             g_config.test_keep_focus = (val == "1");
         } else if (key == "two_pass_order") {
@@ -125,12 +128,12 @@ void LoadIniConfig() {
             }
         } else if (key == "eye_width") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
-            if (parsed >= 640UL && parsed <= 8192UL) {
+            if (parsed >= 480UL && parsed <= 8192UL) {
                 g_config.eye_width = static_cast<std::uint32_t>(parsed);
             }
         } else if (key == "eye_height") {
             const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
-            if (parsed >= 720UL && parsed <= 8192UL) {
+            if (parsed >= 480UL && parsed <= 8192UL) {
                 g_config.eye_height = static_cast<std::uint32_t>(parsed);
             }
         }

@@ -385,6 +385,25 @@ std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
     return g_orig_dummy_slot61 != nullptr ? g_orig_dummy_slot61(dummy) : 0U;
 }
 
+// Stage 6: the dummy swapchain's description setter (vtable slot 10, copies a 0x30-byte desc to +0x70); the
+// first two dwords are width and height. Make the eye textures eye_width x eye_height (half the backbuffer here).
+using SwapChainSetDescFn = void(__fastcall*)(void* sc, const void* desc);
+SwapChainSetDescFn g_orig_sc_set_desc = nullptr;
+void __fastcall HookedSwapChainSetDesc(void* sc, const void* desc) {
+    if (desc != nullptr && ActiveConfig().gate_stage >= 6U) {
+        std::uint8_t d[0x30];
+        std::memcpy(d, desc, sizeof(d));
+        const std::uint32_t w0 = ReadField<std::uint32_t>(d, 0);
+        const std::uint32_t h0 = ReadField<std::uint32_t>(d, 4);
+        WriteField<std::uint32_t>(d, 0, ActiveConfig().eye_width);
+        WriteField<std::uint32_t>(d, 4, ActiveConfig().eye_height);
+        Log("stereo: dummy swapchain desc %ux%u -> %ux%u", w0, h0, ActiveConfig().eye_width, ActiveConfig().eye_height);
+        g_orig_sc_set_desc(sc, d);
+        return;
+    }
+    g_orig_sc_set_desc(sc, desc);
+}
+
 bool WriteVtableSlot(void** entry, void* value) noexcept {
     DWORD old_protect = 0;
     if (VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old_protect) == FALSE) return false;
@@ -510,6 +529,11 @@ std::uintptr_t g_ret_scene_traverse = 0;  // return address of the scene view se
 thread_local bool t_scene_setup_ours = false;
 // Two-pass route (stages 4 and 5): 1 = the extra pass (into the dummy swapchain texture), 2 = the normal pass.
 thread_local int t_two_pass = 0;
+thread_local int t_eye = 0;
+thread_local void* t_pass_view = nullptr;  // the ZRenderView of the extra pass in flight
+std::atomic<std::uint32_t> g_proj_logs{0};
+std::atomic<float> g_eye_m00{0.0f};  // stage 6: 0 = left eye pass, 1 = right eye pass
+std::atomic<void*> g_eye_tex[2]{nullptr, nullptr};
 std::atomic<void*> g_extra_pass_tex{nullptr};
 std::atomic<std::uint32_t> g_two_pass_frames{0};
 std::atomic<std::uint32_t> g_two_pass_logs{0};
@@ -946,7 +970,19 @@ void* __fastcall HookedSceneViewSetup(void* out_rect, void* arg2, void* viewport
         const std::uint32_t frame = g_two_pass_frames.fetch_add(1, std::memory_order_relaxed);
         if (frame < 2U) Log("two-pass: frame %u extra pass start", frame);
         void* r2 = nullptr;
-        if (ActiveConfig().two_pass_order == 0U) {
+        if (GateStage() >= 6U) {
+            // Stereo pair: left eye, right eye (both extra passes into the swapchain's two textures), then the
+            // game's normal pass last (it still feeds the HUD and post on the main destination).
+            for (int eye = 0; eye < 2; ++eye) {
+                t_two_pass = 1;
+                t_eye = eye;
+                g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest,
+                                        arg10);
+            }
+            t_two_pass = 2;
+            r2 = g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest,
+                                         arg10);
+        } else if (ActiveConfig().two_pass_order == 0U) {
             t_two_pass = 1;
             g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest, arg10);
             if (frame < 2U) Log("two-pass: frame %u extra pass returned; normal pass start", frame);
@@ -992,13 +1028,14 @@ std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg
     if (vr != 0) {
         const auto sc = Rd<std::uintptr_t>(vr + hooks::kOffsetVrSwapChain);
         if (sc != 0) {
-            rtv = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainArrayRtvs);
+            const std::uintptr_t which = GateStage() >= 6U ? static_cast<std::uintptr_t>(t_eye) : 0U;
+            rtv = Rd<std::uintptr_t>(sc + hooks::kOffsetSwapChainArrayRtvs + which * 8U);
             tex = rtv != 0 ? Rd<std::uintptr_t>(rtv + hooks::kOffsetViewTexture) : 0;
         }
     }
     if (tex == 0 || view == 0) return g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
     const std::uint32_t pass_no = g_two_pass_logs.fetch_add(1, std::memory_order_relaxed);
-    const bool log = pass_no < 2U || (pass_no % 1200U) == 0U;
+    const bool log = pass_no < 4U || (pass_no % 1200U) < 2U;
     if (log) {
         Log("two-pass: extra pass view=%p normal dest=%p %ux%u views=%u -> dest=%p %ux%u", render_view,
             Rd<void*>(view + hooks::kOffsetRenderViewDestRtv), Rd<std::uint32_t>(view + hooks::kOffsetRenderViewWidth),
@@ -1010,6 +1047,7 @@ std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg
     WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewWidth, Rd<std::uint32_t>(tex + hooks::kOffsetTextureWidth));
     WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewHeight, Rd<std::uint32_t>(tex + hooks::kOffsetTextureHeight));
     g_extra_pass_tex.store(reinterpret_cast<void*>(tex), std::memory_order_release);
+    if (GateStage() >= 6U) g_eye_tex[t_eye & 1].store(reinterpret_cast<void*>(tex), std::memory_order_release);
 
     float* pos = nullptr;
     float saved[3]{};
@@ -1024,7 +1062,9 @@ std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg
         const float rx = 1.0f - 2.0f * (q[1] * q[1] + q[2] * q[2]);
         const float ry = 2.0f * (q[0] * q[1] - q[3] * q[2]);
         const float rz = 2.0f * (q[0] * q[2] + q[3] * q[1]);
-        const float d = ActiveConfig().smoke_shift_m;  // smoke test: a large sideways move (default 0.30 m)
+        // Stage 5: one sideways move by smoke_shift_m. Stage 6: left eye -IPD/2, right eye +IPD/2.
+        const float half_ipd = ActiveConfig().ipd_metres() * 0.5f;
+        const float d = GateStage() >= 6U ? (t_eye == 0 ? -half_ipd : half_ipd) : ActiveConfig().smoke_shift_m;
         pos = reinterpret_cast<float*>(const_cast<std::uint8_t*>(entry) + hooks::kOffsetSpatialPos);
         std::memcpy(saved, pos, sizeof(saved));
         pos[0] = saved[0] + d * rx;
@@ -1036,7 +1076,30 @@ std::uintptr_t ExtraPassTraverse(void* arg1, void* arg2, void* camera, void* arg
                 ry, rz, d);
         }
     }
+    // Stage 6: off-axis projection for convergence. The pass reads the camera's projection at camera +0x30
+    // (row-vector 4x4; m00 at +0x30, m20 at +0x50). Zero disparity at convergence_m: m20 += -e * m00 / C, where e
+    // is this eye's signed offset along camera right. Restored after the pass.
+    float* proj = nullptr;
+    float saved_proj[16]{};
+    if (GateStage() >= 6U && camera != nullptr) {
+        const float half_ipd = ActiveConfig().ipd_metres() * 0.5f;
+        const float e = t_eye == 0 ? -half_ipd : half_ipd;
+        const float c = ActiveConfig().convergence_m;
+        proj = reinterpret_cast<float*>(static_cast<std::uint8_t*>(camera) + hooks::kOffsetCameraProjection);
+        std::memcpy(saved_proj, proj, sizeof(saved_proj));
+        g_eye_m00.store(saved_proj[0], std::memory_order_relaxed);
+        // Live 2026-12-16: changing camera +0x30 has no effect on the pass (disparity unchanged); the shift is
+        // applied to the view's projection in the constant-buffer pre-hook instead (see HookedViewCbBuild).
+        (void)c;
+        if (log) {
+            Log("stereo: eye %d offset %.4f m, m00=%.4f m20 %.5f -> %.5f (convergence %.2f m)", t_eye, e, saved_proj[0],
+                saved_proj[8], proj[8], c);
+        }
+    }
+    t_pass_view = render_view;
     const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+    t_pass_view = nullptr;
+    if (proj != nullptr) std::memcpy(proj, saved_proj, sizeof(saved_proj));
     if (pos != nullptr) std::memcpy(pos, saved, sizeof(saved));
     return r;
 }
@@ -1110,6 +1173,16 @@ void ShiftEye1(std::uintptr_t v, float d) noexcept {
 
 std::uintptr_t __fastcall HookedViewCbBuild(void* render_view, void* arg2, void* arg3, void* arg4) {
     const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    if (t_two_pass == 1 && GateStage() >= 6U && render_view != nullptr && render_view == t_pass_view &&
+        g_proj_logs.fetch_add(1, std::memory_order_relaxed) < 12U) {
+        // Read only. Live 2026-12-16: patching m20 here (or at camera +0x30) does not move the image: the pass
+        // rebuilds its constants about ten times per traversal (several callers), m20/m21 carry the
+        // temporal jitter, and the temporal upscale takes the jitter back out. Convergence is applied as an image
+        // shift in the Present composite instead (StereoConvergenceShiftPx).
+        const auto* p = reinterpret_cast<const float*>(static_cast<std::uint8_t*>(render_view) + hooks::kOffsetRenderViewProjEye0);
+        Log("stereo: CB build eye %d caller=base+%llx view proj m00=%.4f m11=%.4f m20=%.5f m21=%.5f", t_eye,
+            static_cast<unsigned long long>(ret - g_exe_base), p[0], p[5], p[8], p[9]);
+    }
     if (render_view != nullptr && ret == g_ret_cb_build && g_gates_on.load(std::memory_order_acquire) &&
         GateStage() >= 2U) {
         __try {
@@ -1519,7 +1592,21 @@ void __fastcall HookedCameraDataReceiver(const void* camera_data, std::uint32_t 
 }  // namespace
 
 void* DebugExtraPassTexture() noexcept {
-    return GateStage() >= 4U ? g_extra_pass_tex.load(std::memory_order_acquire) : nullptr;
+    return GateStage() >= 4U && GateStage() <= 5U ? g_extra_pass_tex.load(std::memory_order_acquire) : nullptr;
+}
+
+int StereoConvergenceShiftPx() noexcept {
+    // Off-axis shift as an image shift: a point at convergence_m gets zero disparity when each eye's image moves
+    // by m00 * (IPD/2) / C in NDC, i.e. that times half the eye width in pixels (right eye right, left eye left).
+    const float c = ActiveConfig().convergence_m;
+    const float m00 = g_eye_m00.load(std::memory_order_relaxed);
+    if (c <= 0.0f || m00 <= 0.0f) return 0;
+    const float ndc = m00 * (ActiveConfig().ipd_metres() * 0.5f) / c;
+    return static_cast<int>(ndc * static_cast<float>(ActiveConfig().eye_width) * 0.5f + 0.5f);
+}
+
+void* StereoEyeTexture(std::uint32_t eye) noexcept {
+    return GateStage() >= 6U && eye < 2U ? g_eye_tex[eye].load(std::memory_order_acquire) : nullptr;
 }
 
 std::uint32_t LastFrameEyeCameraCount(std::uint32_t eye_idx) noexcept {
@@ -1686,6 +1773,17 @@ bool VerifyAndInstallGlacierHooks() noexcept {
                    HookDummyVtableSlot(vtable, hooks::kVtableSlotRenderCameraNode, stub,
                                        reinterpret_cast<void**>(&g_orig_vr_slot33));
         }
+        bool ok_sc = true;
+        if (GateStage() >= 6U) {
+            auto** sc_vtable = reinterpret_cast<void**>(g_exe_base + hooks::kRvaDummySwapChainVtable);
+            ok_sc = reinterpret_cast<std::uintptr_t>(sc_vtable[hooks::kVtableSlotSwapChainSetDesc]) ==
+                        g_exe_base + hooks::kRvaSwapChainSetDesc &&
+                    HookDummyVtableSlot(sc_vtable, hooks::kVtableSlotSwapChainSetDesc,
+                                        reinterpret_cast<void*>(&HookedSwapChainSetDesc),
+                                        reinterpret_cast<void**>(&g_orig_sc_set_desc));
+            Log("stereo: ZDummySwapChain desc hook=%d", ok_sc ? 1 : 0);
+        }
+        ok33 = ok33 && ok_sc;
         Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 61=%d 33=%d]",
             ok13 ? 1 : 0, ok14 ? 1 : 0, ok61 ? 1 : 0, (gate_sites && stage >= 2U) ? (ok33 ? 1 : 0) : -1);
         if (!(ok13 && ok14 && ok61 && ok33)) {

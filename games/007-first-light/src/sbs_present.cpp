@@ -542,12 +542,96 @@ void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
     }
 }
 
+// Stage 6: left eye texture into the left half, right eye texture into the right half of the backbuffer (1:1 copy;
+// the eye targets are eye_width x eye_height = half the backbuffer, rendered with the full-view projection, so each
+// half is a horizontally squeezed full view: half side-by-side).
+void* g_eye_tex_seen[2]{nullptr, nullptr};
+ID3D12Resource* g_eye_res[2]{nullptr, nullptr};
+std::atomic<std::uint32_t> g_pair_logs{0};
+
+void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
+    void* tex[2]{StereoEyeTexture(0), StereoEyeTexture(1)};
+    if (tex[0] == nullptr || tex[1] == nullptr || g_direct_queue == nullptr) return;
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
+    ComPtr<ID3D12Resource> backbuffer;
+    if (FAILED(sc3->GetBuffer(sc3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))) || !backbuffer) return;
+    AcquireSRWLockExclusive(&g_sbs_lock);
+    for (int e = 0; e < 2; ++e) {
+        if (tex[e] != g_eye_tex_seen[e]) {
+            g_eye_tex_seen[e] = tex[e];
+            g_eye_res[e] = FindD3dResourceInEngineTexture(tex[e], *reinterpret_cast<void* const*>(backbuffer.Get()));
+            if (g_eye_res[e] != nullptr) {
+                const D3D12_RESOURCE_DESC d = g_eye_res[e]->GetDesc();
+                Log("stereo: eye %d texture %p -> ID3D12Resource %p (%llux%u arr=%u fmt=%u)", e, tex[e],
+                    static_cast<void*>(g_eye_res[e]), static_cast<unsigned long long>(d.Width), d.Height,
+                    static_cast<unsigned>(d.DepthOrArraySize), static_cast<unsigned>(d.Format));
+            }
+        }
+    }
+    if (g_eye_res[0] == nullptr || g_eye_res[1] == nullptr || g_eye_res[0] == g_eye_res[1] ||
+        g_d3d12_device == nullptr || !g_ring.Init(g_d3d12_device)) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+    const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
+    const UINT half_w = static_cast<UINT>(bd.Width / 2U);
+    ID3D12GraphicsCommandList* cl = g_ring.Begin();
+    if (cl == nullptr) {
+        ReleaseSRWLockExclusive(&g_sbs_lock);
+        return;
+    }
+    const auto src_state = static_cast<D3D12_RESOURCE_STATES>(ActiveConfig().debug_src_state);
+    TransitionResource(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    UINT used_w = 0;
+    UINT used_h = 0;
+    for (int e = 0; e < 2; ++e) {
+        ID3D12Resource* const src = g_eye_res[e];
+        const D3D12_RESOURCE_DESC sd = src->GetDesc();
+        if (sd.Format != bd.Format) continue;
+        const UINT w = static_cast<UINT>(sd.Width) < half_w ? static_cast<UINT>(sd.Width) : half_w;
+        const UINT h = sd.Height < bd.Height ? sd.Height : bd.Height;
+        used_w = w;
+        used_h = h;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = src;
+        b.Transition.Subresource = 0;
+        b.Transition.StateBefore = src_state;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (src_state != D3D12_RESOURCE_STATE_COPY_SOURCE) cl->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = backbuffer.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION srcl{};
+        srcl.pResource = src;
+        srcl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        // Convergence: left eye image moves left by `shift` (drop its first columns), right eye moves right
+        // (drawn `shift` columns in, its last columns dropped).
+        const UINT shift = static_cast<UINT>(StereoConvergenceShiftPx()) < w / 4U ? static_cast<UINT>(StereoConvergenceShiftPx()) : 0U;
+        const UINT src_x = e == 0 ? shift : 0U;
+        const UINT dst_x = static_cast<UINT>(e) * half_w + (e == 0 ? 0U : shift);
+        const D3D12_BOX box{src_x, 0U, 0U, src_x + (w - shift), h, 1U};
+        cl->CopyTextureRegion(&dst, dst_x, (static_cast<UINT>(bd.Height) - h) / 2U, 0U, &srcl, &box);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        if (src_state != D3D12_RESOURCE_STATE_COPY_SOURCE) cl->ResourceBarrier(1, &b);
+    }
+    TransitionResource(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    g_ring.Submit(g_direct_queue);
+    ReleaseSRWLockExclusive(&g_sbs_lock);
+    if (g_pair_logs.fetch_add(1) < 1U) {
+        Log("stereo: composited eye pair %ux%u into backbuffer halves (x=0 and x=%u), convergence shift %d px per eye",
+            used_w, used_h, half_w, StereoConvergenceShiftPx());
+    }
+}
+
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
                                         UINT sync_interval,
                                         UINT flags) {
     PollGlacierHotkeys();
     CompositeEyesIntoBackbuffer(swap_chain);
     CompositeExtraPass(swap_chain);
+    CompositeStereoPair(swap_chain);
     {
         DXGI_SWAP_CHAIN_DESC kd{};
         if (SUCCEEDED(swap_chain->GetDesc(&kd))) {

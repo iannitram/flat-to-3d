@@ -49,7 +49,8 @@ struct GlacierConfig {
      *        3 = also shift eye 1 by `smoke_shift_m` for a parallax smoke test.
      *        4 = gates closed, two mono scene passes in one RenderViewports call (extra pass into the dummy
      *            swapchain texture, same camera); 5 = as 4 with the extra pass's camera moved by `smoke_shift_m`
-     *            along its right vector (restored after the pass).
+     *            along its right vector (restored after the pass); 6 = stereo pair: left/right eye passes at
+     *            -/+ IPD/2 with an off-axis projection (convergence_m) into eye_width x eye_height targets.
      */
     std::uint32_t gate_stage = 0U;
     /** @brief Eye-1 shift in metres used only by gate step 3 (smoke test; default 0.30). */
@@ -60,6 +61,8 @@ struct GlacierConfig {
     std::uint32_t two_pass_order = 0U;
     /** @brief Test runs only: keep the game unpaused without window focus (see sbs_present.cpp). */
     bool test_keep_focus = false;
+    /** @brief Stage 6: distance (metres) with zero disparity (off-axis projection shift). */
+    float convergence_m = 2.0f;
 
     /** @brief Converts `ipd_mm` into Glacier's metres representation (`0.0640f` for `64.0 mm`). */
     [[nodiscard]] constexpr float ipd_metres() const noexcept {
@@ -139,6 +142,12 @@ void RequestStereoModeToggle() noexcept;
 /** @brief The game's D3D12 device, once its direct queue was seen (nullptr before). */
 /** @brief Two-pass debug: the engine texture (ZRenderTexture2D*) the extra scene pass rendered into, or nullptr. */
 [[nodiscard]] void* DebugExtraPassTexture() noexcept;
+
+/** @brief Stage 6: the engine texture (ZRenderTexture2D*) of eye 0 (left) or 1 (right), or nullptr. */
+[[nodiscard]] void* StereoEyeTexture(std::uint32_t eye) noexcept;
+
+/** @brief Stage 6: convergence as an image shift per eye in pixels (left eye moves left, right eye right). */
+[[nodiscard]] int StereoConvergenceShiftPx() noexcept;
 
 /** @brief Test input for live runs without focus: hold `vk` (0 = release) on the DI keyboard and GetAsyncKeyState. */
 void SetInjectedTestKey(UINT vk) noexcept;

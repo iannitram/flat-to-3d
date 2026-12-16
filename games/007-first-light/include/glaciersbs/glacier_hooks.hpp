@@ -474,6 +474,13 @@ inline constexpr HookSpec kSpecCameraWorldTransform{
     "4C 8B DC 48 81 EC B8 00 00 00 48 8B 05 ?? ?? ?? ?? 4C 8B D1 4C 63 49 20",
     true,
 };
+/** @brief Row 34: `ZDummySwapChain` vtable (`.?AVZDummySwapChain@@`, COL `0x316fb68`); slot 10 `0xf13000` copies a
+ *         0x30-byte description to `+0x70` (width `+0x0`, height `+0x4`), slot 9 `0xf128e0` creates from it. */
+inline constexpr std::size_t kRvaDummySwapChainVtable = 0x2e79950;
+inline constexpr std::size_t kRvaSwapChainSetDesc = 0xf13000;
+inline constexpr std::size_t kVtableSlotSwapChainSetDesc = 10;
+/** @brief Row 35: camera node projection matrix (row-vector 4x4, read by `0xefa460` from `rdx + 0x30`). */
+inline constexpr std::size_t kOffsetCameraProjection = 0x30;
 inline constexpr HookSpec kSpecSubFrameCountRead{
     "RenderViewports sub-frame count read",
     kRvaSubFrameCountRead,
