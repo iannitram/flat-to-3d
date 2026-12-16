@@ -117,6 +117,8 @@ void LoadIniConfig() {
             if (parsed >= 0.0f && parsed <= 1000.0f) g_config.convergence_m = parsed;
         } else if (key == "skip_normal_scene") {
             g_config.skip_normal_scene = (val == "1");
+        } else if (key == "eye_view_clone") {
+            g_config.eye_view_clone = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10) % 3UL);
         } else if (key == "eye_view_reset") {
             g_config.eye_view_reset = (val == "1");
         } else if (key == "composite_shader") {
@@ -306,7 +308,12 @@ HRESULT STDMETHODCALLTYPE HkAcquire(void* dev) {
     return hr;
 }
 
+HRESULT STDMETHODCALLTYPE HkMouseGetDeviceState(void* dev, DWORD cb, void* data);
+HRESULT STDMETHODCALLTYPE HkMouseGetDeviceData(void* dev, DWORD cb_obj, DiObjectData* rg, DWORD* inout, DWORD flags);
+extern void* g_mouse_device;
+
 HRESULT STDMETHODCALLTYPE HkGetDeviceState(void* dev, DWORD cb, void* data) {
+    if (dev != nullptr && dev == g_mouse_device) return HkMouseGetDeviceState(dev, cb, data);
     HRESULT hr = g_orig_get_state(dev, cb, data);
     if (dev == g_keyboard_device && g_inject_mode.load() && data != nullptr && cb >= 256) {
         if (FAILED(hr)) {
@@ -320,6 +327,7 @@ HRESULT STDMETHODCALLTYPE HkGetDeviceState(void* dev, DWORD cb, void* data) {
 }
 
 HRESULT STDMETHODCALLTYPE HkGetDeviceData(void* dev, DWORD cb_obj, DiObjectData* rg, DWORD* inout, DWORD flags) {
+    if (dev != nullptr && dev == g_mouse_device) return HkMouseGetDeviceData(dev, cb_obj, rg, inout, flags);
     const DWORD capacity = inout != nullptr ? *inout : 0;
     HRESULT hr = g_orig_get_data(dev, cb_obj, rg, inout, flags);
     if (dev != g_keyboard_device || !g_inject_mode.load() || inout == nullptr) return hr;
@@ -351,6 +359,57 @@ SHORT WINAPI HkGetAsyncKeyState(int vk) {
     return r;
 }
 
+// Test mouse turning: the DirectInput mouse device reports an extra X movement per read while a turn is held.
+void* g_mouse_device = nullptr;
+std::atomic<int> g_mouse_dx{0};
+GetDeviceStateFn g_orig_mouse_state = nullptr;
+GetDeviceDataFn g_orig_mouse_data = nullptr;
+std::atomic<std::uint32_t> g_mouse_logs{0};
+// GUID_SysMouse {6F1D2B60-D5A0-11CF-BFC7-444553540000}, decimal (see kGuidSysKeyboard).
+constexpr GUID kGuidSysMouse = {1864182624UL, 54688, 4559, {191, 199, 68, 69, 83, 84, 0, 0}};
+
+HRESULT STDMETHODCALLTYPE HkMouseGetDeviceState(void* dev, DWORD cb, void* data) {
+    HRESULT hr = g_orig_mouse_state(dev, cb, data);
+    const int dx = g_mouse_dx.load();
+    if (dev == g_mouse_device && dx != 0 && data != nullptr && cb >= 12) {
+        if (FAILED(hr)) {
+            std::memset(data, 0, cb);
+            hr = S_OK;
+        }
+        LONG lx = 0;
+        std::memcpy(&lx, data, sizeof(lx));
+        lx += dx;
+        std::memcpy(data, &lx, sizeof(lx));
+        if (g_mouse_logs.fetch_add(1) < 2U) Log("keys: mouse state read (cb=%lu), lX += %d", cb, dx);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HkMouseGetDeviceData(void* dev, DWORD cb_obj, DiObjectData* rg, DWORD* inout, DWORD flags) {
+    const DWORD capacity = inout != nullptr ? *inout : 0;
+    HRESULT hr = g_orig_mouse_data(dev, cb_obj, rg, inout, flags);
+    const int dx = g_mouse_dx.load();
+    if (dev != g_mouse_device || dx == 0 || inout == nullptr || rg == nullptr || (flags & 1U) != 0U ||
+        cb_obj < sizeof(DiObjectData)) {
+        return hr;
+    }
+    if (FAILED(hr)) {
+        *inout = 0;
+        hr = S_OK;
+    }
+    if (*inout < capacity) {
+        DiObjectData ev{};
+        ev.dwOfs = 0;  // DIMOFS_X
+        ev.dwData = static_cast<DWORD>(dx);
+        ev.dwTimeStamp = GetTickCount();
+        ev.dwSequence = g_inject_seq++;
+        std::memcpy(reinterpret_cast<std::uint8_t*>(rg) + static_cast<std::size_t>(*inout) * cb_obj, &ev, sizeof(ev));
+        *inout += 1;
+        if (g_mouse_logs.fetch_add(1) < 2U) Log("keys: mouse data read, X event %d", dx);
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE HkCreateDevice(void* di, REFGUID guid, void** out, IUnknown* outer) {
     const HRESULT hr = g_orig_create_device(di, guid, out, outer);
     if (SUCCEEDED(hr) && out != nullptr && *out != nullptr && IsEqualGUID(guid, kGuidSysKeyboard)) {
@@ -360,6 +419,18 @@ HRESULT STDMETHODCALLTYPE HkCreateDevice(void* di, REFGUID guid, void** out, IUn
         (void)detour::SwapVtableSlot(*out, 9, reinterpret_cast<void*>(&HkGetDeviceState), reinterpret_cast<void**>(&g_orig_get_state));
         (void)detour::SwapVtableSlot(*out, 10, reinterpret_cast<void*>(&HkGetDeviceData), reinterpret_cast<void**>(&g_orig_get_data));
         Log("keys: DirectInput keyboard device %p hooked for test keys", *out);
+    }
+    if (SUCCEEDED(hr) && out != nullptr && *out != nullptr && IsEqualGUID(guid, kGuidSysMouse)) {
+        g_mouse_device = *out;
+        void* o9 = nullptr;
+        void* o10 = nullptr;
+        (void)detour::SwapVtableSlot(*out, 9, reinterpret_cast<void*>(&HkGetDeviceState), &o9);
+        (void)detour::SwapVtableSlot(*out, 10, reinterpret_cast<void*>(&HkGetDeviceData), &o10);
+        g_orig_mouse_state = o9 != nullptr ? reinterpret_cast<GetDeviceStateFn>(o9) : g_orig_get_state;
+        g_orig_mouse_data = o10 != nullptr ? reinterpret_cast<GetDeviceDataFn>(o10) : g_orig_get_data;
+        // The device vtable is shared with the keyboard in Wine, so the keyboard hooks are already in its slots
+        // 9/10 when both exist; chain through dedicated wrappers on a per-device check instead.
+        Log("keys: DirectInput mouse device %p seen", *out);
     }
     return hr;
 }
@@ -393,6 +464,11 @@ DWORD WINAPI HkXInputGetState(DWORD idx, XiState* st) {
         return ERROR_SUCCESS;
     }
     return r;
+}
+
+void SetInjectedMouseTurn(int dx) noexcept {
+    g_mouse_dx.store(dx);
+    Log("keys: mouse turn dx=%d (mouse device %p)", dx, g_mouse_device);
 }
 
 void SetInjectedTurn(int rx) noexcept {

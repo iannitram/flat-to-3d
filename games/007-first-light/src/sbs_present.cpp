@@ -508,6 +508,7 @@ PendingKey g_keys[16];
 std::size_t g_key_count = 0;
 std::size_t g_key_next = 0;
 std::uint64_t g_turn_until = 0;
+std::uint64_t g_mouse_until = 0;
 
 // Frame time: presents per 5 s window, logged with the gate stage.
 std::uint64_t g_fps_window_start = 0;
@@ -527,6 +528,10 @@ void LogFrameRate() noexcept {
 
 void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
     if (hwnd == nullptr) return;
+    if (g_mouse_until != 0 && present_no >= g_mouse_until) {
+        g_mouse_until = 0;
+        SetInjectedMouseTurn(0);
+    }
     if (g_turn_until != 0 && present_no >= g_turn_until) {
         g_turn_until = 0;
         SetInjectedTurn(0);
@@ -540,6 +545,14 @@ void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
             g_key_count = 0;
             g_key_next = 0;
             while (g_key_count < 16 && std::fgets(line, sizeof(line), f) != nullptr) {
+                if (line[0] == 'M') {  // "M <dx per read> <presents>": turn with the mouse
+                    char* end = nullptr;
+                    const long v = std::strtol(line + 1, &end, 10);
+                    const long n = std::strtol(end, nullptr, 10);
+                    g_mouse_until = present_no + static_cast<std::uint64_t>(n > 0 ? n : 300);
+                    SetInjectedMouseTurn(static_cast<int>(v));
+                    continue;
+                }
                 if (line[0] == 'T') {  // "T <stick value> <presents>": turn with the right stick
                     char* end = nullptr;
                     const long v = std::strtol(line + 1, &end, 10);

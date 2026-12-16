@@ -71,6 +71,8 @@ struct GlacierConfig {
     bool composite_shader = false;
     /** @brief Stage 6 TAA test: set view byte +0xab during the eye passes. */
     bool eye_view_reset = false;
+    /** @brief Stage 6: per-eye ZRenderView clones (0 off, 1 copy every frame, 2 copy once and keep). */
+    std::uint32_t eye_view_clone = 0U;
 
     /** @brief Converts `ipd_mm` into Glacier's metres representation (`0.0640f` for `64.0 mm`). */
     [[nodiscard]] constexpr float ipd_metres() const noexcept {
@@ -162,6 +164,9 @@ void SetInjectedTestKey(UINT vk) noexcept;
 
 /** @brief Test input: hold pad 0's right stick X at `rx` (0 = release) through XInputGetState. */
 void SetInjectedTurn(int rx) noexcept;
+
+/** @brief Test input: add `dx` to every DirectInput mouse X read (0 = stop). */
+void SetInjectedMouseTurn(int dx) noexcept;
 
 [[nodiscard]] ID3D12Device* CapturedD3D12Device() noexcept;
 

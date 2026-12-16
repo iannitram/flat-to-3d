@@ -530,6 +530,10 @@ thread_local bool t_scene_setup_ours = false;
 // Two-pass route (stages 4 and 5): 1 = the extra pass (into the dummy swapchain texture), 2 = the normal pass.
 thread_local int t_two_pass = 0;
 thread_local int t_eye = 0;
+// Per-eye ZRenderView clones (eye_view_clone). 0x1600 bytes covers every view offset seen (highest +0x154a).
+constexpr std::size_t kViewCloneBytes = 0x1600;
+void* g_eye_view[2]{nullptr, nullptr};
+bool g_eye_view_init[2]{false, false};
 thread_local void* t_pass_view = nullptr;  // the ZRenderView of the extra pass in flight
 std::atomic<std::uint32_t> g_proj_logs{0};
 std::atomic<float> g_eye_m00{0.0f};  // stage 6: 0 = left eye pass, 1 = right eye pass
@@ -976,7 +980,28 @@ void* __fastcall HookedSceneViewSetup(void* out_rect, void* arg2, void* viewport
             for (int eye = 0; eye < 2; ++eye) {
                 t_two_pass = 1;
                 t_eye = eye;
-                g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, render_view, flags, arg8, bind_dest,
+                void* eye_view = render_view;
+                // eye_view_clone: each eye renders with its own persistent copy of the ZRenderView, so anything the
+                // engine keeps per view (temporal history, previous-frame state) stays per eye.
+                // 1 = copy the main view into the clone every frame; 2 = copy once, then keep the clone's own state.
+                // Mode 2 crashes after a level load (the view holds per-level pointers); mode 1 is stable.
+                const std::uint32_t mode = ActiveConfig().eye_view_clone;
+                if (mode != 0U) {
+                    if (g_eye_view[eye] == nullptr) {
+                        g_eye_view[eye] = VirtualAlloc(nullptr, kViewCloneBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                        g_eye_view_init[eye] = false;
+                        Log("stereo: eye %d view clone %p (copy of %p, 0x%zx bytes, mode %u)", eye, g_eye_view[eye],
+                            render_view, kViewCloneBytes, mode);
+                    }
+                    if (g_eye_view[eye] != nullptr) {
+                        if (mode == 1U || !g_eye_view_init[eye]) {
+                            std::memcpy(g_eye_view[eye], render_view, kViewCloneBytes);
+                            g_eye_view_init[eye] = true;
+                        }
+                        eye_view = g_eye_view[eye];
+                    }
+                }
+                g_orig_scene_view_setup(out_rect, arg2, viewport, camera, arg5, eye_view, flags, arg8, bind_dest,
                                         arg10);
             }
             t_two_pass = 2;
