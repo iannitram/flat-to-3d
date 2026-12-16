@@ -4,7 +4,7 @@ Play installed PC games in **true stereoscopic 3D**, where the game draws two ca
 
 ## Ground rules
 
-True stereo (alternate-eye rendering counts only for a game with no two-real-views route, at 30+ real frames per eye), free and open-source tools, offline single-player games, and no head-steered game camera. See [the spec](SPEC.md), [the decisions](docs/notes/DECISIONS.md) and [the glossary](GLOSSARY.md).
+True stereo (two real views in the same frame; never alternate-eye rendering), free and open-source tools, offline single-player games, and no head-steered game camera. See [the spec](SPEC.md), [the decisions](docs/notes/DECISIONS.md) and [the glossary](GLOSSARY.md).
 
 > **Re-plan, 2026-12-06.** 1.0 moved from a Quest 2 to the glasses (rulings 56-72). The Quest-only code (link service, viewer) is still in `main` until its removal lands; see [the roadmap](docs/ROADMAP.md).
 

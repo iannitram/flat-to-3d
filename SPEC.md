@@ -91,7 +91,7 @@ Make each game draw true stereo and put both eyes side by side in one 3840x1080 
 - Controls: a gamepad through Steam Input for every game (ruling 2026-10-31).
 - Each game track starts with an offline check where it is still owed, then hook-point research on the installed game (ruling 52), then its route.
 - Spider-Man 2 follows ruling 69; `docs/spiderman2/plan.md` Steps 2-7 are the fallback. The DLLs build on the Z13 with clang-cl + xwin (ruling 21).
-- Alternate-eye rendering (ruling 44) counts as true stereo for 1.0, per game, only when no two-real-views route exists for that game; the bar then applies per eye.
+- Alternate-eye rendering is never used (ruling 78, superseding 44): every game draws two real views in the same frame.
 - ACE COMBAT 7 is not installed today (its library drive isn't mounted). Spider-Man 2, 007 First Light and Death Stranding 2 are installed on the Z13.
 - **Two faces, one engine** (rulings 39, 40, 62): the iced app links the engine crate; the Decky plugin's backend is the engine binary called with `--json`, and its TypeScript panel has no logic. Every word, colour, sort order and rule the faces show is an engine function. Shape: `docs/code-map.md`.
 - **The engine is Rust** (ruling 2026-10-26): one Cargo workspace; engine `crates/engine` (package `flat3d-inject`, binaries `flat3d-inject` and `flat3d-run`). Game DLLs are C++ or Rust, cross-built for Windows.

@@ -9,7 +9,7 @@ The project's words. Rulings are in `docs/notes/DECISIONS.md`; this page only sa
 | **flat** | A game played as shipped, one view, on the glasses or the laptop screen. |
 | **true stereo** | The game draws two camera views. Depth-buffer tricks do not count. |
 | **two real views** | Both views drawn for every frame. |
-| **alternate-eye** | One view drawn per frame, left and right in turn. Counts as true stereo only where a game has no two-real-views route. |
+| **alternate-eye** | One view drawn per frame, left and right in turn. Never used (ruling 78). |
 | **side by side (SBS)** | One picture holding the left view in its left half and the right view in its right half. |
 | **real frame** | A frame the game rendered, as opposed to one made by frame generation. |
 | **route** | The way one game is made to draw true stereo and put it side by side: a VR mod, a community fix, or a hook of our own. |

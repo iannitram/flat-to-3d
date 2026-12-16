@@ -37,6 +37,8 @@ Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; r
 
 ## Two-real-views vs alternate-eye assessment (rulings 44, 66, 71)
 
+*Ruling 78 (2026-12-15) supersedes ruling 44: alternate-eye is never used. The AER option below is kept as history only.*
+
 `SPEC.md` M37 and rulings 44, 66, and 71 define a strict two-tier execution rule for *DEATH STRANDING 2: ON THE BEACH* on the Strix Halo integrated GPU driving the Xreal One Pro glasses at `3840x1080` @ `60.00 Hz` (`1920x1080` per eye):
 
 1. **Primary target — `stereo_mode = dual` (two real views per engine frame, `>= 30` real fps):**
