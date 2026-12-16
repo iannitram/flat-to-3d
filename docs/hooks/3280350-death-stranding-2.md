@@ -173,9 +173,9 @@ matched once in the running game, two views turned on after the warm-up and game
 eyes side by side. Round 4 logged the process-start install (44 sites, 40 patches) and
 `two-views: on ... anti-aliasing and dynamic resolution off`; F9 then switched to flat
 (`two-views: off (flat); the game's single view is used`, the full single view on screen) and
-back to two views, both working. The round-5 changes (all sites validated before any write, the
-hook gated on a fully successful install, cleanup when two views cannot be built) have not run in
-the game yet.
+back to two views, both working. The round-5 build (all sites validated before any write, the
+hook gated on a fully successful install, cleanup when two views cannot be built) ran the same way:
+installed at process start, two views on, F9 to flat and back again working.
 
 **Not found uniquely:** none. Two sites had no unique forward pattern at the patched byte
 (`ComposePipeline`, `MainViewEarlyReturn`); their patterns start a few instructions earlier and

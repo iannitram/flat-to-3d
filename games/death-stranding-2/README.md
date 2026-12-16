@@ -124,7 +124,7 @@ runs flat (ruling 52).
 **Still owed:** the HUD. The game draws it once over the full side-by-side frame, so it spans both
 eyes; splitting it per eye is not done.
 
-**Live, 2026-12-15 (round-4 build):** installed at process start (44 sites, 40 patches), two
+**Live, 2026-12-15 (round-4 and round-5 builds):** installed at process start (44 sites, 40 patches), two
 views on with anti-aliasing and dynamic resolution off, both eyes rendered; `F9` switched to flat
 (the full single view on screen, the user's AA values back) and back to two views (after the
 300-frame warm-up), both working. If two views cannot be built for a frame, the hook does the same

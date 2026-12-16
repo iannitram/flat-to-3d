@@ -124,7 +124,7 @@ bool RebuildEyeCamera(std::uint8_t* rec, double eye_offset_m, double convergence
         std::memcpy(&vf, rec + two_views::kRecordFrustum, sizeof(vf));
         two_views::OffsetEyeFrustum(vf, eye_offset_m, convergence_m);
         alignas(16) std::uint8_t cam[two_views::kCameraStateBufferSize]{};
-        g_set_from_frustum(reinterpret_cast<decima::CameraState*>(cam), &vf);
+        if (!g_set_from_frustum(reinterpret_cast<decima::CameraState*>(cam), &vf)) return false;
         g_record_from_camera(rec, cam, rec + two_views::kRecordRect);
         std::memcpy(rec + two_views::kRecordPrevCamSnap, rec + two_views::kRecordCamSnap,
                     two_views::kCamSnapSize);
