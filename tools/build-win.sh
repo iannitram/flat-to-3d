@@ -22,9 +22,10 @@ while (($#)); do
     --ac7) build_target=ac7; shift ;;
     --control) build_target=control; shift ;;
     --aw2) build_target=aw2; shift ;;
+    --alters) build_target=alters; shift ;;
     --target)
       if (($# < 2)); then
-        printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, ac7, control, or aw2)' >&2
+        printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, ac7, control, aw2, or alters)' >&2
         exit 2
       fi
       build_target="$2"
@@ -42,9 +43,9 @@ while (($#)); do
 done
 
 case "$build_target" in
-  uevr|ds2|sm2|007|ac7|control|aw2) ;;
+  uevr|ds2|sm2|007|ac7|control|aw2|alters) ;;
   *)
-    printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, ac7, control, or aw2)\n' "$build_target" >&2
+    printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, ac7, control, aw2, or alters)\n' "$build_target" >&2
     exit 2
     ;;
 esac
@@ -170,6 +171,10 @@ fi
 
 if [[ "$build_target" == control ]]; then
   build_cmake_dll_target "control" "control-cmake" "version.dll" "control" "control-sbs"
+fi
+
+if [[ "$build_target" == alters ]]; then
+  build_cmake_dll_target "the-alters" "alters-cmake" "dxgi.dll" "the-alters" "alters"
 fi
 
 if [[ "$build_target" == aw2 ]]; then
