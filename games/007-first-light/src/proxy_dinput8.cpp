@@ -295,6 +295,7 @@ BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
             "flat3d-glacier: attached to 007FirstLight.exe (zero loader-lock LoadLibraryW; "
             "hooks arm on first dinput8 call)");
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        glaciersbs::RestoreDummyVtableHooks();
         glaciersbs::detour::Shutdown();
     }
     return TRUE;

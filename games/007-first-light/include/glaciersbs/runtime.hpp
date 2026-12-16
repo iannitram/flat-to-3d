@@ -54,6 +54,9 @@ struct GlacierConfig {
  */
 void Log(const char* fmt, ...);
 
+/** @brief Restores every `ZRenderVRDeviceDummy` vtable slot the DLL patched (rollback and unload). */
+void RestoreDummyVtableHooks() noexcept;
+
 /**
  * @brief Returns the active immutable configuration loaded from `Retail/flat3d-glacier.ini`.
  */

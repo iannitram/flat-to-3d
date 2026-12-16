@@ -39,6 +39,7 @@ MAP_27297822 = "Map for build 27297822 (1.4.0.0)"
 def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
     """Mechanically parses `docs/hooks/3768760-007-first-light.md` into verified vs lead sets."""
     verified_hex: set[int] = set()
+    current_build_hex: set[int] = set()
     verified_offsets: set[int] = set()
     verified_patterns: set[str] = set()
     lead_rvas: set[int] = set()
@@ -73,6 +74,9 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
             if is_verified:
                 if section == "Map":
                     verified_row_count += 1
+                else:
+                    for tok in hex_re.findall(line):
+                        current_build_hex.add(int(tok, 16))
                 # Exclude the 4 non-dummy scan mentions in row 7 ("four in functions outside the
                 # device code: 0xf53096 ...").
                 row_scan_part = line.split("four in functions outside the device code:", 1)[0]
@@ -114,6 +118,7 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
                 verified_hex.add(vt_off)
 
     return {
+        "current_build_hex": current_build_hex,
         "verified_row_count": verified_row_count,
         "verified_hex": verified_hex,
         "verified_offsets": verified_offsets,
@@ -179,6 +184,15 @@ class Glacier007Tests(unittest.TestCase):
                 )
                 # Every hex literal >= 0x100 in games/007-first-light/ must be a verified RVA,
                 # `.text` section bound, or verified Glacier struct/vtable offset.
+                # RVAs and other large values must be ones re-found on the current build (27297822),
+                # so an old-build address cannot pass because the original map still lists it.
+                if val >= 0x10000 and val != 0x3D83126F:
+                    self.assertIn(
+                        val,
+                        parsed["current_build_hex"],
+                        f"{path.relative_to(ROOT)} contains {token}, absent from the build 27297822 section "
+                        f"of docs/hooks/3768760-007-first-light.md",
+                    )
                 if val >= 0x100:
                     self.assertIn(
                         val,

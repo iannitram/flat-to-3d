@@ -54,7 +54,6 @@ struct GlacierZString {
 using RenderDevicePresentFn = void(__fastcall*)(void* render_device);
 using CameraDataReceiverFn = void(__fastcall*)(const void* camera_data, std::uint32_t view_index);
 using GetAppOptionBoolFn = bool(__fastcall*)(const GlacierZString* option_name, bool default_value);
-using DummySlot47Fn = void(__fastcall*)(void* dummy);
 
 // ZRenderVRDeviceDummy vtable method signatures (verified in Rows 2, 3, 4, 6, 7).
 using DummyGetIpdFn = float(__fastcall*)(const void* dummy);
@@ -82,7 +81,6 @@ CameraDataReceiverFn g_orig_camera_receiver = nullptr;
 GetAppOptionBoolFn g_orig_get_option_bool = nullptr;
 DummyGetModeFn g_orig_dummy_slot13 = nullptr;
 DummyGetViewCountFn g_orig_dummy_slot14 = nullptr;
-DummySlot47Fn g_orig_dummy_slot47 = nullptr;
 DummyIsHmdPresentFn g_orig_dummy_slot61 = nullptr;
 std::atomic<std::uint32_t> g_vr_option_log_count{0};
 
@@ -366,13 +364,6 @@ std::uint32_t __fastcall HookedDummySlot14(const void* dummy) {
     return g_orig_dummy_slot14 != nullptr ? g_orig_dummy_slot14(dummy) : 1U;
 }
 
-void __fastcall HookedDummySlot47(void* dummy) {
-    CaptureDummyFromSlot(dummy, 47);
-    if (g_orig_dummy_slot47 != nullptr) {
-        g_orig_dummy_slot47(dummy);
-    }
-}
-
 std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
     CaptureDummyFromSlot(dummy, 61);
     if (dummy != nullptr && g_desired_stereo3d.load(std::memory_order_relaxed)) {
@@ -383,6 +374,30 @@ std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
     return g_orig_dummy_slot61 != nullptr ? g_orig_dummy_slot61(dummy) : 0U;
 }
 
+struct VtablePatch {
+    void** entry = nullptr;
+    void* original = nullptr;
+};
+VtablePatch g_vtable_patches[4];
+std::size_t g_vtable_patch_count = 0;
+
+}  // namespace
+
+// Puts back every dummy vtable slot this DLL changed. Called on rollback and on DLL unload.
+void RestoreDummyVtableHooks() noexcept {
+    while (g_vtable_patch_count > 0) {
+        VtablePatch& p = g_vtable_patches[--g_vtable_patch_count];
+        DWORD old_protect = 0;
+        if (VirtualProtect(p.entry, sizeof(void*), PAGE_READWRITE, &old_protect) != FALSE) {
+            *p.entry = p.original;
+            DWORD unused = 0;
+            VirtualProtect(p.entry, sizeof(void*), old_protect, &unused);
+        }
+    }
+}
+
+namespace {
+
 bool HookDummyVtableSlot(void** vtable,
                          std::size_t slot,
                          void* hook_fn,
@@ -391,7 +406,13 @@ bool HookDummyVtableSlot(void** vtable,
     if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &old_protect) == FALSE) {
         return false;
     }
+    if (g_vtable_patch_count >= sizeof(g_vtable_patches) / sizeof(g_vtable_patches[0])) {
+        DWORD unused = 0;
+        VirtualProtect(&vtable[slot], sizeof(void*), old_protect, &unused);
+        return false;
+    }
     *out_orig = vtable[slot];
+    g_vtable_patches[g_vtable_patch_count++] = {&vtable[slot], vtable[slot]};
     vtable[slot] = hook_fn;
     DWORD dummy_prot = 0;
     VirtualProtect(&vtable[slot], sizeof(void*), old_protect, &dummy_prot);
@@ -636,6 +657,15 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         return false;
     }
 
+    if (!detour::InstallInline(reinterpret_cast<void*>(g_resolved.render_device_present.address),
+                               reinterpret_cast<void*>(&HookedRenderDevicePresent),
+                               reinterpret_cast<void**>(&g_orig_render_present))) {
+        Log("detour: failed to hook ZRenderDevice::Present; rolling back to flat");
+        detour::Shutdown();
+        return false;
+    }
+
+    // Vtable capture hooks go in last, after every inline hook succeeded, so no later failure can leave them behind.
     if (g_resolved.dummy_vtable.ok()) {
         auto** vtable = reinterpret_cast<void**>(g_resolved.dummy_vtable.address);
         const bool ok13 = HookDummyVtableSlot(
@@ -644,22 +674,15 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         const bool ok14 = HookDummyVtableSlot(
             vtable, 14, reinterpret_cast<void*>(&HookedDummySlot14),
             reinterpret_cast<void**>(&g_orig_dummy_slot14));
-        const bool ok47 = HookDummyVtableSlot(
-            vtable, 47, reinterpret_cast<void*>(&HookedDummySlot47),
-            reinterpret_cast<void**>(&g_orig_dummy_slot47));
         const bool ok61 = HookDummyVtableSlot(
             vtable, 61, reinterpret_cast<void*>(&HookedDummySlot61),
             reinterpret_cast<void**>(&g_orig_dummy_slot61));
-        Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 47=%d 61=%d]",
-            ok13 ? 1 : 0, ok14 ? 1 : 0, ok47 ? 1 : 0, ok61 ? 1 : 0);
-    }
-
-    if (!detour::InstallInline(reinterpret_cast<void*>(g_resolved.render_device_present.address),
-                               reinterpret_cast<void*>(&HookedRenderDevicePresent),
-                               reinterpret_cast<void**>(&g_orig_render_present))) {
-        Log("detour: failed to hook ZRenderDevice::Present; rolling back to flat");
-        detour::Shutdown();
-        return false;
+        if (!(ok13 && ok14 && ok61)) {
+            RestoreDummyVtableHooks();
+            Log("detour: a ZRenderVRDeviceDummy vtable slot could not be patched; all vtable slots restored");
+        }
+        Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 61=%d]",
+            ok13 ? 1 : 0, ok14 ? 1 : 0, ok61 ? 1 : 0);
     }
 
     Log("ruling-52: all 11 Glacier hook specs verified and 3 inline hooks installed cleanly");

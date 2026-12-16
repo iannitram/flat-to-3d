@@ -49,8 +49,8 @@ inline constexpr std::size_t kCheckedTextSize = 0x2bc17fc;
 
 /** @brief Row 1 (verified): `ZRenderVRDeviceDummy` `.rdata` vtable, COL, and RTTI type descriptor. */
 inline constexpr std::size_t kRvaDummyVtable = 0x2e79748;
-inline constexpr std::size_t kRvaDummyCol = 0x30aebe0;
-inline constexpr std::size_t kRvaDummyTypeDesc = 0x3a16268;
+inline constexpr std::size_t kRvaDummyCol = 0x316fb40;
+inline constexpr std::size_t kRvaDummyTypeDesc = 0x3b032a8;
 inline constexpr std::string_view kDummyRttiName = ".?AVZRenderVRDeviceDummy@@";
 
 /** @brief Row 1b (verified): `ZRenderVRDeviceBase` `.rdata` vtable and COL. */
