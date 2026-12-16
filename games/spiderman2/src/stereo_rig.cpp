@@ -239,7 +239,9 @@ constexpr uint64_t  kMapLookStaleFrames = 4;  // cleared once the map view has n
 std::mutex g_map_look_mutex;
 uint64_t g_map_look = 0;
 uint64_t g_map_look_frame = 0;
-// What place_eyes last wrote, per eye slot and for which eye view (a level load replaces the eye views).
+// What place_eyes last wrote, per eye slot and for which eye view (a level load replaces the eye views). Guarded by
+// g_look_write_mutex, which also covers the writes, so stop() cannot interleave with a frame placing the eyes.
+std::mutex g_look_write_mutex;
 void* g_look_eye[2]{};
 uint64_t g_look_written[2]{};
 
@@ -277,6 +279,8 @@ bool write_eye_look(void* eye, uint64_t look) noexcept {
 
 // Writes `want` into each eye view whose slot does not already hold it, or whose view was replaced by a level load.
 void apply_eye_look(void* const eyes[2], uint64_t want) noexcept {
+    std::lock_guard<std::mutex> lock(g_look_write_mutex);
+    if (g_stopping.load(std::memory_order_acquire)) return;
     for (unsigned i = 0; i < 2; ++i) {
         if (!eyes[i] || (g_look_eye[i] == eyes[i] && g_look_written[i] == want)) continue;
         if (!write_eye_look(eyes[i], want)) continue;  // not cached: retried next frame
@@ -308,15 +312,26 @@ void sync_eye_map_look(void* left_view, void* right_view) noexcept {
 
 // On stop: put the eyes back to no look and forget the map state.
 void reset_eye_map_look() noexcept {
-    void* const eyes[2] = {g_eye_views[0].load(std::memory_order_acquire), g_eye_views[1].load(std::memory_order_acquire)};
-    for (unsigned i = 0; i < 2; ++i) {
-        if (eyes[i] && g_look_eye[i] == eyes[i] && g_look_written[i] != 0) write_eye_look(eyes[i], 0);
-        g_look_eye[i] = nullptr;
-        g_look_written[i] = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_look_write_mutex);  // waits for an in-flight apply_eye_look
+        void* const eyes[2] = {g_eye_views[0].load(std::memory_order_acquire), g_eye_views[1].load(std::memory_order_acquire)};
+        for (unsigned i = 0; i < 2; ++i) {
+            if (eyes[i] && g_look_eye[i] == eyes[i] && g_look_written[i] != 0) write_eye_look(eyes[i], 0);
+            g_look_eye[i] = nullptr;
+            g_look_written[i] = 0;
+        }
     }
     std::lock_guard<std::mutex> lock(g_map_look_mutex);
     g_map_look = 0;
     g_map_look_frame = 0;
+}
+
+// An eye slot was removed or recreated: forget what was written there, even if the new view reuses the address.
+void forget_eye_look(unsigned slot) noexcept {
+    if (slot >= 2) return;
+    std::lock_guard<std::mutex> lock(g_look_write_mutex);
+    g_look_eye[slot] = nullptr;
+    g_look_written[slot] = 0;
 }
 
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
@@ -589,6 +604,7 @@ void hk_view_maintenance(void* manager) noexcept {
             if (void* existing = g_eye_views[i].load(std::memory_order_acquire);
                 existing && !is_owned_offscreen_view(existing)) {
                 g_eye_views[i].store(nullptr, std::memory_order_release);
+                forget_eye_look(i);
                 g_eye_resources[i].store(nullptr, std::memory_order_release);
                 SbsCompositor::instance().register_eye_texture(i, nullptr);
                 g_attempted_create = false;
@@ -638,6 +654,7 @@ void hk_view_maintenance(void* manager) noexcept {
                                 reinterpret_cast<uintptr_t>(created) + kViewProfileFlagsOffset),
                             kProfileActiveExposureFlags);
                         g_eye_views[i].store(created, std::memory_order_release);
+                        forget_eye_look(i);
                         Logger::instance().write(
                             "[flat3d-sm2] created offscreen eye[%u] %ux%u kind=%u view=%p occlusion=0x%llx",
                             i,
