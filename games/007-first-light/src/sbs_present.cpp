@@ -716,6 +716,8 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
 void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
     if (!ActiveConfig().pair_composite) return;
     void* tex[2]{StereoEyeTexture(0), StereoEyeTexture(1)};
+    // main_is_left: there is no left-eye extra pass; the left half comes from the game's own frame.
+    if (ActiveConfig().main_is_left && tex[0] == nullptr) tex[0] = tex[1];
     if (tex[0] == nullptr || tex[1] == nullptr || g_direct_queue == nullptr) return;
     ComPtr<IDXGISwapChain3> sc3;
     if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&sc3)))) return;
@@ -748,7 +750,8 @@ void CompositeStereoPair(IDXGISwapChain* swap_chain) noexcept {
             }
         }
     }
-    if (g_eye_res[0] == nullptr || g_eye_res[1] == nullptr || g_eye_res[0] == g_eye_res[1] ||
+    if (g_eye_res[0] == nullptr || g_eye_res[1] == nullptr ||
+        (g_eye_res[0] == g_eye_res[1] && !ActiveConfig().main_is_left) ||
         g_d3d12_device == nullptr || !g_ring.Init(g_d3d12_device)) {
         ReleaseSRWLockExclusive(&g_sbs_lock);
         return;
@@ -821,7 +824,8 @@ Texture2DArray eyeL : register(t0);
 Texture2DArray eyeR : register(t1);
 Texture2D hud : register(t2);
 SamplerState smp : register(s0);
-cbuffer C : register(b0) { float shift_uv; float hud_on; float ui_alpha; float pad1; };
+cbuffer C : register(b0) { float shift_uv; float hud_on; float ui_alpha; float main_left; };
+Texture2D ui : register(t3);
 struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V o; float2 t = float2((id << 1) & 2, id & 2);
@@ -830,6 +834,17 @@ V vs(uint id : SV_VertexID) {
 float4 ps(V i) : SV_Target {
     float x = i.uv.x * 2.0; bool right = x >= 1.0; float u = right ? x - 1.0 : x;
     float ue = right ? u - shift_uv : u + shift_uv;
+    if (main_left > 0.5) {
+        // Left half: the game's own frame (left eye, UI included). Right half: the right eye with the UI target.
+        if (!right) {
+            if (ue < 0.0 || ue > 1.0) return float4(0, 0, 0, 1);
+            return float4(hud.SampleLevel(smp, float2(ue, i.uv.y), 0).rgb, 1.0);
+        }
+        float3 cr = float3(0, 0, 0);
+        if (ue >= 0.0 && ue <= 1.0) cr = eyeR.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb;
+        float4 us = ui.SampleLevel(smp, float2(u, i.uv.y), 0);
+        return float4(cr * (1.0 - us.a) + us.rgb * us.a, 1.0);
+    }
     float3 c = float3(0, 0, 0);
     if (ue >= 0.0 && ue <= 1.0) {
         c = right ? eyeR.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb : eyeL.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb;
@@ -881,7 +896,7 @@ struct ShaderComposite {
             Log("composite: shader compile failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
             return false;
         }
-        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[0].DescriptorTable.NumDescriptorRanges = 1;
@@ -919,7 +934,7 @@ struct ShaderComposite {
             Log("composite: pipeline state failed");
             return false;
         }
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap))) ||
             FAILED(dev->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtv_heap)))) {
@@ -1301,7 +1316,7 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
 
     // 2. Descriptors for this ring slot.
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = sc.srv_heap->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += slot * 3U * sc.srv_inc;
+    cpu.ptr += slot * 4U * sc.srv_inc;
     for (int e = 0; e < 2; ++e) {
         ID3D12Resource* r = e == 0 ? eye_l : eye_r;
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
@@ -1321,7 +1336,7 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
         ID3D12Resource* src = sc.hud_tex.Get();
-        if (ui != nullptr) {
+        if (ui != nullptr && !ActiveConfig().main_is_left) {
             // The UI target is read as it is left after the frame (the frame-generation module reads it as a
             // shader resource too); typeless formats get their usual typed view.
             v.Format = TypedFormat(ui->GetDesc().Format);
@@ -1329,6 +1344,17 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h{cpu.ptr + 2U * sc.srv_inc};
         g_d3d12_device->CreateShaderResourceView(src, &v, h);
+        // t3: the UI target for the main_is_left right half (the HUD copy when it is not known).
+        D3D12_SHADER_RESOURCE_VIEW_DESC v3 = v;
+        ID3D12Resource* src3 = sc.hud_tex.Get();
+        v3.Format = bd.Format;
+        ID3D12Resource* u = g_ui_res.load(std::memory_order_acquire);
+        if (u != nullptr) {
+            v3.Format = TypedFormat(u->GetDesc().Format);
+            src3 = u;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE h3{cpu.ptr + 3U * sc.srv_inc};
+        g_d3d12_device->CreateShaderResourceView(src3, &v3, h3);
     }
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = sc.rtv_heap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += slot * sc.rtv_inc;
@@ -1339,11 +1365,12 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetGraphicsRootSignature(sc.root.Get());
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = sc.srv_heap->GetGPUDescriptorHandleForHeapStart();
-    gpu.ptr += slot * 3U * sc.srv_inc;
+    gpu.ptr += slot * 4U * sc.srv_inc;
     cl->SetGraphicsRootDescriptorTable(0, gpu);
     const D3D12_RESOURCE_DESC ed = eye_l->GetDesc();
     const float consts[4]{static_cast<float>(StereoConvergenceShiftPx()) / static_cast<float>(ed.Width),
-                          hud_on ? 1.0f : 0.0f, ui != nullptr ? 1.0f : 0.0f, 0.0f};
+                          hud_on ? 1.0f : 0.0f, ui != nullptr ? 1.0f : 0.0f,
+                          ActiveConfig().main_is_left ? 1.0f : 0.0f};
     cl->SetGraphicsRoot32BitConstants(1, 4, consts, 0);
     cl->SetPipelineState(sc.pso.Get());
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(bd.Width), static_cast<float>(bd.Height), 0.0f, 1.0f};

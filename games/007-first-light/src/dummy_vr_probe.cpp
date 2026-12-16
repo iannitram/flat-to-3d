@@ -982,7 +982,8 @@ void* __fastcall HookedSceneViewSetup(void* out_rect, void* arg2, void* viewport
         if (GateStage() >= 6U) {
             // Stereo pair: left eye, right eye (both extra passes into the swapchain's two textures), then the
             // game's normal pass last (it still feeds the HUD and post on the main destination).
-            for (int eye = 0; eye < 2; ++eye) {
+            // main_is_left: the game's own (normal) pass is the left eye, so only the right eye is an extra pass.
+            for (int eye = ActiveConfig().main_is_left ? 1 : 0; eye < 2; ++eye) {
                 t_two_pass = 1;
                 t_eye = eye;
                 void* eye_view = render_view;
@@ -1156,6 +1157,29 @@ std::uintptr_t __fastcall HookedSceneTraverse(void* arg1, void* arg2, void* came
     const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     if (t_two_pass == 1 && ret == g_ret_scene_traverse) {
         return ExtraPassTraverse(arg1, arg2, camera, arg4, render_view);
+    }
+    if (t_two_pass == 2 && ret == g_ret_scene_traverse && GateStage() >= 6U && ActiveConfig().main_is_left &&
+        camera != nullptr && g_spatial_table != nullptr && *g_spatial_table != nullptr) {
+        // The normal pass renders the left eye: its camera moves by -IPD/2 along camera right for this traversal
+        // only. Everything the game derives from its main view (world-space UI, visibility) stays the game's own.
+        const auto idx = static_cast<std::int64_t>(Rd<std::int32_t>(reinterpret_cast<std::uintptr_t>(camera) +
+                                                                    hooks::kOffsetCameraSpatialIndex));
+        const std::uint8_t* entry = *g_spatial_table + idx * 64;
+        float q[4];
+        std::memcpy(q, entry + hooks::kOffsetSpatialQuat, sizeof(q));
+        const float rx = 1.0f - 2.0f * (q[1] * q[1] + q[2] * q[2]);
+        const float ry = 2.0f * (q[0] * q[1] - q[3] * q[2]);
+        const float rz = 2.0f * (q[0] * q[2] + q[3] * q[1]);
+        const float d = -ActiveConfig().ipd_metres() * 0.5f;
+        auto* pos = reinterpret_cast<float*>(const_cast<std::uint8_t*>(entry) + hooks::kOffsetSpatialPos);
+        float saved[3];
+        std::memcpy(saved, pos, sizeof(saved));
+        pos[0] = saved[0] + d * rx;
+        pos[1] = saved[1] + d * ry;
+        pos[2] = saved[2] + d * rz;
+        const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+        std::memcpy(pos, saved, sizeof(saved));
+        return r;
     }
     if (t_two_pass == 2 && ret == g_ret_scene_traverse && GateStage() >= 6U) {
         // The normal pass: either run it (and keep its 0x18-byte result for later) or, with skip_normal_scene,

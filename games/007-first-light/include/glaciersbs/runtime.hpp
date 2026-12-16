@@ -65,6 +65,8 @@ struct GlacierConfig {
     float convergence_m = 2.0f;
     /** @brief Stage 6 test: skip the normal pass's scene traversal (the HUD-only frame experiment). */
     bool skip_normal_scene = false;
+    /** @brief Stage 6: the game's normal pass renders the left eye (camera at -IPD/2), one extra pass the right eye. */
+    bool main_is_left = false;
     /** @brief With skip_normal_scene: hand back a zeroed traversal result instead of the last real one. */
     bool skip_rect_zero = false;
     /** @brief With skip_normal_scene: run the normal pass with the camera lifted this many metres instead (0 = skip). */

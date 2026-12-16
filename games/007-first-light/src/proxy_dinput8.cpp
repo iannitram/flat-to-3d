@@ -117,6 +117,8 @@ void LoadIniConfig() {
             if (parsed >= 0.0f && parsed <= 1000.0f) g_config.convergence_m = parsed;
         } else if (key == "normal_lift_m") {
             g_config.normal_lift_m = std::strtof(val.c_str(), nullptr);
+        } else if (key == "main_is_left") {
+            g_config.main_is_left = (val == "1");
         } else if (key == "skip_rect_zero") {
             g_config.skip_rect_zero = (val == "1");
         } else if (key == "skip_normal_scene") {
