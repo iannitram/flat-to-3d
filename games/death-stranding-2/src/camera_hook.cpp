@@ -453,6 +453,105 @@ void ApplyFullQualityPatches() {
 }
 
 std::atomic<bool> g_two_view_armed{false};
+
+// #446 HUD per eye (flag ds2_hud_sbs.flag; Neon HUD sub-rect report 2026-12-15). Detour of the UI composite call at
+// 0x25d6dff (call 0x25d64f0: rs, ctx, sceneTex, uiTex, mode, scaledRect*, aaMode, flag): draw the UI texture squeezed into
+// each half of the spare UI render target group, then composite with that texture instead. Probe only, fixed RVAs.
+using U64 = std::uint64_t;
+using UiCompositeFn = void (*)(U64, U64, U64, U64, U64, U64, U64, U64);
+std::atomic<std::uint64_t> g_hud_calls{0};
+void HudComposite(U64 rs_, U64 ctx_, U64 scene, U64 ui, U64 mode, U64 scaled, U64 aa, U64 flag) {
+    auto* const rs = reinterpret_cast<std::uint8_t*>(rs_);
+    auto* const ctx = reinterpret_cast<std::uint8_t*>(ctx_);
+    const auto orig = reinterpret_cast<UiCompositeFn>(g_module_base + 0x25D64F0);
+    const auto bind_rtg = reinterpret_cast<std::uint8_t (*)(void*, void*)>(g_module_base + 0x20CDF00);
+    const auto clear_rtg = reinterpret_cast<void (*)(void*, const float* const*, std::uint8_t, float, std::uint8_t, std::uint8_t)>(g_module_base + 0x20CE400);
+    const auto quad_state = reinterpret_cast<void (*)(void*)>(g_module_base + 0x25E03E0);
+    const auto bind_tex = reinterpret_cast<void (*)(void*, U64, void*, U64, std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t, float, std::uint16_t)>(g_module_base + 0x20EB6D0);
+    const auto draw_quad = reinterpret_cast<void (*)(void*, std::int32_t, std::int32_t, std::int32_t, std::int32_t, const float*, const float*)>(g_module_base + 0x25E0590);
+    const auto set_blend = reinterpret_cast<void (*)(void*, const void*)>(g_module_base + 0x20CBDF0);
+    const bool active_a = rs[0x2b4] != 0;
+    auto* const spare_rtg = rs + (active_a ? 0x310 : 0x2b8);
+    void** const bank = *reinterpret_cast<void***>(rs + 0xd0);
+    void* const spare_rt = bank ? bank[active_a ? 1 : 0] : nullptr;
+    void* const spare_tex = spare_rt ? *reinterpret_cast<void**>(static_cast<std::uint8_t*>(spare_rt) + 0x10) : nullptr;
+    const std::int32_t W = *reinterpret_cast<std::int32_t*>(spare_rtg + 0), H = *reinterpret_cast<std::int32_t*>(spare_rtg + 4);
+    const std::uint64_t n = g_hud_calls.fetch_add(1) + 1;
+    if (n <= 2 || (n % 3000) == 0) Log("hud sbs: call %llu W=%d H=%d ui=%p spare=%p mode=%llu", static_cast<unsigned long long>(n), W, H, reinterpret_cast<void*>(ui), spare_tex, static_cast<unsigned long long>(mode));
+    if (!ui || !spare_tex || W <= 1 || H <= 0 || !g_two_view_armed.load()) { orig(rs_, ctx_, scene, ui, mode, scaled, aa, flag); return; }
+    std::uint8_t saved_blend[0x40], saved_ds[0x40];
+    const std::uint32_t saved_ref = *reinterpret_cast<std::uint32_t*>(ctx + 0x1170);
+    std::memcpy(saved_blend, ctx + 0x10c0, 0x40);
+    std::memcpy(saved_ds, ctx + 0x1100, 0x40);
+    bind_rtg(ctx, spare_rtg);
+    static const float kZero[4] = {0, 0, 0, 0};
+    const float* cols[8] = {kZero, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    clear_rtg(ctx, cols, 0, 1.0f, 0, 0);
+    quad_state(ctx);
+    // The game's own UI copy (0x25DFE80): BlitTextureShader [RS+0x778], Texture +0x780, Sampler +0x788, GammaControl +0x790.
+    void* const shader = *reinterpret_cast<void**>(rs + 0x778);
+    bind_tex(shader, *reinterpret_cast<U64*>(rs + 0x780), reinterpret_cast<void*>(ui), *reinterpret_cast<U64*>(rs + 0x788), 3, 1, 1, 1, 0.0f,
+             *reinterpret_cast<std::uint16_t*>(g_module_base + 0x41BDE54));
+    {
+        float g_a = 1.0f, g_b = 1.0f; std::uint8_t g_flag = 0;
+        void* const gm = *reinterpret_cast<void**>(g_module_base + 0xA1BB5A0);
+        if (gm) {
+            using GammaFn = void (*)(void*, std::uint8_t*, float*, float*);
+            reinterpret_cast<GammaFn>((*reinterpret_cast<void***>(gm))[0x48 / 8])(gm, &g_flag, &g_b, &g_a);
+        }
+        const U64 handle = *reinterpret_cast<U64*>(rs + 0x790);
+        alignas(16) float gamma[4] = {g_a, 1.0f, 1.0f, g_b};
+        void* slot[2] = {static_cast<std::uint8_t*>(shader) + (((handle >> 8) & 3) + 1) * 8, *reinterpret_cast<std::uint8_t**>(shader) + 0x70};
+        reinterpret_cast<void (*)(void*, U64, std::uint32_t, const float*)>(g_module_base + 0x2119630)(slot, handle, 4, gamma);
+    }
+    if (*reinterpret_cast<void**>(ctx + 0xd48) != shader) {
+        *reinterpret_cast<void**>(ctx + 0xd48) = shader;
+        ctx[0xd50] = shader ? *reinterpret_cast<std::uint8_t*>(*reinterpret_cast<std::uintptr_t*>(shader) + 0x30) : 0;
+    }
+    static const float kWhite[4] = {1, 1, 1, 1};
+    static const float kUv[4] = {0, 0, 1, 1};
+    const std::int32_t half = W / 2;
+    auto scissor = [&](std::int32_t a, std::int32_t b, std::int32_t c, std::int32_t d) {
+        auto* sc = reinterpret_cast<std::int32_t*>(ctx + 0x1150);
+        if (sc[0] != a || sc[1] != b || sc[2] != c || sc[3] != d) { *reinterpret_cast<std::uint32_t*>(ctx + 0x1180) |= 1u; sc[0] = a; sc[1] = b; sc[2] = c; sc[3] = d; }
+    };
+    scissor(0, 0, half, H); draw_quad(ctx, 0, 0, half, H, kWhite, kUv);
+    scissor(half, 0, W, H); draw_quad(ctx, half, 0, W - half, H, kWhite, kUv);
+    *reinterpret_cast<void**>(ctx + 0xd48) = nullptr; ctx[0xd50] = 0;
+    set_blend(ctx, saved_blend);
+    std::memcpy(ctx + 0x1100, saved_ds, 0x40);
+    if (*reinterpret_cast<std::uint32_t*>(ctx + 0x1170) != saved_ref) { *reinterpret_cast<std::uint32_t*>(ctx + 0x1170) = saved_ref; *reinterpret_cast<std::uint32_t*>(ctx + 0x1180) |= 4u; }
+    bind_rtg(ctx, nullptr);
+    orig(rs_, ctx_, scene, reinterpret_cast<U64>(spare_tex), mode, scaled, aa, flag);
+}
+
+bool InstallHudCallDetour() {
+    auto* const site = reinterpret_cast<std::uint8_t*>(g_module_base + 0x25D6DFF);
+    static constexpr std::uint8_t kOld[5] = {0xE8, 0xEC, 0xF6, 0xFF, 0xFF};
+    if (std::memcmp(site, kOld, 5) != 0) return false;
+    // A stub within +-2 GB of the call site: mov rax, imm64; jmp rax.
+    std::uint8_t* stub = nullptr;
+    for (std::uintptr_t a = (g_module_base - 0x10000000) & ~static_cast<std::uintptr_t>(0xFFFF); a > g_module_base - 0x70000000 && !stub; a -= 0x100000) {
+        stub = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    }
+    if (!stub) return false;
+    stub[0] = 0x48; stub[1] = 0xB8;
+    const std::uint64_t target = reinterpret_cast<std::uint64_t>(&HudComposite);
+    std::memcpy(stub + 2, &target, 8);
+    stub[10] = 0xFF; stub[11] = 0xE0;
+    FlushInstructionCache(GetCurrentProcess(), stub, 12);
+    const std::int64_t rel = reinterpret_cast<std::int64_t>(stub) - reinterpret_cast<std::int64_t>(site + 5);
+    if (rel > INT32_MAX || rel < INT32_MIN) return false;
+    DWORD prot = 0;
+    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &prot)) return false;
+    const std::int32_t r32 = static_cast<std::int32_t>(rel);
+    std::memcpy(site + 1, &r32, 4);
+    VirtualProtect(site, 5, prot, &prot);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    return true;
+}
+
+
 std::atomic<std::uint64_t> g_set_views_calls{0};
 using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
 SourceSetFn g_orig_source_set = nullptr;
@@ -1053,6 +1152,7 @@ bool InstallDecimaCameraHooks() {
                     }
                 }
                 if (GetFileAttributesA("ds2_sbs_full.flag") != INVALID_FILE_ATTRIBUTES) ApplyFullQualityPatches();
+                if (GetFileAttributesA("ds2_hud_sbs.flag") != INVALID_FILE_ATTRIBUTES) Log("hud sbs: call detour %s", InstallHudCallDetour() ? "installed" : "NOT installed");
                 Log("graph-probe: hook %s",
                     InstallPrologueTrampoline(graph, kGraphPrologue, sizeof(kGraphPrologue), reinterpret_cast<void*>(&HookCreateRenderSceneJobGraph),
                                               reinterpret_cast<void**>(&g_orig_graph)) ? "installed" : "NOT installed (bytes differ)");
