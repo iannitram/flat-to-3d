@@ -1328,45 +1328,52 @@ DXGI_FORMAT TypedFormat(DXGI_FORMAT f) noexcept {
 // copies the UI target (the HUD-less frame); the composite takes the frame's pixels only where they differ from it.
 constexpr D3D12_RESOURCE_STATES kShaderRead =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-ComPtr<ID3D12Resource> g_ui_before;              // HUD-less copy of the UI target (COPY_DEST between uses)
-std::atomic<bool> g_ui_before_taken{false};      // copied since the last Present
+// The copy texture is made on the Present thread and never freed while the game may record a copy into it (an old
+// one is leaked on a size change). The draw hook only records the copy: no lock, no resource creation, no logging.
+std::atomic<ID3D12Resource*> g_ui_before{nullptr};  // HUD-less copy of the UI target (COPY_DEST between uses)
+std::atomic<bool> g_ui_before_taken{false};          // copied since the last Present
 std::atomic<std::uint64_t> g_ui_before_copies{0};
-SRWLOCK g_ui_before_lock = SRWLOCK_INIT;
 
 std::uint32_t RightUiMode() noexcept {
     const int live = g_right_ui_live.load(std::memory_order_relaxed);
     return live >= 0 ? static_cast<std::uint32_t>(live) : ActiveConfig().right_ui;
 }
 
+// Present thread: make (or remake) the copy texture to match the UI target.
+void EnsureUiBefore(ID3D12Device* dev) noexcept {
+    ID3D12Resource* ui = g_ui_res.load(std::memory_order_acquire);
+    if (ui == nullptr || dev == nullptr) return;
+    const D3D12_RESOURCE_DESC ud = ui->GetDesc();
+    ID3D12Resource* cur = g_ui_before.load(std::memory_order_acquire);
+    if (cur != nullptr) {
+        const D3D12_RESOURCE_DESC cd = cur->GetDesc();
+        if (cd.Width == ud.Width && cd.Height == ud.Height && cd.Format == ud.Format) return;
+    }
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC d = ud;
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    d.MipLevels = 1;
+    d.DepthOrArraySize = 1;
+    ID3D12Resource* made = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                            IID_PPV_ARGS(&made)))) {
+        Log("ui-before: copy texture failed");
+        return;
+    }
+    g_ui_before_copies.store(0, std::memory_order_relaxed);
+    g_ui_before.store(made, std::memory_order_release);
+    Log("ui-before: copy texture %llux%u fmt %u", static_cast<unsigned long long>(d.Width), d.Height,
+        static_cast<unsigned>(d.Format));
+}
+
 // From the draw hook, before the first UI draw of the frame into the UI target: copy it on the game's list.
 void CopyUiBefore(ID3D12GraphicsCommandList* cl, ID3D12Resource* ui) noexcept {
+    ID3D12Resource* dst = g_ui_before.load(std::memory_order_acquire);
+    if (dst == nullptr || ui != g_ui_res.load(std::memory_order_relaxed)) return;
     if (g_ui_before_taken.exchange(true, std::memory_order_acq_rel)) return;
-    AcquireSRWLockExclusive(&g_ui_before_lock);
-    const D3D12_RESOURCE_DESC ud = ui->GetDesc();
-    if (!g_ui_before || g_ui_before->GetDesc().Width != ud.Width || g_ui_before->GetDesc().Height != ud.Height ||
-        g_ui_before->GetDesc().Format != ud.Format) {
-        g_ui_before.Reset();
-        ComPtr<ID3D12Device> dev;
-        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
-        D3D12_RESOURCE_DESC d = ud;
-        d.Flags = D3D12_RESOURCE_FLAG_NONE;
-        d.MipLevels = 1;
-        d.DepthOrArraySize = 1;
-        if (FAILED(cl->GetDevice(IID_PPV_ARGS(&dev))) ||
-            FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                IID_PPV_ARGS(&g_ui_before)))) {
-            g_ui_before.Reset();
-            ReleaseSRWLockExclusive(&g_ui_before_lock);
-            Log("ui-before: copy texture failed");
-            return;
-        }
-        Log("ui-before: copy texture %llux%u fmt %u", static_cast<unsigned long long>(d.Width), d.Height,
-            static_cast<unsigned>(d.Format));
-    }
     Barrier(cl, ui, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    cl->CopyResource(g_ui_before.Get(), ui);
+    cl->CopyResource(dst, ui);
     Barrier(cl, ui, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    ReleaseSRWLockExclusive(&g_ui_before_lock);
     g_ui_before_copies.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1393,10 +1400,11 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     Barrier(cl, eye_l, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Barrier(cl, eye_r, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     const std::uint32_t right_ui = RightUiMode();
-    // The HUD-less copy (the latest one taken; the lock keeps it alive until the composite list is recorded).
-    AcquireSRWLockShared(&g_ui_before_lock);
-    ID3D12Resource* hudless = right_ui >= 2U && g_ui_before_copies.load(std::memory_order_acquire) != 0U ? g_ui_before.Get()
-                                                                                                    : nullptr;
+    // The HUD-less copy (the latest one taken).
+    if (right_ui == 2U) EnsureUiBefore(g_d3d12_device);
+    ID3D12Resource* hudless = right_ui >= 2U && g_ui_before_copies.load(std::memory_order_acquire) != 0U
+                                  ? g_ui_before.load(std::memory_order_acquire)
+                                  : nullptr;
     if (hudless != nullptr) Barrier(cl, hudless, 0, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
 
     // 2. Descriptors for this ring slot.
@@ -1479,7 +1487,6 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     Barrier(cl, eye_l, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
     Barrier(cl, eye_r, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
     if (hudless != nullptr) Barrier(cl, hudless, 0, kShaderRead, D3D12_RESOURCE_STATE_COPY_DEST);
-    ReleaseSRWLockShared(&g_ui_before_lock);
     const bool capture = ActiveConfig().capture_every != 0U && g_capture.Init(g_d3d12_device, eye_l, backbuffer);
     if (capture) g_capture.Schedule(cl, eye_l, eye_r, sc.hud_tex.Get(), backbuffer, eye_state);
     Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
