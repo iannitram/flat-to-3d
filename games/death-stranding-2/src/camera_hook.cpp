@@ -350,6 +350,31 @@ bool CameraStateSetFromFrustumHook(decima::CameraState* dst, const decima::ViewF
     return g_orig_camera_state_set_from_frustum(dst, src);
 }
 
+// Crash logger (probe builds): the first few access violations / illegal instructions in DS2.exe or our module, with
+// the faulting RVA, the address touched, and a short stack, logged before the game's own crash handler runs.
+LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* info) {
+    static std::atomic<int> logged{0};
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const auto rip = static_cast<std::uintptr_t>(info->ContextRecord->Rip);
+    if (rip < g_module_base || rip >= g_module_end || logged.fetch_add(1) >= 3) return EXCEPTION_CONTINUE_SEARCH;
+    const auto touched = info->ExceptionRecord->NumberParameters >= 2 ? info->ExceptionRecord->ExceptionInformation[1] : 0;
+    char line[512]; int at = 0;
+    const auto* sp = reinterpret_cast<const std::uintptr_t*>(info->ContextRecord->Rsp);
+    for (int i = 0; i < 64 && at < 480; ++i) {
+        std::uintptr_t v = 0;
+        __try { v = sp[i]; } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+        if (v >= g_module_base && v < g_module_end) at += std::snprintf(line + at, sizeof(line) - at, " +0x%llX", static_cast<unsigned long long>(v - g_module_base));
+    }
+    Log("CRASH code=0x%08lX at DS2.exe+0x%llX touching 0x%llX rcx=0x%llX rdx=0x%llX r8=0x%llX thread %lu; stack-scan:%s", code,
+        static_cast<unsigned long long>(rip - g_module_base), static_cast<unsigned long long>(touched),
+        static_cast<unsigned long long>(info->ContextRecord->Rcx), static_cast<unsigned long long>(info->ContextRecord->Rdx),
+        static_cast<unsigned long long>(info->ContextRecord->R8), GetCurrentThreadId(), line);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix, std::size_t copy_len,
                                void* hook_fn, void** out_orig_fn);
 
@@ -440,6 +465,35 @@ std::uint64_t HookSetViews(void* self, void* views, void* count, void* a4, void*
                 dumped_view = true;
             } __except (EXCEPTION_EXECUTE_HANDLER) { Log("setviews-probe: view dump faulted"); dumped_view = true; }
         }
+    }
+    // #446 two-view test (file ds2_two_views.flag beside DS2.exe). List entries are 16 bytes {RenderSystem*, view
+    // record*} (built at 0x25d4060); each view needs its own 0xA60-byte record. View 1 gets a copy of the game's
+    // record 0 (same camera and rect for this first test), count 2.
+    static const bool two = GetFileAttributesA("ds2_two_views.flag") != INVALID_FILE_ATTRIBUTES;
+    if (two && views != nullptr && n == 1) {
+        struct Entry { void* rs; std::uint8_t* rec; };
+        static Entry list2[2]{};
+        alignas(16) static std::uint8_t rec1[0xA60]{};
+        const Entry* game = static_cast<const Entry*>(views);
+        bool ok = false;
+        __try {
+            std::memcpy(rec1, game[0].rec, sizeof(rec1));
+            list2[0] = game[0];
+            list2[1] = Entry{game[0].rs, rec1};
+            ok = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+        static std::uint64_t said = 0;
+        if (ok && (said++ % 3000) == 0) Log("two-view test: count 2 (rs=%p rec0=%p rec1=%p)", game[0].rs, static_cast<void*>(game[0].rec), static_cast<void*>(rec1));
+        if (ok) return g_orig_set_views(self, list2, reinterpret_cast<void*>(static_cast<std::uintptr_t>(2)), a4, a5, a6, a7, a8);
+    }
+    // #446 shortcut test (file ds2_same_view_twice.flag beside DS2.exe): the same entry twice, count 2.
+    static const bool twice = GetFileAttributesA("ds2_same_view_twice.flag") != INVALID_FILE_ATTRIBUTES;
+    if (twice && views != nullptr && n == 1) {
+        static void* list2[2]{};
+        list2[0] = list2[1] = *static_cast<void**>(views);
+        static bool said = false;
+        if (!said) { said = true; Log("setviews-probe: TEST same view twice, count 2"); }
+        return g_orig_set_views(self, list2, reinterpret_cast<void*>(static_cast<std::uintptr_t>(2)), a4, a5, a6, a7, a8);
     }
     return g_orig_set_views(self, views, count, a4, a5, a6, a7, a8);
 }
@@ -597,6 +651,7 @@ bool InstallDecimaCameraHooks() {
                 static constexpr std::uint8_t kGraphPrologue[] = {0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41, 0x54, 0x49, 0x8D, 0xAB, 0xC8, 0xFE, 0xFF, 0xFF};
                 const std::uintptr_t graph = g_module_base + 0x25A8E80;  // probe only: fixed RVA for 1.10.89.0, prologue checked
                 static constexpr std::uint8_t kSetViewsPrologue[] = {0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0xB8, 0x00, 0x10, 0x00, 0x00};
+                AddVectoredExceptionHandler(1, &CrashLogger);
                 Log("setviews-probe: hook %s",
                     InstallPrologueTrampoline(g_module_base + 0x25A7840, kSetViewsPrologue, sizeof(kSetViewsPrologue),
                                               reinterpret_cast<void*>(&HookSetViews), reinterpret_cast<void**>(&g_orig_set_views)) ? "installed" : "NOT installed (bytes differ)");
