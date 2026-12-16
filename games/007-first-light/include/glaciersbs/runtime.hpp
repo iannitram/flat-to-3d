@@ -86,6 +86,25 @@ struct GlacierConfig {
     std::uint32_t hud_depth_w = 0U;
     std::uint32_t hud_depth_h = 0U;
     float hud_depth_value = 1.0f;
+    /** @brief Composite the UI pass's own target (found by the draw probe) with its alpha, not the backbuffer. */
+    bool hud_from_ui = false;
+    /** @brief Skip draws into the UI pass's target that have a depth buffer bound (world-space UI, the bands). */
+    std::uint32_t skip_ui_depth_draws = 0U;
+    /** @brief Skip draws into the UI target with this many vertices/indices or more (0 = off). */
+    std::uint32_t skip_ui_min_count = 0U;
+    /** @brief Only those without a depth buffer bound. */
+    bool skip_ui_min_count_no_depth = false;
+    /** @brief Draw probe: hook pipeline creation, render targets and draws; log draws per pixel shader hash. */
+    bool draw_probe = false;
+    /** @brief Draw probe: the target size whose draws are listed one by one. */
+    std::uint32_t draw_log_w = 1920U;
+    std::uint32_t draw_log_h = 1200U;
+    /** @brief Skip draws with these pixel shader hashes (0 = unused), only into skip_rt_w x skip_rt_h if set. */
+    std::uint64_t skip_ps_hash[4]{};
+    /** @brief Skip draws made under GPU events (PIX markers) whose name contains one of these. */
+    char skip_event[4][40]{};
+    std::uint32_t skip_rt_w = 0U;
+    std::uint32_t skip_rt_h = 0U;
     /** @brief Which clears of that size to replace, numbered from 0 after each Present (bit n = clear n). */
     std::uint32_t hud_depth_mask = 0U;
     /** @brief GPU capture (Present): read the eye textures back every N presents (0 = off). */

@@ -133,6 +133,38 @@ void LoadIniConfig() {
             g_config.hud_depth_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
         } else if (key == "hud_depth_h") {
             g_config.hud_depth_h = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "skip_ui_min_count_no_depth") {
+            g_config.skip_ui_min_count_no_depth = (val == "1");
+        } else if (key == "skip_ui_min_count") {
+            g_config.skip_ui_min_count = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "skip_ui_depth_draws") {
+            g_config.skip_ui_depth_draws = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "hud_from_ui") {
+            g_config.hud_from_ui = (val == "1");
+        } else if (key == "draw_probe") {
+            g_config.draw_probe = (val == "1");
+        } else if (key == "draw_log_w") {
+            g_config.draw_log_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "draw_log_h") {
+            g_config.draw_log_h = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "skip_rt_w") {
+            g_config.skip_rt_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "skip_rt_h") {
+            g_config.skip_rt_h = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key.rfind("skip_event", 0) == 0) {
+            for (auto& slot : g_config.skip_event) {
+                if (slot[0] == '\0') {
+                    std::snprintf(slot, sizeof(slot), "%s", val.c_str());
+                    break;
+                }
+            }
+        } else if (key.rfind("skip_ps_hash", 0) == 0) {
+            for (auto& slot : g_config.skip_ps_hash) {
+                if (slot == 0) {
+                    slot = std::strtoull(val.c_str(), nullptr, 16);
+                    break;
+                }
+            }
         } else if (key == "hud_depth_mask") {
             g_config.hud_depth_mask = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 0));
         } else if (key == "hud_depth_value") {

@@ -516,7 +516,16 @@ std::size_t g_key_next = 0;
 std::uint64_t g_turn_until = 0;
 std::uint64_t g_mouse_until = 0;
 
+std::atomic<ID3D12Resource*> g_ui_res{nullptr};  // the UI pass's target (draw probe)
+std::atomic<std::uint32_t> g_ui_draw_index{0};     // draws into it since the last Present
 void LogClearStats() noexcept;
+void LogDrawStats() noexcept;
+void SetSkipHash(std::uint64_t h) noexcept;
+void SetUiMinCount(std::uint32_t n, bool no_depth_only) noexcept;
+void SetUiSkip(const char* arg) noexcept;
+std::uint64_t ListedPipeline(std::uint32_t n) noexcept;
+std::uint64_t WindowPipeline(std::uint32_t n) noexcept;
+void SetSkipEvent(const char* text) noexcept;
 void NoteDepthFrame() noexcept;
 void SetHudDepthMask(std::uint32_t mask) noexcept;
 
@@ -583,6 +592,7 @@ void LogFrameRate() noexcept {
         for (PresentCaller& c : g_present_callers) c = PresentCaller{};
         g_quick_presents = 0;
         if (ActiveConfig().depth_clear_hooks) LogClearStats();
+        if (ActiveConfig().draw_probe) LogDrawStats();
         g_fps_window_start = now;
         g_fps_window_presents = 0;
     }
@@ -613,6 +623,48 @@ void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
                     const long n = std::strtol(end, nullptr, 10);
                     g_mouse_until = present_no + static_cast<std::uint64_t>(n > 0 ? n : 300);
                     SetInjectedMouseTurn(static_cast<int>(v));
+                    continue;
+                }
+                if (line[0] == 'R') {  // "R <bit>", "R <a>-<b>", "R -1": UI-target draw-number skipping
+                    SetUiSkip(line + 1);
+                    continue;
+                }
+                if (line[0] == 'C') {  // "C <n>" / "C <n> n": skip UI-target draws with n+ vertices ("n": no depth only)
+                    char* end = nullptr;
+                    const unsigned long n = std::strtoul(line + 1, &end, 10);
+                    SetUiMinCount(static_cast<std::uint32_t>(n), end != nullptr && std::strchr(end, 'n') != nullptr);
+                    continue;
+                }
+                if (line[0] == 'E') {  // "E <text>": skip draws under events containing text ("E" alone clears)
+                    char* t = line + 1;
+                    while (*t == ' ') ++t;
+                    char* end = t + std::strlen(t);
+                    while (end > t && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = '\0';
+                    SetSkipEvent(t);
+                    continue;
+                }
+                if (line[0] == 'P') {  // "P <hex hash>": skip draws with that pixel shader ("P 0" clears);
+                    // "P #<n>": the n-th pipeline (from 0) in the output-size draw list, in order of first draw
+                    const char* t = line + 1;
+                    while (*t == ' ') ++t;
+                    if (*t == '@' && t[1] == 'b') {  // "P @b<bit>": every listed pipeline from index 2 with that bit set
+                        SetSkipHash(0);
+                        const std::uint32_t bit = static_cast<std::uint32_t>(std::strtoul(t + 2, nullptr, 10));
+                        for (std::uint32_t k = 2; k < 64U; ++k) {
+                            if (((k >> bit) & 1U) != 0U) {
+                                const std::uint64_t h = WindowPipeline(k);
+                                if (h != 0) SetSkipHash(h);
+                            }
+                        }
+                    } else if (*t == '@') {  // "P @<n>": the n-th pipeline of the last logged output-size list
+                        SetSkipHash(0);
+                        SetSkipHash(WindowPipeline(static_cast<std::uint32_t>(std::strtoul(t + 1, nullptr, 10))));
+                    } else if (*t == '#') {
+                        SetSkipHash(0);
+                        SetSkipHash(ListedPipeline(static_cast<std::uint32_t>(std::strtoul(t + 1, nullptr, 10))));
+                    } else {
+                        SetSkipHash(std::strtoull(t, nullptr, 16));
+                    }
                     continue;
                 }
                 if (line[0] == 'D') {  // "D <mask>": hud_depth_mask (which same-size depth clears to replace)
@@ -769,7 +821,7 @@ Texture2DArray eyeL : register(t0);
 Texture2DArray eyeR : register(t1);
 Texture2D hud : register(t2);
 SamplerState smp : register(s0);
-cbuffer C : register(b0) { float shift_uv; float hud_on; float pad0; float pad1; };
+cbuffer C : register(b0) { float shift_uv; float hud_on; float ui_alpha; float pad1; };
 struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V o; float2 t = float2((id << 1) & 2, id & 2);
@@ -782,7 +834,12 @@ float4 ps(V i) : SV_Target {
     if (ue >= 0.0 && ue <= 1.0) {
         c = right ? eyeR.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb : eyeL.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb;
     }
-    float3 h = hud.SampleLevel(smp, float2(u, i.uv.y), 0).rgb * hud_on;
+    float4 hs = hud.SampleLevel(smp, float2(u, i.uv.y), 0);
+    if (ui_alpha > 0.5) {
+        float ua = hs.a * hud_on;
+        return float4(c * (1.0 - ua) + hs.rgb * ua, 1.0);
+    }
+    float3 h = hs.rgb * hud_on;
     float a = saturate(max(h.r, max(h.g, h.b)) * 1.5);
     return float4(c * (1.0 - a) + h, 1.0);
 }
@@ -1211,6 +1268,16 @@ void GpuCapture::Process(CaptureSlot& s) noexcept {
                           static_cast<unsigned long long>(s.seq), detail[0], detail[1]);
 }
 
+DXGI_FORMAT TypedFormat(DXGI_FORMAT f) noexcept {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default: return f;
+    }
+}
+
 // Returns true if it drew; false to fall back to the copy composite.
 bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept {
     const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
@@ -1246,14 +1313,22 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
         D3D12_CPU_DESCRIPTOR_HANDLE h{cpu.ptr + static_cast<SIZE_T>(e) * sc.srv_inc};
         g_d3d12_device->CreateShaderResourceView(r, &v, h);
     }
+    ID3D12Resource* ui = ActiveConfig().hud_from_ui ? g_ui_res.load(std::memory_order_acquire) : nullptr;
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
         v.Format = bd.Format;
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
+        ID3D12Resource* src = sc.hud_tex.Get();
+        if (ui != nullptr) {
+            // The UI target is read as it is left after the frame (the frame-generation module reads it as a
+            // shader resource too); typeless formats get their usual typed view.
+            v.Format = TypedFormat(ui->GetDesc().Format);
+            src = ui;
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE h{cpu.ptr + 2U * sc.srv_inc};
-        g_d3d12_device->CreateShaderResourceView(sc.hud_tex.Get(), &v, h);
+        g_d3d12_device->CreateShaderResourceView(src, &v, h);
     }
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = sc.rtv_heap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += slot * sc.rtv_inc;
@@ -1268,7 +1343,7 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     cl->SetGraphicsRootDescriptorTable(0, gpu);
     const D3D12_RESOURCE_DESC ed = eye_l->GetDesc();
     const float consts[4]{static_cast<float>(StereoConvergenceShiftPx()) / static_cast<float>(ed.Width),
-                          hud_on ? 1.0f : 0.0f, 0.0f, 0.0f};
+                          hud_on ? 1.0f : 0.0f, ui != nullptr ? 1.0f : 0.0f, 0.0f};
     cl->SetGraphicsRoot32BitConstants(1, 4, consts, 0);
     cl->SetPipelineState(sc.pso.Get());
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(bd.Width), static_cast<float>(bd.Height), 0.0f, 1.0f};
@@ -1494,6 +1569,10 @@ void NoteDepthFrame() noexcept {
         init = true;
         g_depth_mask.store(ActiveConfig().hud_depth_mask, std::memory_order_relaxed);
     }
+    const std::uint32_t ui_draws = g_ui_draw_index.exchange(0, std::memory_order_relaxed);
+    if (ui_draws != 0U && g_present_count.load(std::memory_order_relaxed) % 600U == 0U) {
+        Log("draws: %u draws into the UI target before this Present", ui_draws);
+    }
     const std::uint32_t n = g_depth_clear_index.exchange(0, std::memory_order_relaxed);
     const std::uint32_t left = g_depth_order_logs.load(std::memory_order_relaxed);
     if (left > 0U) {
@@ -1545,6 +1624,540 @@ void HookDepthClears(ID3D12Device* dev) noexcept {
     Log("dxgi: depth view/clear hooks %d %d", a ? 1 : 0, b ? 1 : 0);
 }
 
+// Draw probe (#294 gates 9): which pipelines draw into which render-target sizes, by pixel-shader hash, so the draws
+// that make the wavy bands in the normal pass can be found and skipped. draw_probe=1 installs the hooks and logs the
+// busiest (shader hash, target size) pairs with the frame rate; skip_ps_hash (ini, or key-file "P <hash>"; "P 0"
+// clears) skips draws with those pixel shaders, only into skip_rt_w x skip_rt_h targets when those are set.
+constexpr std::size_t kDevCreateGraphicsPso = 10;
+constexpr std::size_t kDevCreateRtv = 20;
+constexpr std::size_t kClDrawInstanced = 12;
+constexpr std::size_t kClDrawIndexedInstanced = 13;
+constexpr std::size_t kClSetPipelineState = 25;
+constexpr std::size_t kClOMSetRenderTargets = 46;
+constexpr std::size_t kClBeginEvent = 57;
+constexpr std::size_t kClExecuteIndirect = 59;
+using CreatePsoFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
+using CreateRtvFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*,
+                                             D3D12_CPU_DESCRIPTOR_HANDLE);
+using DrawInstFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
+using DrawIdxFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
+using SetPsoFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
+using OmSetRtFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL,
+                                           const D3D12_CPU_DESCRIPTOR_HANDLE*);
+using BeginEventFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const void*, UINT);
+using ExecIndirectFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandSignature*, UINT,
+                                                ID3D12Resource*, UINT64, ID3D12Resource*, UINT64);
+CreatePsoFn g_orig_create_pso = nullptr;
+CreateRtvFn g_orig_create_rtv = nullptr;
+DrawInstFn g_orig_draw_inst = nullptr;
+DrawIdxFn g_orig_draw_idx = nullptr;
+SetPsoFn g_orig_set_pso = nullptr;
+OmSetRtFn g_orig_om_set_rt = nullptr;
+BeginEventFn g_orig_begin_event = nullptr;
+ExecIndirectFn g_orig_exec_indirect = nullptr;
+
+// Small open-addressing maps (pointer key -> value), guarded by one SRW lock each.
+template <typename V, std::size_t N>
+struct PtrMap {
+    struct E {
+        std::uintptr_t k = 0;
+        V v{};
+    };
+    E e[N];
+    SRWLOCK lock = SRWLOCK_INIT;
+    static std::size_t Slot(std::uintptr_t k) noexcept { return static_cast<std::size_t>((k >> 4) * 2654435761ULL) % N; }
+    void Put(std::uintptr_t k, const V& v) noexcept {
+        AcquireSRWLockExclusive(&lock);
+        std::size_t i = Slot(k);
+        for (std::size_t n = 0; n < N; ++n, i = (i + 1) % N) {
+            if (e[i].k == k || e[i].k == 0) {
+                e[i].k = k;
+                e[i].v = v;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&lock);
+    }
+    bool Get(std::uintptr_t k, V* out) noexcept {
+        bool found = false;
+        AcquireSRWLockShared(&lock);
+        std::size_t i = Slot(k);
+        for (std::size_t n = 0; n < N; ++n, i = (i + 1) % N) {
+            if (e[i].k == k) {
+                *out = e[i].v;
+                found = true;
+                break;
+            }
+            if (e[i].k == 0) break;
+        }
+        ReleaseSRWLockShared(&lock);
+        return found;
+    }
+};
+struct RtInfo {
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    ID3D12Resource* res = nullptr;
+};
+struct ClState {
+    std::uint64_t ps_hash = 0;
+    std::uint32_t rt_w = 0;
+    std::uint32_t rt_h = 0;
+    ID3D12Resource* rt_res = nullptr;
+    bool has_dsv = false;
+    std::uint32_t depth = 0;      // event nesting depth
+    char ev[3][40]{};             // the innermost three event names (ev[0] = innermost)
+};
+PtrMap<std::uint64_t, 16384> g_pso_hash;  // PSO -> pixel shader hash (first 8 bytes of the container hash)
+PtrMap<RtInfo, 16384> g_rtv_info;         // RTV descriptor -> target size
+PtrMap<ClState, 1024> g_cl_state;         // command list -> current PS hash and RT0 size
+
+struct EventStat {
+    char name[40]{};
+    char parent[40]{};
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    std::uint32_t draws = 0;
+    std::uint32_t skipped = 0;
+};
+constexpr std::size_t kEventStats = 160;
+EventStat g_event_stats[kEventStats];
+char g_skip_event[4][40]{};
+SRWLOCK g_skip_event_lock = SRWLOCK_INIT;
+
+struct DrawStat {
+    std::uint64_t ps = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    std::uint32_t draws = 0;
+    std::uint32_t skipped = 0;
+};
+constexpr std::size_t kDrawStats = 96;
+DrawStat g_draw_stats[kDrawStats];
+SRWLOCK g_draw_lock = SRWLOCK_INIT;
+constexpr std::size_t kSkipHashes = 40;
+std::uint32_t g_draws_other = 0;
+std::atomic<std::uint32_t> g_ui_unknown_pso_draws{0};
+std::uint64_t g_listed[64]{};
+std::uint32_t g_listed_n = 0;
+std::atomic<std::uint64_t> g_skip_hash[kSkipHashes];
+
+std::uint64_t ShaderHash(const D3D12_SHADER_BYTECODE& bc) noexcept {
+    if (bc.pShaderBytecode == nullptr || bc.BytecodeLength < 20) return 0;
+    std::uint64_t h = 0;
+    std::memcpy(&h, static_cast<const std::uint8_t*>(bc.pShaderBytecode) + 4, sizeof(h));
+    return h;
+}
+
+HRESULT STDMETHODCALLTYPE HookedCreatePso(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID riid,
+                                          void** out) {
+    const HRESULT hr = g_orig_create_pso(dev, d, riid, out);
+    if (SUCCEEDED(hr) && out != nullptr && *out != nullptr && d != nullptr) {
+        g_pso_hash.Put(reinterpret_cast<std::uintptr_t>(*out), ShaderHash(d->PS));
+    }
+    return hr;
+}
+
+void STDMETHODCALLTYPE HookedCreateRtv(ID3D12Device* dev, ID3D12Resource* res, const D3D12_RENDER_TARGET_VIEW_DESC* d,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    g_orig_create_rtv(dev, res, d, h);
+    RtInfo info{};
+    if (res != nullptr) {
+        const D3D12_RESOURCE_DESC rd = res->GetDesc();
+        info.w = static_cast<std::uint32_t>(rd.Width);
+        info.h = rd.Height;
+        info.res = res;
+    }
+    g_rtv_info.Put(h.ptr, info);
+}
+
+void STDMETHODCALLTYPE HookedSetPso(ID3D12GraphicsCommandList* cl, ID3D12PipelineState* pso) {
+    g_orig_set_pso(cl, pso);
+    ClState st{};
+    (void)g_cl_state.Get(reinterpret_cast<std::uintptr_t>(cl), &st);
+    std::uint64_t h = 0;
+    st.ps_hash = g_pso_hash.Get(reinterpret_cast<std::uintptr_t>(pso), &h) ? h : reinterpret_cast<std::uintptr_t>(pso);
+    g_cl_state.Put(reinterpret_cast<std::uintptr_t>(cl), st);
+}
+
+void STDMETHODCALLTYPE HookedOmSetRt(ID3D12GraphicsCommandList* cl, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts,
+                                     BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+    g_orig_om_set_rt(cl, n, rts, single, dsv);
+    ClState st{};
+    (void)g_cl_state.Get(reinterpret_cast<std::uintptr_t>(cl), &st);
+    RtInfo info{};
+    if (n > 0 && rts != nullptr) (void)g_rtv_info.Get(rts[0].ptr, &info);
+    st.rt_w = info.w;
+    st.rt_h = info.h;
+    st.rt_res = info.res;
+    st.has_dsv = dsv != nullptr;
+    g_cl_state.Put(reinterpret_cast<std::uintptr_t>(cl), st);
+}
+
+// Returns true when this draw should be skipped; counts it either way.
+constexpr std::uint32_t kIndirectDraw = ~0U;  // count passed for ExecuteIndirect (unknown)
+std::atomic<std::uint32_t> g_ui_min_count{0};
+std::atomic<std::int32_t> g_ui_skip_bit{-1};
+std::atomic<std::uint32_t> g_ui_skip_lo{0};
+std::atomic<std::uint32_t> g_ui_skip_hi{0};
+std::atomic<bool> g_ui_min_count_no_depth_only{false};
+
+void SetUiSkip(const char* arg) noexcept {
+    char* end = nullptr;
+    const long a = std::strtol(arg, &end, 10);
+    if (end != nullptr && *end == '-' && end[1] >= '0' && end[1] <= '9') {
+        const long b = std::strtol(end + 1, nullptr, 10);
+        g_ui_skip_bit.store(-1, std::memory_order_relaxed);
+        g_ui_skip_lo.store(static_cast<std::uint32_t>(a), std::memory_order_relaxed);
+        g_ui_skip_hi.store(static_cast<std::uint32_t>(b), std::memory_order_relaxed);
+        Log("draws: skip UI-target draws %ld..%ld of each frame", a, b);
+        return;
+    }
+    g_ui_skip_lo.store(0, std::memory_order_relaxed);
+    g_ui_skip_hi.store(0, std::memory_order_relaxed);
+    g_ui_skip_bit.store(static_cast<std::int32_t>(a), std::memory_order_relaxed);
+    Log("draws: skip UI-target draws with bit %ld set (-1 = off)", a);
+}
+
+void SetUiMinCount(std::uint32_t n, bool no_depth_only) noexcept {
+    g_ui_min_count.store(n, std::memory_order_relaxed);
+    g_ui_min_count_no_depth_only.store(no_depth_only, std::memory_order_relaxed);
+    Log("draws: skip UI-target draws with %u+ vertices/indices%s", n, no_depth_only ? " (no depth buffer only)" : "");
+}
+
+// Draws into the UI target, per pipeline: count, depth bound, largest vertex/index count, instances (logged).
+struct UiDrawStat {
+    std::uint64_t ps = 0;
+    std::uint32_t draws = 0;
+    std::uint32_t max_count = 0;
+    std::uint32_t max_inst = 0;
+    std::uint32_t big = 0;  // draws with 300 or more vertices/indices
+    bool dsv = false;
+};
+UiDrawStat g_ui_stats[48];
+SRWLOCK g_ui_stat_lock = SRWLOCK_INIT;
+
+void NoteUiDraw(std::uint64_t ps, bool dsv, std::uint32_t count, std::uint32_t inst) noexcept {
+    AcquireSRWLockExclusive(&g_ui_stat_lock);
+    for (UiDrawStat& u : g_ui_stats) {
+        if (u.draws == 0 || (u.ps == ps && u.dsv == dsv)) {
+            u.ps = ps;
+            u.dsv = dsv;
+            ++u.draws;
+            if (count != kIndirectDraw && count > u.max_count) u.max_count = count;
+            if (inst > u.max_inst) u.max_inst = inst;
+            if (count != kIndirectDraw && count >= 300U) ++u.big;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_ui_stat_lock);
+}
+
+void LogUiDrawStats() noexcept {
+    UiDrawStat c[48];
+    AcquireSRWLockExclusive(&g_ui_stat_lock);
+    std::memcpy(c, g_ui_stats, sizeof(c));
+    for (UiDrawStat& u : g_ui_stats) u = UiDrawStat{};
+    ReleaseSRWLockExclusive(&g_ui_stat_lock);
+    for (const UiDrawStat& u : c) {
+        if (u.draws == 0) continue;
+        Log("draws: into UI target ps %016llx%s draws %u largest %u x%u, 300+ %u", static_cast<unsigned long long>(u.ps),
+            u.dsv ? " (depth)" : "", u.draws, u.max_count, u.max_inst, u.big);
+    }
+}
+
+bool NoteDraw(ID3D12GraphicsCommandList* cl, std::uint32_t count, std::uint32_t instances) noexcept {
+    ClState st{};
+    (void)g_cl_state.Get(reinterpret_cast<std::uintptr_t>(cl), &st);
+    const GlacierConfig& cfg = ActiveConfig();
+    bool skip = false;
+    const bool size_ok = cfg.skip_rt_w == 0U || (st.rt_w == cfg.skip_rt_w && st.rt_h == cfg.skip_rt_h);
+    if (st.ps_hash != 0 && size_ok) {
+        for (const auto& s : g_skip_hash) {
+            if (s.load(std::memory_order_relaxed) == st.ps_hash) skip = true;
+        }
+    }
+    // World-space UI (the wavy bands): draws into the UI pass's target with a depth buffer bound. The 2D UI draws
+    // have none. With the normal scene skipped their depth test has nothing to hide them behind.
+    const bool into_ui = st.rt_res != nullptr && st.rt_res == g_ui_res.load(std::memory_order_relaxed);
+    if (into_ui && st.ps_hash == 0) g_ui_unknown_pso_draws.fetch_add(1, std::memory_order_relaxed);
+    if (into_ui) {
+        NoteUiDraw(st.ps_hash, st.has_dsv, count, instances);
+        // Draws into the UI target are numbered from 0 after each Present; "R <bit>" skips those whose number has
+        // that bit set (bit-sliced search for the band draws), "R <a>-<b>" skips numbers a..b.
+        const std::uint32_t idx = g_ui_draw_index.fetch_add(1, std::memory_order_relaxed);
+        const std::int32_t bit = g_ui_skip_bit.load(std::memory_order_relaxed);
+        if (bit >= 0 && ((idx >> bit) & 1U) != 0U) skip = true;
+        const std::uint32_t lo = g_ui_skip_lo.load(std::memory_order_relaxed);
+        const std::uint32_t hi = g_ui_skip_hi.load(std::memory_order_relaxed);
+        if (hi != 0U && idx >= lo && idx <= hi) skip = true;
+    }
+    // World-space UI ribbons: long draws into the UI target (skip_ui_min_count vertices/indices or more).
+    {
+        const std::uint32_t min_count = g_ui_min_count.load(std::memory_order_relaxed);
+        if (into_ui && min_count != 0U && count != kIndirectDraw && count >= min_count &&
+            (!st.has_dsv || !g_ui_min_count_no_depth_only.load(std::memory_order_relaxed))) {
+            skip = true;
+        }
+    }
+    if (cfg.skip_ui_depth_draws != 0U && into_ui &&
+        ((cfg.skip_ui_depth_draws == 1U && st.has_dsv) || cfg.skip_ui_depth_draws == 2U ||
+         (cfg.skip_ui_depth_draws == 3U && st.ps_hash == 0))) {
+        skip = true;  // 1 = depth bound, 2 = every draw (test), 3 = pipeline not seen on this list
+    }
+    if (size_ok) {
+        AcquireSRWLockShared(&g_skip_event_lock);
+        for (const auto& e : g_skip_event) {
+            if (e[0] == '\0') continue;
+            for (const auto& name : st.ev) {
+                if (name[0] != '\0' && std::strstr(name, e) != nullptr) skip = true;
+            }
+        }
+        ReleaseSRWLockShared(&g_skip_event_lock);
+    }
+    // The UI pass's own target (hud_from_ui): the output-size target drawn under the "DrawUI" event.
+    if (st.rt_res != nullptr && st.rt_w == cfg.draw_log_w && st.rt_h == cfg.draw_log_h) {
+        for (const auto& name : st.ev) {
+            if (std::strstr(name, "DrawUI") != nullptr) {
+                ID3D12Resource* prev = g_ui_res.exchange(st.rt_res, std::memory_order_acq_rel);
+                if (prev != st.rt_res) {
+                    const D3D12_RESOURCE_DESC d = st.rt_res->GetDesc();
+                    Log("draws: UI target %p %llux%u fmt %u", static_cast<void*>(st.rt_res),
+                        static_cast<unsigned long long>(d.Width), d.Height, static_cast<unsigned>(d.Format));
+                }
+                break;
+            }
+        }
+    }
+    AcquireSRWLockExclusive(&g_draw_lock);
+    for (EventStat& e : g_event_stats) {
+        if (e.draws == 0 || (std::strcmp(e.name, st.ev[0]) == 0 && std::strcmp(e.parent, st.ev[1]) == 0 &&
+                             e.w == st.rt_w && e.h == st.rt_h)) {
+            if (e.draws == 0) {
+                std::memcpy(e.name, st.ev[0], sizeof(e.name));
+                std::memcpy(e.parent, st.ev[1], sizeof(e.parent));
+                e.w = st.rt_w;
+                e.h = st.rt_h;
+            }
+            ++e.draws;
+            if (skip) ++e.skipped;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_draw_lock);
+    AcquireSRWLockExclusive(&g_draw_lock);
+    const bool listed = st.rt_w == cfg.draw_log_w && st.rt_h == cfg.draw_log_h;
+    if (!listed) ++g_draws_other;
+    if (listed && st.ps_hash != 0) {
+        bool seen = false;
+        for (std::uint32_t i = 0; i < g_listed_n; ++i) seen = seen || g_listed[i] == st.ps_hash;
+        if (!seen && g_listed_n < 64U) {
+            Log("draws: output-size pipeline #%u = %016llx%s", g_listed_n, static_cast<unsigned long long>(st.ps_hash),
+                st.has_dsv ? " (depth bound)" : "");
+            g_listed[g_listed_n++] = st.ps_hash;
+        }
+    }
+    for (DrawStat& d : g_draw_stats) {
+        if (!listed) break;
+        if ((d.ps == st.ps_hash && d.w == st.rt_w && d.h == st.rt_h && d.draws != 0) || d.draws == 0) {
+            d.ps = st.ps_hash;
+            d.w = st.rt_w;
+            d.h = st.rt_h;
+            ++d.draws;
+            if (skip) ++d.skipped;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_draw_lock);
+    return skip;
+}
+
+void STDMETHODCALLTYPE HookedDrawInst(ID3D12GraphicsCommandList* cl, UINT a, UINT b, UINT c, UINT d) {
+    if (NoteDraw(cl, a, b)) return;
+    g_orig_draw_inst(cl, a, b, c, d);
+}
+void STDMETHODCALLTYPE HookedDrawIdx(ID3D12GraphicsCommandList* cl, UINT a, UINT b, UINT c, INT d, UINT e) {
+    if (NoteDraw(cl, a, b)) return;
+    g_orig_draw_idx(cl, a, b, c, d, e);
+}
+void STDMETHODCALLTYPE HookedExecIndirect(ID3D12GraphicsCommandList* cl, ID3D12CommandSignature* sig, UINT n,
+                                          ID3D12Resource* args, UINT64 off, ID3D12Resource* cnt, UINT64 cnt_off) {
+    if (NoteDraw(cl, kIndirectDraw, n)) return;
+    g_orig_exec_indirect(cl, sig, n, args, off, cnt, cnt_off);
+}
+
+std::atomic<std::uint32_t> g_event_logs{0};
+using EndEventFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
+EndEventFn g_orig_end_event = nullptr;
+constexpr std::size_t kClEndEvent = 58;
+
+void STDMETHODCALLTYPE HookedBeginEvent(ID3D12GraphicsCommandList* cl, UINT meta, const void* data, UINT size) {
+    char text[40]{};
+    if (data != nullptr && size > 0) {
+        const auto* b = static_cast<const std::uint8_t*>(data);
+        std::size_t j = 0;
+        for (UINT i = 0; i < size && j + 1 < sizeof(text); ++i) {
+            if (b[i] >= 32 && b[i] < 127 && b[i] != '|' && b[i] != '@' && b[i] != ',') text[j++] = static_cast<char>(b[i]);
+        }
+    }
+    if (g_event_logs.fetch_add(1, std::memory_order_relaxed) < 20U) Log("draws: event meta %u \"%s\"", meta, text);
+    ClState st{};
+    (void)g_cl_state.Get(reinterpret_cast<std::uintptr_t>(cl), &st);
+    std::memmove(st.ev[2], st.ev[1], sizeof(st.ev[2]));
+    std::memmove(st.ev[1], st.ev[0], sizeof(st.ev[1]));
+    std::memcpy(st.ev[0], text, sizeof(text));
+    ++st.depth;
+    g_cl_state.Put(reinterpret_cast<std::uintptr_t>(cl), st);
+    g_orig_begin_event(cl, meta, data, size);
+}
+
+void STDMETHODCALLTYPE HookedEndEvent(ID3D12GraphicsCommandList* cl) {
+    ClState st{};
+    (void)g_cl_state.Get(reinterpret_cast<std::uintptr_t>(cl), &st);
+    // Only three levels are kept: popping past them leaves an empty name.
+    std::memmove(st.ev[0], st.ev[1], sizeof(st.ev[0]));
+    std::memmove(st.ev[1], st.ev[2], sizeof(st.ev[1]));
+    st.ev[2][0] = '\0';
+    if (st.depth > 0) --st.depth;
+    g_cl_state.Put(reinterpret_cast<std::uintptr_t>(cl), st);
+    g_orig_end_event(cl);
+}
+
+void SetSkipEvent(const char* text) noexcept {
+    AcquireSRWLockExclusive(&g_skip_event_lock);
+    if (text == nullptr || text[0] == '\0') {
+        for (auto& e : g_skip_event) e[0] = '\0';
+    } else {
+        for (auto& e : g_skip_event) {
+            if (e[0] == '\0') {
+                std::snprintf(e, sizeof(e), "%s", text);
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_skip_event_lock);
+    Log("draws: skip event \"%s\"", text != nullptr ? text : "");
+}
+
+std::uint64_t g_window_list[kDrawStats]{};
+std::uint32_t g_window_n = 0;
+
+std::uint64_t WindowPipeline(std::uint32_t n) noexcept {
+    AcquireSRWLockShared(&g_draw_lock);
+    const std::uint64_t h = n < g_window_n ? g_window_list[n] : 0;
+    ReleaseSRWLockShared(&g_draw_lock);
+    Log("draws: window pipeline @%u is %016llx", n, static_cast<unsigned long long>(h));
+    return h;
+}
+
+std::uint64_t ListedPipeline(std::uint32_t n) noexcept {
+    AcquireSRWLockShared(&g_draw_lock);
+    const std::uint64_t h = n < g_listed_n ? g_listed[n] : 0;
+    ReleaseSRWLockShared(&g_draw_lock);
+    Log("draws: pipeline #%u is %016llx", n, static_cast<unsigned long long>(h));
+    return h;
+}
+
+void SetSkipHash(std::uint64_t h) noexcept {
+    if (h == 0) {
+        for (auto& s : g_skip_hash) s.store(0, std::memory_order_relaxed);
+        Log("draws: skip list cleared");
+        return;
+    }
+    for (auto& s : g_skip_hash) {
+        std::uint64_t z = 0;
+        if (s.compare_exchange_strong(z, h)) break;
+    }
+    Log("draws: skipping pixel shader %016llx", static_cast<unsigned long long>(h));
+}
+
+void LogDrawStats() noexcept {
+    DrawStat top[kDrawStats];
+    AcquireSRWLockExclusive(&g_draw_lock);
+    std::memcpy(top, g_draw_stats, sizeof(top));
+    for (DrawStat& d : g_draw_stats) d = DrawStat{};
+    ReleaseSRWLockExclusive(&g_draw_lock);
+    // Log every pair drawing into the output-size targets, and the count of the rest.
+    char line[1400];
+    int n = 0;
+    std::uint32_t other = 0;
+    AcquireSRWLockExclusive(&g_draw_lock);
+    other = g_draws_other;
+    g_draws_other = 0;
+    // Keep the last full window's order (skipped pipelines stay listed, so the numbering does not shift).
+    if (top[0].draws != 0) {
+        std::uint32_t k = 0;
+        for (const DrawStat& d : top) {
+            if (d.draws != 0 && k < kDrawStats) g_window_list[k++] = d.ps;
+        }
+        if (g_window_n == 0 || k >= g_window_n) g_window_n = k;
+    }
+    ReleaseSRWLockExclusive(&g_draw_lock);
+    for (const DrawStat& d : top) {
+        if (d.draws == 0) continue;
+        if (n < static_cast<int>(sizeof(line)) - 64) {
+            n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), " %016llx:%u/%u",
+                               static_cast<unsigned long long>(d.ps), d.draws, d.skipped);
+        }
+    }
+    Log("draws: into %ux%u (ps:draws/skipped)%s; other sizes %u; into the UI target with no pipeline seen %u",
+        ActiveConfig().draw_log_w, ActiveConfig().draw_log_h, line, other, g_ui_unknown_pso_draws.exchange(0));
+    EventStat ev[kEventStats];
+    AcquireSRWLockExclusive(&g_draw_lock);
+    std::memcpy(ev, g_event_stats, sizeof(ev));
+    for (EventStat& e : g_event_stats) e = EventStat{};
+    ReleaseSRWLockExclusive(&g_draw_lock);
+    static std::uint32_t windows = 0;
+    if ((windows++ % 6U) != 3U) return;  // the full lists about every 30 s
+    LogUiDrawStats();
+    for (const EventStat& e : ev) {
+        if (e.draws == 0) continue;
+        Log("draws: event \"%s\" in \"%s\" target %ux%u draws %u skipped %u", e.name, e.parent, e.w, e.h, e.draws,
+            e.skipped);
+    }
+}
+
+void HookDraws(ID3D12Device* dev) noexcept {
+    static bool done = false;
+    if (done || dev == nullptr) return;
+    done = true;
+    const GlacierConfig& cfg = ActiveConfig();
+    for (std::size_t i = 0; i < kSkipHashes && i < 4; ++i) {
+        if (cfg.skip_ps_hash[i] != 0) g_skip_hash[i].store(cfg.skip_ps_hash[i], std::memory_order_relaxed);
+    }
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        return;
+    }
+    list->Close();
+    int ok = 0;
+    ok += detour::SwapVtableSlot(dev, kDevCreateGraphicsPso, reinterpret_cast<void*>(&HookedCreatePso),
+                                 reinterpret_cast<void**>(&g_orig_create_pso)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(dev, kDevCreateRtv, reinterpret_cast<void*>(&HookedCreateRtv),
+                                 reinterpret_cast<void**>(&g_orig_create_rtv)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClSetPipelineState, reinterpret_cast<void*>(&HookedSetPso),
+                                 reinterpret_cast<void**>(&g_orig_set_pso)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClOMSetRenderTargets, reinterpret_cast<void*>(&HookedOmSetRt),
+                                 reinterpret_cast<void**>(&g_orig_om_set_rt)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClDrawInstanced, reinterpret_cast<void*>(&HookedDrawInst),
+                                 reinterpret_cast<void**>(&g_orig_draw_inst)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClDrawIndexedInstanced, reinterpret_cast<void*>(&HookedDrawIdx),
+                                 reinterpret_cast<void**>(&g_orig_draw_idx)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClExecuteIndirect, reinterpret_cast<void*>(&HookedExecIndirect),
+                                 reinterpret_cast<void**>(&g_orig_exec_indirect)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClBeginEvent, reinterpret_cast<void*>(&HookedBeginEvent),
+                                 reinterpret_cast<void**>(&g_orig_begin_event)) ? 1 : 0;
+    ok += detour::SwapVtableSlot(list.Get(), kClEndEvent, reinterpret_cast<void*>(&HookedEndEvent),
+                                 reinterpret_cast<void**>(&g_orig_end_event)) ? 1 : 0;
+    if (cfg.skip_ui_min_count != 0U) SetUiMinCount(cfg.skip_ui_min_count, cfg.skip_ui_min_count_no_depth);
+    for (const auto& e : cfg.skip_event) {
+        if (e[0] != '\0') SetSkipEvent(e);
+    }
+    Log("dxgi: draw probe hooks %d of 9", ok);
+}
+
 void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
     if (device_or_queue == nullptr) {
         return;
@@ -1563,6 +2176,7 @@ void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
             }
             ReleaseSRWLockExclusive(&g_sbs_lock);
             if (ActiveConfig().depth_clear_hooks) HookDepthClears(g_d3d12_device);
+            if (ActiveConfig().draw_probe) HookDraws(g_d3d12_device);
 
             (void)detour::SwapVtableSlot(queue.Get(),
                                          kId3d12QueueExecuteCommandLists,
@@ -1745,6 +2359,20 @@ bool InstallDxgiSbsHooks() noexcept {
         }
     }
 
+    if (ActiveConfig().draw_probe) {
+        // Arm the draw probe before the game creates its device, pipelines and render-target views: a throwaway
+        // device of our own shares the D3D12 vtables, so patching it patches the game's device and lists too.
+        HMODULE d12 = LoadLibraryW(L"d3d12.dll");
+        using CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+        const auto create = d12 != nullptr ? reinterpret_cast<CreateDeviceFn>(GetProcAddress(d12, "D3D12CreateDevice"))
+                                           : nullptr;
+        ComPtr<ID3D12Device> dev;
+        if (create != nullptr && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev) {
+            HookDraws(dev.Get());
+        } else {
+            Log("dxgi: early device for the draw probe failed");
+        }
+    }
     Log("dxgi: loader-side factory hooks armed (IAT CreateDXGIFactory=%d CreateDXGIFactory1=%d, "
         "IDXGIFactory2 vtable=%d)",
         iat_fac0 ? 1 : 0,
