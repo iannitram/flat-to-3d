@@ -1,6 +1,6 @@
 # DEATH STRANDING 2: ON THE BEACH: hook-point map (DR, #444)
 
-Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; rulings 44, 52, 64, 66, 71). Because `DS2.exe` is installed on the owner's Strix Halo SteamOS machine and is not present in the CI build environment, no binary hash, file byte size, or executable RVA is fabricated below, and **zero rows are marked `verified`**. Every row carries status `lead` from audited `GPL-3.0` / `MIT` peer sources ([third_party/ds2-decima/README.md](../../third_party/ds2-decima/README.md) and [third_party/threshold-sbs/README.md](../../third_party/threshold-sbs/README.md)) as a Ruling-52 verification checklist until confirmed on the installed `DS2.exe`. No runtime code in [games/death-stranding-2/README.md](../../games/death-stranding-2/README.md) uses a hardcoded RVA.
+Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; rulings 52, 64, 66, 71, 78; ruling 44 is superseded by 78). Because `DS2.exe` is installed on the owner's Strix Halo SteamOS machine and is not present in the CI build environment, no binary hash, file byte size, or executable RVA is fabricated below, and **zero rows are marked `verified`**. Every row carries status `lead` from audited `GPL-3.0` / `MIT` peer sources ([third_party/ds2-decima/README.md](../../third_party/ds2-decima/README.md) and [third_party/threshold-sbs/README.md](../../third_party/threshold-sbs/README.md)) as a Ruling-52 verification checklist until confirmed on the installed `DS2.exe`. No runtime code in [games/death-stranding-2/README.md](../../games/death-stranding-2/README.md) uses a hardcoded RVA.
 
 | Header | Value |
 |---|---|
@@ -39,7 +39,7 @@ Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; r
 
 *Ruling 78 (2026-12-15) supersedes ruling 44: alternate-eye is never used. The AER option below is kept as history only.*
 
-`SPEC.md` M37 and rulings 44, 66, and 71 define a strict two-tier execution rule for *DEATH STRANDING 2: ON THE BEACH* on the Strix Halo integrated GPU driving the Xreal One Pro glasses at `3840x1080` @ `60.00 Hz` (`1920x1080` per eye):
+`SPEC.md` M37 and rulings 44, 66, and 71 defined a two-tier rule (ruling 78 now leaves only the first tier: two real views) for *DEATH STRANDING 2: ON THE BEACH* on the Strix Halo integrated GPU driving the Xreal One Pro glasses at `3840x1080` @ `60.00 Hz` (`1920x1080` per eye):
 
 1. **Primary target — `stereo_mode = dual` (two real views per engine frame, `>= 30` real fps):**
    - Within each game frame, the world pass executes twice at `1920x1080` per eye before UI composition:
@@ -47,8 +47,8 @@ Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; r
      - **Right eye (`eye = 1`):** shifts `CameraState.WorldTransform.Position` by `+0.5 * ipd_m` along `Col0`, applies negative frustum convergence shear (`-0.5 * ipd_m / convergence_m`), swaps in `prev_world_to_projected[1]`, and binds viewport/scissor `x = [1920..3840)`.
      - **HUD / 2D pass (`D4`, `#447`):** disarms eye camera offset and duplicates 2D UI draws across both `[0..1920)` and `[1920..3840)` halves (`dx = +1920` per `threshold-sbs/gpu.h`) so menus, subtitles, cargo markers, and cutscene overlays sit cleanly at screen depth (`~0 px` disparity).
    - **Decision gate:** `dual` ships as the default (`decima-stereo-mode: dual` in `crates/engine/src/injectors/decima.rs`) whenever Decima's job-graph barriers allow two world submissions per frame without state corruption and `tools/stereo/fps.py` measures `>= 30` real frames per second at `1920x1080` per eye.
-2. **Ruling 44 fallback — `stereo_mode = aer` (alternate-eye rendering at `>= 30` real fps per eye = `60` real fps total):**
-   - If Decima's multi-threaded job graph or DirectStorage streaming fences forbid re-entering the world render graph twice inside one `Present` interval—or if two real views drop below `30` real fps on Strix Halo—ruling 44 and ruling 71 authorize `decima-stereo-mode: aer`.
+2. **RETIRED by ruling 78 (history only, never used): Ruling 44 fallback — `stereo_mode = aer` (alternate-eye rendering at `>= 30` real fps per eye = `60` real fps total):**
+   - If Decima's multi-threaded job graph or DirectStorage streaming fences forbid re-entering the world render graph twice inside one `Present` interval—or if two real views drop below `30` real fps on Strix Halo—ruling 44 and ruling 71 authorized `decima-stereo-mode: aer` (superseded: ruling 78 forbids it).
    - In `aer` mode:
      - Even frames (`frame_index & 1 == 0`) offset `CameraState` to the **left eye** (`-0.5 * ipd_m`, `+shear`), read/update `prev_world_to_projected[0]`, render one native `1920x1080` eye view, stash it into `eye_tex[0]`, and composite `[eye_tex[0] | eye_tex[1]]` into the `3840x1080` DX12 swapchain backbuffer at `Present`.
      - Odd frames (`frame_index & 1 == 1`) offset `CameraState` to the **right eye** (`+0.5 * ipd_m`, `-shear`), read/update `prev_world_to_projected[1]`, stash into `eye_tex[1]`, and composite `[eye_tex[0] | eye_tex[1]]` into the `3840x1080` backbuffer.

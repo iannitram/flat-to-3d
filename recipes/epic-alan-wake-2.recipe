@@ -10,7 +10,7 @@
 #     SHA-256 09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163
 #   - Safety (ruling 7): single-player only, zero anti-cheat, offline play supported
 #
-# Full-SBS settings for Xreal One Pro glasses (rulings 44, 56, 57, 64, 66, 67):
+# Full-SBS settings for Xreal One Pro glasses (rulings 56, 57, 64, 66, 67, 78):
 #   - Display mode: Xreal One Pro in 3D mode (Full SBS, 3840x1080 @ 60.00 Hz, 1920x1080
 #     per eye); screen size, distance, and anchoring remain on the glasses
 #   - Frame-rate rule (rulings 66, 78): two real views per frame at >= 30 real fps per

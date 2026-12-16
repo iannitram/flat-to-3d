@@ -125,7 +125,7 @@ The verdicts and routes are the research verdicts of 2026-10-18. The last column
 | Planet of Lana | likely | Geo-11 fix | no, moved out 2026-11-11 (`after-1.0`) |
 | STAR WARS Zero Company | likely, uncertain | UEVR nightly (UE 5.6) | yes (first) |
 | 007 First Light | build, strong lead | its own dormant stereo mode | yes, new; planned: a proxy DLL switches on that mode, into the SBS viewer |
-| Alan Wake 2 | build, later | our own DX12 hook | yes, new; planned: our own alternate-eye camera hook, into the SBS viewer (ruling 44) |
+| Alan Wake 2 | build, later | our own DX12 hook | yes, new; planned: our own two-real-views camera hook, into the SBS viewer; route open (ruling 78 retired the alternate-eye plan) |
 | Forza Horizon 6 | not safe | none | no, moved to `after-1.0` 2026-11-11 (ruling 45) |
 | Hades, Hades II | won't work | none | no |
 

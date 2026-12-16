@@ -8,7 +8,7 @@
 #   - Safety (ruling 7, SPEC M36): single-player offline verification in D1 (#443) gates
 #     all injection steps; social strand features stay offline during 3D sessions
 #
-# Initial 3D / Full SBS settings for Xreal One Pro glasses (rulings 44, 56, 57, 66, 67):
+# Initial 3D / Full SBS settings for Xreal One Pro glasses (rulings 56, 57, 66, 67, 78):
 #   - Display mode: Xreal One Pro switched to 3D mode (Full SBS, 3840x1080 @ 60.00 Hz,
 #     1920x1080 per eye); screen size, distance, and spatial anchor stay on the glasses
 #   - Window mode: borderless windowed at 3840x1080 so the game backbuffer spans both eyes
