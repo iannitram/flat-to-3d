@@ -517,6 +517,8 @@ std::uint64_t g_turn_until = 0;
 std::uint64_t g_mouse_until = 0;
 
 void LogClearStats() noexcept;
+void NoteDepthFrame() noexcept;
+void SetHudDepthMask(std::uint32_t mask) noexcept;
 
 // Present callers (return address as an exe offset) with counts, logged with the frame rate.
 struct PresentCaller {
@@ -611,6 +613,10 @@ void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
                     const long n = std::strtol(end, nullptr, 10);
                     g_mouse_until = present_no + static_cast<std::uint64_t>(n > 0 ? n : 300);
                     SetInjectedMouseTurn(static_cast<int>(v));
+                    continue;
+                }
+                if (line[0] == 'D') {  // "D <mask>": hud_depth_mask (which same-size depth clears to replace)
+                    SetHudDepthMask(static_cast<std::uint32_t>(std::strtoul(line + 1, nullptr, 0)));
                     continue;
                 }
                 if (line[0] == 'T') {  // "T <stick value> <presents>": turn with the right stick
@@ -942,6 +948,7 @@ struct GpuCapture {
     FILE* small_raw = nullptr;
     std::uint32_t full_written = 0;
     std::uint64_t last_qpc = 0;
+    std::uint64_t composite_calls = 0;
     double qpc_ms = 0.0;
     std::uint64_t qpc0 = 0;
     // Worker-side history (per eye) for the trigger.
@@ -1048,7 +1055,9 @@ void GpuCapture::Schedule(ID3D12GraphicsCommandList* cl, ID3D12Resource* eye_l, 
     const std::uint32_t passes = StereoFrameStats(cam);
     const std::uint32_t every = ActiveConfig().capture_every;
     const std::uint64_t present_no = g_present_count.load(std::memory_order_relaxed);
-    if (every == 0U || present_no % every != 0U) return;
+    // Count composited Presents, not all of them: with composite_repeat_only only every other Present gets here.
+    const std::uint64_t composited = composite_calls++;
+    if (every == 0U || composited % every != 0U) return;
     CaptureSlot& s = slot[next_slot];
     if (s.state.load(std::memory_order_acquire) != 0) {
         ++skipped_busy;
@@ -1321,6 +1330,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
                                         UINT sync_interval,
                                         UINT flags) {
     NotePresentCaller(reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    NoteDepthFrame();
     LogPresentStack(swap_chain);
     PollGlacierHotkeys();
     CompositeEyesIntoBackbuffer(swap_chain);
@@ -1408,6 +1418,10 @@ std::size_t DsvSlot(SIZE_T ptr) noexcept {
     return static_cast<std::size_t>((ptr >> 4) * 2654435761ULL) % kDsvSlots;
 }
 
+std::atomic<std::uint32_t> g_depth_clear_index{0};
+std::atomic<std::uint32_t> g_depth_mask{0};
+std::atomic<std::uint32_t> g_depth_order_logs{0};  // frames left to log the clear order for
+
 void STDMETHODCALLTYPE HookedCreateDsv(ID3D12Device* dev, ID3D12Resource* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                        D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     g_orig_create_dsv(dev, res, desc, handle);
@@ -1446,8 +1460,18 @@ void STDMETHODCALLTYPE HookedClearDsv(ID3D12GraphicsCommandList* cl, D3D12_CPU_D
     }
     ReleaseSRWLockShared(&g_dsv_lock);
     const GlacierConfig& cfg = ActiveConfig();
-    const bool replace = cfg.hud_depth_clear && cfg.skip_normal_scene && (flags & D3D12_CLEAR_FLAG_DEPTH) != 0 &&
-                         w == cfg.hud_depth_w && h == cfg.hud_depth_h;
+    // Clears of the hud_depth_w x hud_depth_h size are numbered from 0 after each Present; hud_depth_mask picks the
+    // ones to replace (bit n = the n-th such clear of the frame). The order is logged now and then with the thread.
+    bool replace = false;
+    if ((flags & D3D12_CLEAR_FLAG_DEPTH) != 0 && w == cfg.hud_depth_w && h == cfg.hud_depth_h) {
+        const std::uint32_t idx = g_depth_clear_index.fetch_add(1, std::memory_order_relaxed);
+        replace = cfg.hud_depth_clear && cfg.skip_normal_scene && idx < 32U &&
+                  ((g_depth_mask.load(std::memory_order_relaxed) >> idx) & 1U) != 0U;
+        if (g_depth_order_logs.load(std::memory_order_relaxed) > 0U) {
+            Log("depth: clear #%u of the frame, dsv %llx, thread %lu%s", idx, static_cast<unsigned long long>(dsv.ptr),
+                GetCurrentThreadId(), replace ? " (replaced)" : "");
+        }
+    }
     AcquireSRWLockExclusive(&g_clear_lock);
     for (ClearStat& c : g_clear_stats) {
         if ((c.dsv == dsv.ptr && c.depth == depth) || c.count == 0) {
@@ -1462,6 +1486,28 @@ void STDMETHODCALLTYPE HookedClearDsv(ID3D12GraphicsCommandList* cl, D3D12_CPU_D
     }
     ReleaseSRWLockExclusive(&g_clear_lock);
     g_orig_clear_dsv(cl, dsv, flags, replace ? cfg.hud_depth_value : depth, stencil, nrects, rects);
+}
+
+void NoteDepthFrame() noexcept {
+    static bool init = false;
+    if (!init) {
+        init = true;
+        g_depth_mask.store(ActiveConfig().hud_depth_mask, std::memory_order_relaxed);
+    }
+    const std::uint32_t n = g_depth_clear_index.exchange(0, std::memory_order_relaxed);
+    const std::uint32_t left = g_depth_order_logs.load(std::memory_order_relaxed);
+    if (left > 0U) {
+        Log("depth: Present after %u clears of the chosen size", n);
+        g_depth_order_logs.store(left - 1U, std::memory_order_relaxed);
+    }
+    if (ActiveConfig().depth_clear_hooks && g_present_count.load(std::memory_order_relaxed) % 3000U == 1500U) {
+        g_depth_order_logs.store(4U, std::memory_order_relaxed);
+    }
+}
+
+void SetHudDepthMask(std::uint32_t mask) noexcept {
+    g_depth_mask.store(mask, std::memory_order_relaxed);
+    Log("depth: hud depth mask now %x", mask);
 }
 
 void LogClearStats() noexcept {

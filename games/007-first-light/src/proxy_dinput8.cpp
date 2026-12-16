@@ -115,6 +115,10 @@ void LoadIniConfig() {
         } else if (key == "convergence_m") {
             const float parsed = std::strtof(val.c_str(), nullptr);
             if (parsed >= 0.0f && parsed <= 1000.0f) g_config.convergence_m = parsed;
+        } else if (key == "normal_lift_m") {
+            g_config.normal_lift_m = std::strtof(val.c_str(), nullptr);
+        } else if (key == "skip_rect_zero") {
+            g_config.skip_rect_zero = (val == "1");
         } else if (key == "skip_normal_scene") {
             g_config.skip_normal_scene = (val == "1");
         } else if (key == "eye_view_clone") {
@@ -129,6 +133,8 @@ void LoadIniConfig() {
             g_config.hud_depth_w = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
         } else if (key == "hud_depth_h") {
             g_config.hud_depth_h = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+        } else if (key == "hud_depth_mask") {
+            g_config.hud_depth_mask = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 0));
         } else if (key == "hud_depth_value") {
             g_config.hud_depth_value = std::strtof(val.c_str(), nullptr);
         } else if (key == "capture_every") {

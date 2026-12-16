@@ -1162,6 +1162,26 @@ std::uintptr_t __fastcall HookedSceneTraverse(void* arg1, void* arg2, void* came
         // skip its scene traversal and hand back the last result.
         static std::uint8_t s_last_rect[0x18];
         static bool s_have_rect = false;
+        if (ActiveConfig().skip_normal_scene && ActiveConfig().normal_lift_m != 0.0f && camera != nullptr &&
+            g_spatial_table != nullptr && *g_spatial_table != nullptr) {
+            // Instead of skipping it, run the normal pass with its camera lifted far above the level (world z is
+            // up): the traversal then finds nothing to draw, and draws made outside it (the wavy bands seen with
+            // the skip) use this far view too. Restored after the pass.
+            const auto idx = static_cast<std::int64_t>(Rd<std::int32_t>(reinterpret_cast<std::uintptr_t>(camera) +
+                                                                        hooks::kOffsetCameraSpatialIndex));
+            auto* pos = reinterpret_cast<float*>(const_cast<std::uint8_t*>(*g_spatial_table + idx * 64) +
+                                                 hooks::kOffsetSpatialPos);
+            const float saved_z = pos[2];
+            pos[2] = saved_z + ActiveConfig().normal_lift_m;
+            const std::uintptr_t r = g_orig_scene_traverse(arg1, arg2, camera, arg4, render_view);
+            pos[2] = saved_z;
+            return r;
+        }
+        if (ActiveConfig().skip_normal_scene && ActiveConfig().skip_rect_zero && arg1 != nullptr) {
+            // The scene view setup's own "nothing to draw" path returns a zeroed 0x18-byte result (row 29).
+            std::memset(arg1, 0, sizeof(s_last_rect));
+            return reinterpret_cast<std::uintptr_t>(arg1);
+        }
         if (ActiveConfig().skip_normal_scene && s_have_rect && arg1 != nullptr) {
             std::memcpy(arg1, s_last_rect, sizeof(s_last_rect));
             return reinterpret_cast<std::uintptr_t>(arg1);

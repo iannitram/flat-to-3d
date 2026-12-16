@@ -65,6 +65,10 @@ struct GlacierConfig {
     float convergence_m = 2.0f;
     /** @brief Stage 6 test: skip the normal pass's scene traversal (the HUD-only frame experiment). */
     bool skip_normal_scene = false;
+    /** @brief With skip_normal_scene: hand back a zeroed traversal result instead of the last real one. */
+    bool skip_rect_zero = false;
+    /** @brief With skip_normal_scene: run the normal pass with the camera lifted this many metres instead (0 = skip). */
+    float normal_lift_m = 0.0f;
     /** @brief Stage 6: draw the eye pair over the backbuffer (0 shows the game's own frame). */
     bool pair_composite = true;
     /** @brief Stage 6: composite with a pixel shader (eye + HUD layer) instead of plain copies. */
@@ -82,6 +86,8 @@ struct GlacierConfig {
     std::uint32_t hud_depth_w = 0U;
     std::uint32_t hud_depth_h = 0U;
     float hud_depth_value = 1.0f;
+    /** @brief Which clears of that size to replace, numbered from 0 after each Present (bit n = clear n). */
+    std::uint32_t hud_depth_mask = 0U;
     /** @brief GPU capture (Present): read the eye textures back every N presents (0 = off). */
     std::uint32_t capture_every = 0U;
     /** @brief GPU capture: also write full-size eye/HUD/output dumps every N captures (0 = only on a trigger). */
