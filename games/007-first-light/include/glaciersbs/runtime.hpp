@@ -71,6 +71,10 @@ struct GlacierConfig {
      *  1 = nothing (no HUD), 2 = the UI cut out of the game's frame where it differs from the HUD-less colour that
      *  the game hands to FidelityFX frame generation, 3 = debug: the UI target's alpha, 4 = debug: the HUD-less colour. */
     std::uint32_t right_ui = 0U;
+    /** @brief Resize the game window to sbs_width x sbs_height on a monitor that large (off: leave it to the game). */
+    bool sbs_window = true;
+    /** @brief Tell the game an sbs_width x sbs_height window or monitor is eye_width x eye_height (16:9 render). */
+    bool spoof_eye_size = false;
     /** @brief With skip_normal_scene: hand back a zeroed traversal result instead of the last real one. */
     bool skip_rect_zero = false;
     /** @brief With skip_normal_scene: run the normal pass with the camera lifted this many metres instead (0 = skip). */

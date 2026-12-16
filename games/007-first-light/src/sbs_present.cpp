@@ -21,7 +21,7 @@
 #include <windowsx.h>
 #include <intrin.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <cstdio>
@@ -49,6 +49,9 @@ using Microsoft::WRL::ComPtr;
 constexpr std::size_t kIdxgiFactoryCreateSwapChain = 10;
 constexpr std::size_t kIdxgiFactory2CreateSwapChainForHwnd = 15;
 constexpr std::size_t kIdxgiSwapChainPresent = 8;
+constexpr std::size_t kIdxgiSwapChainResizeBuffers = 13;
+constexpr std::size_t kIdxgiOutputGetDesc = 7;
+constexpr std::size_t kIdxgiOutput6GetDesc1 = 27;
 constexpr std::size_t kId3d12QueueExecuteCommandLists = 10;
 
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
@@ -279,7 +282,7 @@ void EnsureBorderlessSbsWindow(HWND hwnd) noexcept {
         }
     }
 
-    if (!IsStereo3DActive()) {
+    if (!IsStereo3DActive() || !ActiveConfig().sbs_window) {
         return;
     }
 
@@ -2469,6 +2472,18 @@ void CaptureDirectQueue(IUnknown* device_or_queue) noexcept {
     }
 }
 
+using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+ResizeBuffersFn g_orig_resize = nullptr;
+HRESULT STDMETHODCALLTYPE HkResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
+    const GlacierConfig& cfg = ActiveConfig();
+    if ((w == cfg.sbs_width && h == cfg.sbs_height) || (w == 0U && h == 0U)) {
+        Log("dxgi: ResizeBuffers %ux%u -> %ux%u", w, h, cfg.eye_width, cfg.eye_height);
+        w = cfg.eye_width;
+        h = cfg.eye_height;
+    }
+    return g_orig_resize(sc, n, w, h, f, flags);
+}
+
 void HookSwapChainInstance(IDXGISwapChain* swap_chain,
                            IUnknown* queue_or_device,
                            const char* label) noexcept {
@@ -2486,6 +2501,12 @@ void HookSwapChainInstance(IDXGISwapChain* swap_chain,
                                reinterpret_cast<void**>(&g_orig_present))) {
         g_present_hooked.store(true, std::memory_order_release);
         Log("dxgi: hooked IDXGISwapChain::Present via %s (zero exe RVA, Row 15)", label);
+        if (ActiveConfig().spoof_eye_size) {
+            const bool ok = detour::SwapVtableSlot(swap_chain, kIdxgiSwapChainResizeBuffers,
+                                                   reinterpret_cast<void*>(&HkResizeBuffers),
+                                                   reinterpret_cast<void**>(&g_orig_resize));
+            Log("dxgi: ResizeBuffers hook=%d", ok ? 1 : 0);
+        }
     }
 }
 
@@ -2524,7 +2545,15 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     DXGI_SWAP_CHAIN_DESC1 patched{};
     const DXGI_SWAP_CHAIN_DESC1* effective = desc;
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* effective_fs = fullscreen_desc;
-    if (desc != nullptr && IsStereo3DActive()) {
+    if (desc != nullptr && ActiveConfig().spoof_eye_size && desc->Width == ActiveConfig().sbs_width &&
+        desc->Height == ActiveConfig().sbs_height) {
+        // 16:9 game frame, stretched by the presentation over the 32:9 glasses output (interim, half width per eye).
+        patched = *desc;
+        patched.Width = ActiveConfig().eye_width;
+        patched.Height = ActiveConfig().eye_height;
+        patched.Scaling = DXGI_SCALING_STRETCH;
+        effective = &patched;
+    } else if (desc != nullptr && IsStereo3DActive() && !ActiveConfig().spoof_eye_size) {
         const GlacierConfig& cfg = ActiveConfig();
         if (desc->Width == cfg.eye_width &&
             (desc->Height == cfg.eye_height || desc->Height <= 1200U)) {
@@ -2537,6 +2566,10 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     }
     const HRESULT hr = g_orig_create_swapchain_hwnd(
         factory, device, hwnd, effective, effective_fs, restrict_output, out_swap_chain);
+    if (desc != nullptr) {
+        Log("dxgi: CreateSwapChainForHwnd asked %ux%u scaling %u, made %ux%u (hr %lx)", desc->Width, desc->Height,
+            static_cast<unsigned>(desc->Scaling), effective->Width, effective->Height, static_cast<unsigned long>(hr));
+    }
     if (SUCCEEDED(hr) && out_swap_chain != nullptr && *out_swap_chain != nullptr) {
         HookSwapChainInstance(*out_swap_chain, device, "IDXGIFactory2::CreateSwapChainForHwnd");
     }
@@ -2607,6 +2640,93 @@ ID3D12Device* CapturedD3D12Device() noexcept {
     return dev;
 }
 
+// spoof_eye_size: the game sizes its swapchain and camera from the borderless window (the monitor). On the 3840x1080
+// glasses that is 32:9; report eye_width x eye_height (16:9) instead, through the exe's own imports.
+using GetClientRectFn = BOOL(WINAPI*)(HWND, LPRECT);
+using GetWindowRectFn = BOOL(WINAPI*)(HWND, LPRECT);
+using GetMonitorInfoWFn = BOOL(WINAPI*)(HMONITOR, LPMONITORINFO);
+GetClientRectFn g_orig_gcr = nullptr;
+GetWindowRectFn g_orig_gwr = nullptr;
+GetMonitorInfoWFn g_orig_gmi = nullptr;
+std::atomic<std::uint32_t> g_spoof_logs{0};
+
+void SpoofRect(RECT* r, const char* what) noexcept {
+    const GlacierConfig& cfg = ActiveConfig();
+    if (r == nullptr || r->right - r->left != static_cast<LONG>(cfg.sbs_width) ||
+        r->bottom - r->top != static_cast<LONG>(cfg.sbs_height)) {
+        return;
+    }
+    r->right = r->left + static_cast<LONG>(cfg.eye_width);
+    r->bottom = r->top + static_cast<LONG>(cfg.eye_height);
+    if (g_spoof_logs.fetch_add(1, std::memory_order_relaxed) < 6U) {
+        Log("window: %s reported as %ux%u", what, cfg.eye_width, cfg.eye_height);
+    }
+}
+BOOL WINAPI HkGetClientRect(HWND h, LPRECT r) {
+    const BOOL ok = g_orig_gcr(h, r);
+    if (ok) SpoofRect(r, "GetClientRect");
+    return ok;
+}
+BOOL WINAPI HkGetWindowRect(HWND h, LPRECT r) {
+    const BOOL ok = g_orig_gwr(h, r);
+    if (ok) SpoofRect(r, "GetWindowRect");
+    return ok;
+}
+BOOL WINAPI HkGetMonitorInfoW(HMONITOR m, LPMONITORINFO mi) {
+    const BOOL ok = g_orig_gmi(m, mi);
+    if (ok && mi != nullptr) {
+        SpoofRect(&mi->rcMonitor, "GetMonitorInfoW");
+        SpoofRect(&mi->rcWork, "GetMonitorInfoW work area");
+    }
+    return ok;
+}
+
+using EnumDisplaySettingsWFn = BOOL(WINAPI*)(LPCWSTR, DWORD, DEVMODEW*);
+EnumDisplaySettingsWFn g_orig_eds = nullptr;
+BOOL WINAPI HkEnumDisplaySettingsW(LPCWSTR dev, DWORD mode, DEVMODEW* dm) {
+    const BOOL ok = g_orig_eds(dev, mode, dm);
+    const GlacierConfig& cfg = ActiveConfig();
+    if (ok && dm != nullptr && dm->dmPelsWidth == cfg.sbs_width && dm->dmPelsHeight == cfg.sbs_height) {
+        dm->dmPelsWidth = cfg.eye_width;
+        dm->dmPelsHeight = cfg.eye_height;
+        if (g_spoof_logs.fetch_add(1, std::memory_order_relaxed) < 12U) Log("window: EnumDisplaySettingsW mode reported as eye size");
+    }
+    return ok;
+}
+
+using OutputGetDescFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput*, DXGI_OUTPUT_DESC*);
+using OutputGetDesc1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput6*, DXGI_OUTPUT_DESC1*);
+OutputGetDescFn g_orig_out_desc = nullptr;
+OutputGetDesc1Fn g_orig_out_desc1 = nullptr;
+HRESULT STDMETHODCALLTYPE HkOutputGetDesc(IDXGIOutput* o, DXGI_OUTPUT_DESC* d) {
+    const HRESULT hr = g_orig_out_desc(o, d);
+    if (SUCCEEDED(hr) && d != nullptr) SpoofRect(&d->DesktopCoordinates, "IDXGIOutput::GetDesc");
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkOutputGetDesc1(IDXGIOutput6* o, DXGI_OUTPUT_DESC1* d) {
+    const HRESULT hr = g_orig_out_desc1(o, d);
+    if (SUCCEEDED(hr) && d != nullptr) SpoofRect(&d->DesktopCoordinates, "IDXGIOutput6::GetDesc1");
+    return hr;
+}
+// spoof_eye_size: the same for the DXGI outputs (shared vtables: patching one output patches the game's).
+void HookOutputDesc(IDXGIFactory1* fac) noexcept {
+    ComPtr<IDXGIAdapter1> ad;
+    ComPtr<IDXGIOutput> out;
+    if (fac == nullptr || FAILED(fac->EnumAdapters1(0, &ad)) || FAILED(ad->EnumOutputs(0, &out))) {
+        Log("window: no DXGI output to patch");
+        return;
+    }
+    const bool a = detour::SwapVtableSlot(out.Get(), kIdxgiOutputGetDesc, reinterpret_cast<void*>(&HkOutputGetDesc),
+                                          reinterpret_cast<void**>(&g_orig_out_desc));
+    bool b = false;
+    ComPtr<IDXGIOutput6> o6;
+    if (SUCCEEDED(out.As(&o6))) {
+        b = detour::SwapVtableSlot(o6.Get(), kIdxgiOutput6GetDesc1, reinterpret_cast<void*>(&HkOutputGetDesc1),
+                                   reinterpret_cast<void**>(&g_orig_out_desc1));
+    }
+    Log("window: DXGI output desc hooks GetDesc=%d GetDesc1=%d", a ? 1 : 0, b ? 1 : 0);
+}
+
 bool InstallDxgiSbsHooks() noexcept {
     HMODULE exe_mod = GetModuleHandleW(nullptr);
     bool iat_fac0 = false;
@@ -2636,10 +2756,32 @@ bool InstallDxgiSbsHooks() noexcept {
             ComPtr<IDXGIFactory2> fac2;
             if (SUCCEEDED(create_fac1(IID_PPV_ARGS(&fac2))) && fac2) {
                 HookFactoryVtable(fac2.Get());
+                if (ActiveConfig().spoof_eye_size) HookOutputDesc(fac2.Get());
                 vtbl_hooked = (g_orig_create_swapchain != nullptr ||
                                g_orig_create_swapchain_hwnd != nullptr);
             }
         }
+    }
+
+    if (ActiveConfig().spoof_eye_size && exe_mod != nullptr) {
+        void* o1 = nullptr;
+        void* o2 = nullptr;
+        void* o3 = nullptr;
+        const bool a = detour::HookModuleIat(exe_mod, "USER32.dll", "GetClientRect",
+                                             reinterpret_cast<void*>(&HkGetClientRect), &o1);
+        const bool b = detour::HookModuleIat(exe_mod, "USER32.dll", "GetWindowRect",
+                                             reinterpret_cast<void*>(&HkGetWindowRect), &o2);
+        const bool c = detour::HookModuleIat(exe_mod, "USER32.dll", "GetMonitorInfoW",
+                                             reinterpret_cast<void*>(&HkGetMonitorInfoW), &o3);
+        g_orig_gcr = reinterpret_cast<GetClientRectFn>(o1);
+        g_orig_gwr = reinterpret_cast<GetWindowRectFn>(o2);
+        g_orig_gmi = reinterpret_cast<GetMonitorInfoWFn>(o3);
+        void* o4 = nullptr;
+        if (detour::HookModuleIat(exe_mod, "USER32.dll", "EnumDisplaySettingsW",
+                                  reinterpret_cast<void*>(&HkEnumDisplaySettingsW), &o4)) {
+            g_orig_eds = reinterpret_cast<EnumDisplaySettingsWFn>(o4);
+        }
+        Log("window: eye-size spoof hooks client=%d window=%d monitor=%d", a ? 1 : 0, b ? 1 : 0, c ? 1 : 0);
     }
 
     if (ActiveConfig().draw_probe) {
