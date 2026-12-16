@@ -1,5 +1,7 @@
 # Forza Horizon 6 (Steam 2483190): route research for 1.0
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Research date: 2026-11-11. Issue: #258. This note adds to [games_group_a.md](../games_group_a.md) ("Forza Horizon 6") and does not repeat it. Facts from outside carry a link. Facts from the installed copy are marked **observed** (read-only static inspection on the handheld, the game was never started). Conclusions of mine are marked **inferred**.
 
 ## Short answer

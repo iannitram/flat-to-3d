@@ -1,5 +1,7 @@
 # Peer VR-mod hook survey (2026-11-16)
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Leads for #283 and #285-#289 (ruling 52). Every row is a **peer lead**: a checklist item to verify on the installed game, never a source of addresses. Nothing here was copied; rows hold identifiers, RVAs and short factual descriptions only. Source was read through `gh api` and shallow clones in `/tmp/claude-1000/flat3d-peers/`; no binary was downloaded or run, and no account or post was used.
 
 Search coverage: GitHub (`gh search repos`, tree and file reads), the VRto3D repo, the Helix Mod blog search, and general web search. Code search on `gh` returned nothing, so absence of a hit is weak evidence. Nexus Mods, GitLab, Codeberg, the Flat2VR Discord mirrors, r/flatscreen2vr and the 3DJ forums were not reachable or returned nothing useful through the search tool; they stay open.

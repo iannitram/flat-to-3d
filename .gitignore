@@ -10,3 +10,6 @@ decky/dist/
 # Rust build output
 target/
 crates/*/Cargo.lock
+
+# Local agent notes (private paths), never committed
+CLAUDE.local.md

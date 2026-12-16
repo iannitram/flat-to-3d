@@ -1,5 +1,7 @@
 # Marvel's Spider-Man 2 (2651280): research for the 1.0 port route
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Research date: 2026-11-11. Render machine: the handheld (AMD integrated graphics, SteamOS, Proton). Viewer: Quest 2 over WiVRn.
 
 This note adds to the Spider-Man 2 section of [games_group_b.md](../games_group_b.md) and to the port plan in [spiderman2/plan.md](../../../spiderman2/plan.md). It does not repeat them. What those two files already settle: the engine is Insomniac's own, the game is DirectX 12 only, Geo-11 cannot work (it is DirectX 11 only), no free 3D Vision fix exists, and R.E.A.L. VR is ruled out by [DECISIONS.md](../../DECISIONS.md) (rulings 8 and 16).

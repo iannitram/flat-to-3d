@@ -1,5 +1,7 @@
 # Alan Wake 2: route to true stereo for 1.0
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Research date: 2026-11-11. The game joined the 1.0 list on that day (owner ruling: the Steam Favorites are the 1.0 list). This note adds to [games_group_b.md](../games_group_b.md) (section "Alan Wake 2") and does not repeat it. Where the two differ, this note is newer.
 
 Words used: **observed** means read from the installed copy or from a page on 2026-11-11; **inferred** means my reasoning from those facts. The installed copy was inspected read-only: the game was not started, and nothing was written to the game folder or its prefix.

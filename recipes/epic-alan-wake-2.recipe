@@ -10,12 +10,11 @@
 #     SHA-256 09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163
 #   - Safety (ruling 7): single-player only, zero anti-cheat, offline play supported
 #
-# Full-SBS settings for Xreal One Pro glasses (rulings 44, 56, 57, 64, 66, 67):
+# Full-SBS settings for Xreal One Pro glasses (rulings 56, 57, 64, 66, 67, 78):
 #   - Display mode: Xreal One Pro in 3D mode (Full SBS, 3840x1080 @ 60.00 Hz, 1920x1080
 #     per eye); screen size, distance, and anchoring remain on the glasses
-#   - Frame-rate & alternate-eye rule (rulings 44, 66): no two-real-views route fits the
-#     handheld GPU budget in Northlight DX12, so alternate-eye rendering (AER) counts at
-#     >= 30 real frames per second per eye (60+ real fps total across left/right)
+#   - Frame-rate rule (rulings 66, 78): two real views per frame at >= 30 real fps per
+#     eye. Ruling 78 retires the alternate-eye plan; the two-view route is still open
 #   - Northlight renderer.ini overrides (applied/restored atomically by injectors/aw2.rs):
 #     m_eVSync = 0, m_eMotionBlur = 0, m_bFilmGrain = false, m_bLensDistortion = false,
 #     m_eFSRFGMode = 0, m_eDLSSFGMode = 0
@@ -26,9 +25,8 @@
 #     hook prologues differs from Epic 1.2.11
 #   - W3 (#299): rend::View lateral eye translation + converged horizontal frustum shear
 #     with synchronized f64 (+0x10..+0x150) and f32 (+0x4b0..+0x7c0) constant refresh
-#   - W4 (#300): even/odd frame eye alternation with isolated per-eye previous-frame
-#     rend::View snapshots for renderWorldInternal (r8) and [0..1920) / [1920..3840)
-#     3840x1080 Full-SBS retention below sl.interposer.dll Present
+#   - W4 (#300): RETIRED by ruling 78 (it planned even/odd eye alternation). The
+#     replacement, two real views per frame, is open and still to be researched
 #   - W5 (#301): thread-local renderWorldInternal scope gate keeping 2D Coherent Gameface
 #     HUD, Mind Place case board, and live-action Bink 2 video at ~0 px screen depth
 #
@@ -40,7 +38,7 @@ store-key: epic:AlanWake2
 name: Alan Wake 2
 route: aw2
 stereo-status: build
-stereo-route: build: northlight rend::view alternate-eye hook, full sbs 3840x1080
+stereo-route: build: northlight rend::view two-view hook (route open, ruling 78), full sbs 3840x1080
 stereo-engine: northlight
 stereo-api: dx12
 stereo-mod: none

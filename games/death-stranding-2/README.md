@@ -73,7 +73,7 @@ cmake --build "$HOME/.cache/flat-to-3d/build-ds2"
 
 `crates/engine/src/injectors/decima.rs` writes `flat3d-decima.ini` beside `DS2.exe` from the
 recipe's optional `decima-ipd-mm` (`40.0..=85.0`, default `64.0`), `decima-convergence-m`
-(`0.5..=25.0`, default `3.0`), and `decima-stereo-mode` (`dual` or `aer`, default `dual`, rulings
+(`0.5..=25.0`, default `3.0`), and `decima-stereo-mode` (`dual`; the old `aer` value is retired by ruling 78 and must not be used; rulings
 44 & 71) settings:
 
 ```ini
@@ -93,4 +93,4 @@ vsync=0
 | Hotkey | Action (`flat3d-ds2.log` records every transition) |
 |---|---|
 | `F8` (`VK_F8`) | Cycles single-view `D2` (`#445`) camera verification shifts: `left (-0.5*IPD)` -> `flat (center)` -> `right (+0.5*IPD)` ([../../sessions/ds2-d2-shift.toml](../../sessions/ds2-d2-shift.toml)) |
-| `F9` (`VK_F9`) | Toggles between `stereo-sbs (3840x1080)` (`dual` or `aer`) and `flat (center)` |
+| `F9` (`VK_F9`) | Toggles between `stereo-sbs (3840x1080)` (`dual`) and `flat (center)` |

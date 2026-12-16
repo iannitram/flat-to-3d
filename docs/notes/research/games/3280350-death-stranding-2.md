@@ -1,5 +1,7 @@
 # DEATH STRANDING 2: ON THE BEACH (`steam:3280350`): Decima PC research & offline gate (`D1`, `#443`)
 
+> **Ruling 78 (2026-12-15): alternate-eye rendering is never used.** Every AER route, fallback or open question about AER below is history, not an option.
+
 Research date: `2026-12-13`. Render machine: the Strix Halo SteamOS computer (`AMD` integrated graphics, Proton). Display: Xreal One Pro glasses in `3840x1080` @ `60.00 Hz` Full-SBS 3D mode (`1920x1080` per eye, rulings 56, 57, 66, 67).
 
 This note prepares `D1` (`#443`, [SPEC.md](../../../../SPEC.md) M36, ruling 7) and feeds the Ruling-52 hook-point map in [docs/hooks/3280350-death-stranding-2.md](../../../hooks/3280350-death-stranding-2.md) (`DR`, `#444`) and the custom Windows x64 proxy route in [recipes/3280350-death-stranding-2.recipe](../../../../recipes/3280350-death-stranding-2.recipe) (`D2` `#445`, `D6` `#448`).
@@ -46,12 +48,12 @@ Ruling 7 and `SPEC.md` M36 establish a strict hard gate before `D2` (`#445`) inj
 
 ## 3. Recommended Full-SBS `3840x1080` graphics baseline (`rulings 44, 56, 57, 66, 71`)
 
-To meet the ruling 66 picture bar (`1920x1080` per eye inside one `3840x1080` @ `60.00 Hz` borderless frame at `>= 30` real fps, or `>= 30` real fps per eye = `60` real fps total under ruling 44 alternate-eye fallback) without monocular shader divergence:
+To meet the ruling 66 picture bar (`1920x1080` per eye inside one `3840x1080` @ `60.00 Hz` borderless frame at `>= 30` real fps, or `>= 30` real fps per eye = `60` real fps total under ruling 44 alternate-eye fallback) without monocular shader divergence: *(Ruling 78: two real views only; the per-eye AER option is retired.)*
 
 | Setting | Baseline value for Xreal One Pro 3D mode | Stereo rationale |
 |---|---|---|
 | Display & window mode | Xreal One Pro in **3D mode** (`3840x1080` @ `60.00 Hz`), in-game **Borderless Windowed** at `3840x1080` (aspect spoofed to `1920x1080` per eye per `threshold-sbs/window.h`) | Prevents exclusive-fullscreen DXGI mode-switch stalls under `vkd3d-proton` and prevents `32:9` HUD stretch |
-| VSync (`vsync=0`) | **Off** | Prevents half-rate `30 Hz` swapchain lock during dual-view or `60 fps` AER submission |
+| VSync (`vsync=0`) | **Off** | Prevents half-rate `30 Hz` swapchain lock during dual-view submission (AER retired, ruling 78) |
 | Anti-aliasing / upscaler (`EAAMode`) | Spatial AA (`1 = FXAA` or `2 = SMAA_1X`) for `D2` initial bring-up; `4 = TAA` / `5 = PICO` / FSR dynamic upscaling enabled in `D3` once per-eye `prevViewProj` history slots are swapped | Decima's `EAAMode` enum (`0..8`) feeds temporal reprojection from `WorldToProjected` history; sharing one history buffer across left/right eyes causes ghosting unless isolated per eye |
 | Frame generation | **Off** during `30+` real-fps measurement (ruling 66) | Ruling 66 allows frame generation only on top of `>= 30` real fps and never counts interpolated frames toward the bar |
 | Motion blur (`motion_blur=0`) | **Off** (`0`) | Screen-space velocity blur smears across the `x = 1920` stereo seam and produces rivalrous per-eye streaks |

@@ -15,5 +15,9 @@ Everything you need to work here is in this repo. The full pipeline and rules (`
 
 - Project notes and run sheets live in `docs/`; research scripts in `tools/`.
 - Only games you own; no game files in the repo.
+- **Never alternate-eye rendering (AER), ruling 78.** Stereo means two real views rendered in the same frame. AER is not a route, a fallback or a test step, even when it would be easier.
+- **Hunt hooks one section at a time.** Give an agent one bounded section of a game (a subsystem, a call chain, a function family), never "the game". It names and rules out as many candidates as it can inside that section. Record both lists, ruled out (with why) and still possible, on the issue and in the research folder.
+- **Working research stays private.** Working code maps, agent reports and disassembly notes for each game go in the owner's private research folder, never in this repo or on GitHub. What does go in the repo: the verified hook map that ruling 52 asks for in `docs/hooks/` (hash, version, each hook with its pattern and how it was found), and short results on issues (addresses, what was ruled out, what is next). Update the game's code map in the research folder after each research session.
+- **Where the research folder is:** in `CLAUDE.local.md` at the repo root. It is local to this machine and never committed. Read it before research work.
 
 **Upstream and peers:** see `PEERS.md` at the repo root. When I say "upstream", I mean the repo in its Upstream section; reuse a peer's code only as that file allows.

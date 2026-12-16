@@ -1,12 +1,12 @@
 schema = 1
 name = "aw2-w3-w4-sbs"
-title = "AW2 W2-W5 Northlight Stereo Proxy & Full SBS"
+title = "AW2 W2-W5 Northlight Stereo Proxy & Full SBS (AER steps retired by ruling 78; do not run them)"
 q = "Q13"
 issues = [293, 299, 300, 301]
 spec = ["M32"]
 device = ["z13", "xreal"]
 after = ["er-epic-launcher"]
-done_when = "With flat3d-aw2-proxy cross-built via tools/build-win.sh --aw2 --install and staged beside AlanWake2.exe Epic 1.2.11 offline, flat3d-aw2-proxy.log confirms SHA-256 + 8 verified Northlight hooks, F8/F9 cycle LeftOnly / Flat / RightOnly / AerSbs cleanly, even/odd alternate-eye frames composite into 3840x1080 Full SBS on Xreal One Pro glasses without TAA stereo smearing, and 2D HUD, Mind Place UI, and live-action video remain flat at ~0 px disparity."
+done_when = "RETIRED by ruling 78 (never alternate-eye): the AerSbs steps below are not run; a two-real-views route replaces them. Old criteria: With flat3d-aw2-proxy cross-built via tools/build-win.sh --aw2 --install and staged beside AlanWake2.exe Epic 1.2.11 offline, flat3d-aw2-proxy.log confirms SHA-256 + 8 verified Northlight hooks, F8/F9 cycle LeftOnly / Flat / RightOnly / AerSbs cleanly, even/odd alternate-eye frames composite into 3840x1080 Full SBS on Xreal One Pro glasses without TAA stereo smearing, and 2D HUD, Mind Place UI, and live-action video remain flat at ~0 px disparity."
 
 [[step]]
 id = "build-aw2-proxy"
@@ -36,13 +36,13 @@ expect_json = { "/data/glasses" = "3d" }
 id = "w2-w3-camera-shift"
 kind = "ask"
 who = "you"
-text = "Launch Alan Wake 2 offline via Epic's SteamOS launcher in 3840x1080 borderless mode with version.dll staged and WINEDLLOVERRIDES=version=n,b, verify flat3d-aw2-proxy.log logs Epic 1.2.11 SHA-256 verification, and press F8/F9 in gameplay to verify LeftOnly (-0.5*IPD), Flat (0), RightOnly (+0.5*IPD), and AerSbs shifts."
+text = "RETIRED (ruling 78), do not run. Launch Alan Wake 2 offline via Epic's SteamOS launcher in 3840x1080 borderless mode with version.dll staged and WINEDLLOVERRIDES=version=n,b, verify flat3d-aw2-proxy.log logs Epic 1.2.11 SHA-256 verification, and press F8/F9 in gameplay to verify LeftOnly (-0.5*IPD), Flat (0), RightOnly (+0.5*IPD), and AerSbs shifts."
 
 [[step]]
 id = "w4-w5-sbs-and-hud"
 kind = "ask"
 who = "you"
-text = "In AerSbs mode on Xreal One Pro glasses, inspect world depth, TAA/FSR2 edge stability during camera motion, the Coherent Gameface HUD, the Mind Place case board, and one live-action Bink 2 video scene, then capture an SBS screenshot and MangoHud CSV if available."
+text = "RETIRED (ruling 78), do not run. In AerSbs mode on Xreal One Pro glasses, inspect world depth, TAA/FSR2 edge stability during camera motion, the Coherent Gameface HUD, the Mind Place case board, and one live-action Bink 2 video scene, then capture an SBS screenshot and MangoHud CSV if available."
 
 [[step]]
 id = "sbs-disparity"
@@ -62,7 +62,7 @@ tool = "fps"
 input = "{state}/aw2-fps.csv"
 args = ["--min", "30", "--per-eye"]
 optional = true
-text = "Optional: verify Ruling-44 alternate-eye frame rate holds >= 30 real fps per eye (60+ real fps total)."
+text = "RETIRED (ruling 78), do not run. Optional: verify Ruling-44 alternate-eye frame rate holds >= 30 real fps per eye (60+ real fps total)."
 
 [[step]]
 id = "sbs-and-flat-hud-verified"
