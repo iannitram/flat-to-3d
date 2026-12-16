@@ -45,6 +45,7 @@ struct Config {
     bool eye_occlusion{true};
     bool disable_eye_flares{false};
     bool eye_srgb_overlay{true};
+    bool eye_map_look{true};  // #488: eyes take the world map's look (view+0x1e30) while it is open
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
 
@@ -174,6 +175,8 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.eye_occlusion = !(val == "false" || val == "0" || val == "no");
         } else if (key == "disable_eye_flares") {
             cfg.disable_eye_flares = (val == "true" || val == "1" || val == "yes");
+        } else if (key == "eye_map_look") {
+            cfg.eye_map_look = !(val == "false" || val == "0" || val == "no");
         } else if (key == "eye_srgb_overlay") {
             cfg.eye_srgb_overlay = !(val == "false" || val == "0" || val == "no");
         } else if (key == "eye_tone_generic_fix") {

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace sm2sbs {
 namespace {
@@ -225,9 +226,120 @@ void dump_views(uintptr_t primary) noexcept {
     }
 }
 
+// #488 world map look. The map draws its city through its own offscreen view, named "PauseMapDisplayer"
+// (view+0x1da90). That view carries a look ID at view+0x1e30 (u64; 0 on the primary and on our eyes); the ID is what
+// gives the map its dark-blue style. While the map view is live, the eyes get the same ID, and it is cleared again
+// once the map view stops being drawn. Found by a live view diff and memory write, 2026-12-15.
+constexpr uintptr_t kViewNameOff = 0x1da90;
+constexpr uintptr_t kViewLookOff = 0x1e30;
+constexpr uint64_t  kMapLookStaleFrames = 4;  // cleared once the map view has not been seen for 4 stereo frames
+
+// The map view's ID and the frame it was last seen, written by display_setup and read by place_eyes: one lock keeps
+// the pair coherent (both run a few times per frame at most, so it is uncontended).
+std::mutex g_map_look_mutex;
+uint64_t g_map_look = 0;
+uint64_t g_map_look_frame = 0;
+// What place_eyes last wrote, per eye slot and for which eye view (a level load replaces the eye views). Guarded by
+// g_look_write_mutex, which also covers the writes, so stop() cannot interleave with a frame placing the eyes.
+std::mutex g_look_write_mutex;
+void* g_look_eye[2]{};
+uint64_t g_look_written[2]{};
+
+bool view_named(uintptr_t view, const char* want) noexcept {
+    const uintptr_t name = read_ptr(view + kViewNameOff);
+    if (!name) return false;
+    char buf[32]{};
+    const size_t n = std::strlen(want);
+    return n < sizeof(buf) && rva::safe_read_bytes(name, buf, n + 1) && std::memcmp(buf, want, n + 1) == 0;
+}
+
+void note_map_look(void* view_ctx) noexcept {
+    if (!g_running.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
+    const auto addr = reinterpret_cast<uintptr_t>(view_ctx);
+    if (view_ctx == g_eye_views[0].load(std::memory_order_acquire) || view_ctx == g_eye_views[1].load(std::memory_order_acquire)) return;
+    int32_t idx = 0;
+    if (!rva::safe_read_bytes(addr + kViewIndexOff, &idx, sizeof(idx)) || idx >= 0) return;
+    uint64_t look = 0;
+    if (!rva::safe_read_bytes(addr + kViewLookOff, &look, sizeof(look)) || look == 0) return;
+    if (!view_named(addr, "PauseMapDisplayer")) return;
+    std::lock_guard<std::mutex> lock(g_map_look_mutex);
+    g_map_look = look;
+    g_map_look_frame = g_frame_counter.load(std::memory_order_acquire);
+}
+
+bool write_eye_look(void* eye, uint64_t look) noexcept {
+    if (!eye) return false;
+    __try {
+        *reinterpret_cast<volatile uint64_t*>(reinterpret_cast<uintptr_t>(eye) + kViewLookOff) = look;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Writes `want` into each eye view whose slot does not already hold it, or whose view was replaced by a level load.
+void apply_eye_look(void* const eyes[2], uint64_t want) noexcept {
+    std::lock_guard<std::mutex> lock(g_look_write_mutex);
+    if (g_stopping.load(std::memory_order_acquire)) return;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!eyes[i] || (g_look_eye[i] == eyes[i] && g_look_written[i] == want)) continue;
+        if (!write_eye_look(eyes[i], want)) continue;  // not cached: retried next frame
+        const bool same_view = g_look_eye[i] == eyes[i];
+        if (want != 0 || same_view) {
+            Logger::instance().write("[flat3d-sm2] map look: eye %u %s (0x%llx)", i, want ? "set" : "cleared",
+                                     static_cast<unsigned long long>(want ? want : g_look_written[i]));
+        }
+        g_look_eye[i] = eyes[i];
+        g_look_written[i] = want;
+    }
+}
+
+// Once per frame from place_eyes, with both eye views valid: give the eyes the map's look while the map view is
+// live, clear it after.
+void sync_eye_map_look(void* left_view, void* right_view) noexcept {
+    if (!g_cfg.eye_map_look) return;
+    const uint64_t now = g_frame_counter.load(std::memory_order_acquire);
+    uint64_t look = 0, seen = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_map_look_mutex);
+        look = g_map_look;
+        seen = g_map_look_frame;
+    }
+    const bool live = look != 0 && now - seen < kMapLookStaleFrames;
+    void* const eyes[2] = {left_view, right_view};
+    apply_eye_look(eyes, live ? look : 0);
+}
+
+// On stop: put the eyes back to no look and forget the map state.
+void reset_eye_map_look() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(g_look_write_mutex);  // waits for an in-flight apply_eye_look
+        void* const eyes[2] = {g_eye_views[0].load(std::memory_order_acquire), g_eye_views[1].load(std::memory_order_acquire)};
+        for (unsigned i = 0; i < 2; ++i) {
+            if (eyes[i] && g_look_eye[i] == eyes[i] && g_look_written[i] != 0) write_eye_look(eyes[i], 0);
+            g_look_eye[i] = nullptr;
+            g_look_written[i] = 0;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_map_look_mutex);
+    g_map_look = 0;
+    g_map_look_frame = 0;
+}
+
+// An eye slot was removed or recreated: forget what was written there, even if the new view reuses the address.
+void forget_eye_look(unsigned slot) noexcept {
+    if (slot >= 2) return;
+    std::lock_guard<std::mutex> lock(g_look_write_mutex);
+    g_look_eye[slot] = nullptr;
+    g_look_written[slot] = 0;
+}
+
 void hk_display_setup(void* view_ctx, void* arg1, void* view_desc, uint32_t flags, uint64_t arg4) noexcept {
     if (g_cfg.view_diag && view_ctx) {
         record_view(view_ctx, view_desc, flags);
+    }
+    if (g_cfg.eye_map_look && view_ctx) {
+        note_map_look(view_ctx);
     }
     if (g_running.load(std::memory_order_relaxed) && view_ctx) {
         void* eye0 = g_eye_views[0].load(std::memory_order_relaxed);
@@ -378,6 +490,8 @@ void place_eyes() noexcept {
         return;
     }
 
+    sync_eye_map_look(left_view, right_view);
+
     FrustumBounds base_bounds{
         main_desc.left_tan(),
         main_desc.right_tan(),
@@ -490,6 +604,7 @@ void hk_view_maintenance(void* manager) noexcept {
             if (void* existing = g_eye_views[i].load(std::memory_order_acquire);
                 existing && !is_owned_offscreen_view(existing)) {
                 g_eye_views[i].store(nullptr, std::memory_order_release);
+                forget_eye_look(i);
                 g_eye_resources[i].store(nullptr, std::memory_order_release);
                 SbsCompositor::instance().register_eye_texture(i, nullptr);
                 g_attempted_create = false;
@@ -539,6 +654,7 @@ void hk_view_maintenance(void* manager) noexcept {
                                 reinterpret_cast<uintptr_t>(created) + kViewProfileFlagsOffset),
                             kProfileActiveExposureFlags);
                         g_eye_views[i].store(created, std::memory_order_release);
+                        forget_eye_look(i);
                         Logger::instance().write(
                             "[flat3d-sm2] created offscreen eye[%u] %ux%u kind=%u view=%p occlusion=0x%llx",
                             i,
@@ -678,6 +794,7 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
 
 void StereoRig::stop() noexcept {
     g_stopping.store(true, std::memory_order_release);
+    reset_eye_map_look();
     g_running.store(false, std::memory_order_release);
 }
 
