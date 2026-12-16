@@ -179,6 +179,102 @@ bool hk_render_alloc_ring_create(void* alloc_global) noexcept {
  *        fields on our two off-screen stereo views (`HEROVR` v0.0.83 `view_gates.hpp`),
  *        and optionally gating world flares per eye.
  */
+// #483: rest the game's own view while both eyes are shown (ported from SM2VR's restGameView, GPL-3.0,
+// f5f99d10). SubmitScene (0x2d01b30) leaves at once for a view whose +0x13f8 "renders" byte is clear, so the
+// frame has no scene job for it; its camera, HUD, readbacks and video still run. Gameplay reads the view's
+// list of drawn instances (+0x19e0, +0x19e8 entries) to know what is on screen (people, cars, yank targets):
+// while it rests, the list is cleared each frame and the eyes' model jobs mark into it (setupModels 0x2b555e0,
+// job context +0x340). Only while the compositor shows the eyes: auto-2D and force-2D need the game's frame.
+constexpr uintptr_t kSetupModelsRva   = 0x2b555e0;
+constexpr uintptr_t kViewRendersOff   = 0x13f8;
+constexpr uintptr_t kViewDrawnOff     = 0x19e0;
+constexpr uintptr_t kViewDrawnCountOff = 0x19e8;
+constexpr uintptr_t kJobDrawnOff      = 0x340;
+constexpr uintptr_t kRestComputePassRva       = 0x2dd8d20;
+constexpr uintptr_t kViewSrvTableValidOff     = 0x1170;
+constexpr uintptr_t kViewSubSrvPtrOff         = 0x18e0;
+constexpr uintptr_t kSubSrvTableValidOff      = 0x3800;
+using SetupModelsFn = uint64_t (*)(void* context, void* job, void* third, uint64_t fourth, uint64_t fifth);
+using RestComputePassFn = void (*)(void* cmd, uint32_t arg1);
+SetupModelsFn g_orig_setup_models = nullptr;
+RestComputePassFn g_orig_rest_compute_pass = nullptr;
+std::atomic<uintptr_t> g_rest_compute_view_global{0};
+std::atomic<uintptr_t> g_rested{0};
+std::atomic<uint64_t> g_rested_frames{0};
+std::atomic<uint64_t> g_rest_pass_skipped{0};
+
+bool write_byte_safe(uintptr_t p, uint8_t value) noexcept {
+    __try {
+        *reinterpret_cast<volatile uint8_t*>(p) = value;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool clear_drawn(uintptr_t view) noexcept {
+    __try {
+        auto* const drawn = *reinterpret_cast<uint8_t* volatile*>(view + kViewDrawnOff);
+        const uint32_t count = *reinterpret_cast<volatile uint32_t*>(view + kViewDrawnCountOff);
+        if (!drawn || !count || count >= (1u << 26)) return false;
+        std::memset(drawn, 0, count);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void rest_game_view(uintptr_t primary, bool rest) noexcept {
+    if (const uintptr_t was = g_rested.load(std::memory_order_acquire); was && (was != primary || !rest)) {
+        if (was == primary) write_byte_safe(was + kViewRendersOff, 1);
+        g_rested.store(0, std::memory_order_release);
+    }
+    uint8_t renders = 0;
+    if (rest && primary && !g_rested.load(std::memory_order_acquire) &&
+        rva::safe_read_bytes(primary + kViewRendersOff, &renders, 1) && renders == 1 &&
+        write_byte_safe(primary + kViewRendersOff, 0)) {
+        g_rested.store(primary, std::memory_order_release);
+    }
+}
+
+bool is_eye_or_eye_copy(uintptr_t view) noexcept {
+    if (!view) return false;
+    const auto e0 = reinterpret_cast<uintptr_t>(g_eye_views[0].load(std::memory_order_relaxed));
+    const auto e1 = reinterpret_cast<uintptr_t>(g_eye_views[1].load(std::memory_order_relaxed));
+    if (view == e0 || view == e1) return true;
+    const uintptr_t owner = read_ptr(view + kViewOwnerOff);
+    return owner && (owner == e0 || owner == e1);
+}
+
+uint64_t hk_setup_models(void* context, void* job, void* third, uint64_t fourth, uint64_t fifth) noexcept {
+    const uint64_t result = g_orig_setup_models(context, job, third, fourth, fifth);
+    const uintptr_t resting = g_rested.load(std::memory_order_relaxed);
+    if (resting && context && is_eye_or_eye_copy(read_ptr(reinterpret_cast<uintptr_t>(context) + 8))) {
+        auto* const marks = reinterpret_cast<uintptr_t*>(static_cast<uint8_t*>(context) + kJobDrawnOff);
+        const uintptr_t drawn = read_ptr(resting + kViewDrawnOff);
+        if (drawn && !*marks) *marks = drawn;
+    }
+    return result;
+}
+
+void hk_rest_compute_pass(void* cmd, uint32_t arg1) noexcept {
+    if (g_rested.load(std::memory_order_relaxed)) {
+        const uintptr_t gva = g_rest_compute_view_global.load(std::memory_order_relaxed);
+        const uintptr_t v = gva ? read_ptr(gva) : 0;
+        if (v) {
+            const uintptr_t sub = read_ptr(v + kViewSubSrvPtrOff);
+            uint32_t ok1 = 0, ok2 = 0;
+            if (sub) rva::safe_read_bytes(sub + kSubSrvTableValidOff, &ok1, sizeof(ok1));
+            rva::safe_read_bytes(v + kViewSrvTableValidOff, &ok2, sizeof(ok2));
+            if (!sub || ok1 == 0 || ok2 == 0) {
+                g_rest_pass_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    g_orig_rest_compute_pass(cmd, arg1);
+}
+
 // #479 view diagnostic (ini view_diag = true): every view through display_setup, dumped every ~2 s.
 struct ViewSeen {
     void* ctx; uintptr_t owner; int32_t index; uint32_t flags;
@@ -469,6 +565,21 @@ void place_eyes() noexcept {
     const bool map_camera = cur_pose[13] > kMapCameraMinHeightM && cur_pose[9] < kMapCameraMaxForwardY;
     const bool auto_2d = !g_ever_moved || map_camera;
     SbsCompositor::instance().set_auto_2d(auto_2d);
+    if (g_cfg.rest_main_view) {
+        rest_game_view(primary_view, !SbsCompositor::instance().showing_2d());
+        if (const uintptr_t resting = g_rested.load(std::memory_order_acquire);
+            resting && (!g_cfg.rest_main_view_marks || clear_drawn(resting))) {
+            g_rested_frames.fetch_add(1, std::memory_order_relaxed);
+        }
+        static uint32_t rl = 0;
+        if ((++rl % 600u) == 1u) {
+            Logger::instance().write("[flat3d-sm2] rest main view: resting=%d marks=%d rested_frames=%llu skipped=%llu",
+                                     g_rested.load(std::memory_order_relaxed) ? 1 : 0,
+                                     g_cfg.rest_main_view_marks ? 1 : 0,
+                                     static_cast<unsigned long long>(g_rested_frames.load(std::memory_order_relaxed)),
+                                     static_cast<unsigned long long>(g_rest_pass_skipped.load(std::memory_order_relaxed)));
+        }
+    }
     if (!g_logged_auto_2d_init || auto_2d != g_last_auto_2d) {
         g_last_auto_2d = auto_2d;
         g_logged_auto_2d_init = true;
@@ -758,6 +869,33 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
         Logger::instance().write("[flat3d-sm2] warning: could not detour occlusion_query_pool_init");
     }
 
+    if (g_cfg.rest_main_view && g_cfg.rest_main_view_marks) {
+        static constexpr uint8_t kSetupModelsEntry[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10,
+                                                        0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x02, 0x48, 0x8b,
+                                                        0xf9, 0x48, 0x89, 0x01};
+        auto* const sm = reinterpret_cast<uint8_t*>(g_addrs.module_base + kSetupModelsRva);
+        const bool ok = std::memcmp(sm, kSetupModelsEntry, sizeof(kSetupModelsEntry)) == 0 &&
+            detour::install_inline(sm, reinterpret_cast<void*>(&hk_setup_models),
+                                   reinterpret_cast<void**>(&g_orig_setup_models));
+        Logger::instance().write("[flat3d-sm2] rest main view: setupModels hook %s", ok ? "installed" : "refused");
+    }
+    if (g_cfg.rest_main_view) {
+        static constexpr uint8_t kRestComputeEntry[] = {
+            0x48, 0x89, 0x5c, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+            0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xac, 0x24, 0x10, 0xe9, 0xff, 0xff};
+        auto* const rc = reinterpret_cast<uint8_t*>(g_addrs.module_base + kRestComputePassRva);
+        bool ok = std::memcmp(rc, kRestComputeEntry, sizeof(kRestComputeEntry)) == 0 &&
+            rc[0x33] == 0x48 && rc[0x34] == 0x8b && rc[0x35] == 0x1d;
+        if (ok) {
+            int32_t disp = 0;
+            std::memcpy(&disp, rc + 0x36, sizeof(disp));
+            const uintptr_t global_va = reinterpret_cast<uintptr_t>(rc + 0x3a) + static_cast<intptr_t>(disp);
+            g_rest_compute_view_global.store(global_va, std::memory_order_release);
+            ok = detour::install_inline(rc, reinterpret_cast<void*>(&hk_rest_compute_pass),
+                                        reinterpret_cast<void**>(&g_orig_rest_compute_pass));
+        }
+        Logger::instance().write("[flat3d-sm2] rest main view: compute pass guard %s", ok ? "installed" : "refused");
+    }
     if (g_cfg.eye_srgb_overlay || g_cfg.eye_tone_generic_fix) {
         static constexpr uint8_t kEnqueueEntry[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10};
         static constexpr uint8_t kToneEntry[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x50, 0x10};
@@ -793,6 +931,7 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
 }
 
 void StereoRig::stop() noexcept {
+    rest_game_view(0, false);
     g_stopping.store(true, std::memory_order_release);
     reset_eye_map_look();
     g_running.store(false, std::memory_order_release);

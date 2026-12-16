@@ -48,6 +48,8 @@ struct Config {
     bool eye_map_look{true};  // #488: eyes take the world map's look (view+0x1e30) while it is open
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
+    bool rest_main_view{true};
+    bool rest_main_view_marks{true};
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -183,6 +185,10 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.eye_tone_generic_fix = !(val == "false" || val == "0" || val == "no");
         } else if (key == "view_diag") {
             cfg.view_diag = (val == "true" || val == "1" || val == "yes");
+        } else if (key == "rest_main_view") {
+            cfg.rest_main_view = (val == "true" || val == "1" || val == "yes");
+        } else if (key == "rest_main_view_marks") {
+            cfg.rest_main_view_marks = !(val == "false" || val == "0" || val == "no");
 
 
         }

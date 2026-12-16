@@ -2224,6 +2224,11 @@ void SbsCompositor::set_auto_2d(bool enabled) noexcept {
     g_auto_2d_mode.store(enabled, std::memory_order_release);
 }
 
+bool SbsCompositor::showing_2d() const noexcept {
+    return g_force_2d.load(std::memory_order_acquire) ||
+           (g_auto_2d_mode.load(std::memory_order_acquire) && !g_force_3d.load(std::memory_order_acquire));
+}
+
 void SbsCompositor::stop() noexcept {
     g_active.store(false, std::memory_order_release);
     if (g_hwnd && g_prev_wndproc) {
