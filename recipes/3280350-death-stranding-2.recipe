@@ -14,9 +14,8 @@
 #   - Window mode: borderless windowed at 3840x1080 so the game backbuffer spans both eyes
 #   - Graphics baseline: FSR / dynamic upscaling enabled, VSync off, motion blur and
 #     chromatic aberration disabled for clean stereo fusion
-#   - Frame-rate & stereo mode rule (rulings 44, 66, 71): two real views per frame if
-#     GPU holds >= 30 real fps at 1920x1080 per eye; otherwise alternate-eye rendering
-#     (AER) at >= 30 real fps per eye (60 real frames/s total across left/right)
+#   - Frame-rate & stereo mode rule (rulings 66, 71, 78): two real views per frame at
+#     >= 30 real fps at 1920x1080 per eye; never alternate-eye rendering (ruling 78)
 #
 # Stereo hook architecture (rulings 52, 64, 71; issues #444-#447):
 #   - Hook-point research first (DR, #444): headless Ghidra + RTTI/string xrefs + Decima

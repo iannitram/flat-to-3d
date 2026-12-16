@@ -1,12 +1,12 @@
 schema = 1
 name = "aw2-w3-w4-sbs"
-title = "AW2 W2-W5 Northlight Stereo Proxy & Full SBS"
+title = "AW2 W2-W5 Northlight Stereo Proxy & Full SBS (AER steps retired by ruling 78; do not run them)"
 q = "Q13"
 issues = [293, 299, 300, 301]
 spec = ["M32"]
 device = ["z13", "xreal"]
 after = ["er-epic-launcher"]
-done_when = "With flat3d-aw2-proxy cross-built via tools/build-win.sh --aw2 --install and staged beside AlanWake2.exe Epic 1.2.11 offline, flat3d-aw2-proxy.log confirms SHA-256 + 8 verified Northlight hooks, F8/F9 cycle LeftOnly / Flat / RightOnly / AerSbs cleanly, even/odd alternate-eye frames composite into 3840x1080 Full SBS on Xreal One Pro glasses without TAA stereo smearing, and 2D HUD, Mind Place UI, and live-action video remain flat at ~0 px disparity."
+done_when = "RETIRED by ruling 78 (never alternate-eye): the AerSbs steps below are not run; a two-real-views route replaces them. Old criteria: With flat3d-aw2-proxy cross-built via tools/build-win.sh --aw2 --install and staged beside AlanWake2.exe Epic 1.2.11 offline, flat3d-aw2-proxy.log confirms SHA-256 + 8 verified Northlight hooks, F8/F9 cycle LeftOnly / Flat / RightOnly / AerSbs cleanly, even/odd alternate-eye frames composite into 3840x1080 Full SBS on Xreal One Pro glasses without TAA stereo smearing, and 2D HUD, Mind Place UI, and live-action video remain flat at ~0 px disparity."
 
 [[step]]
 id = "build-aw2-proxy"
