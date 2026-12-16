@@ -46,8 +46,8 @@ struct StereoParams {
     bool disable_vsync = true;
     /// `stereo_mode=dual`: the game draws two real views side by side in one frame (#446).
     bool two_views = true;
-    /// `ds2_aa_off` (default 1): force the anti-aliasing mode to 0 and keep DRS off while two
-    /// views are on. Only read when `two_views` is set.
+    /// `ds2_aa_off` (default 1). Two views always force anti-aliasing off and DRS off; a 0 here
+    /// is overridden and logged until each eye has its own temporal history.
     bool aa_off = true;
 
     [[nodiscard]] constexpr float ipd_metres() const noexcept { return ipd_mm * 0.001f; }

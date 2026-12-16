@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "ds2sbs/code_patch.hpp"
 #include "ds2sbs/decima_types.hpp"
 #include "ds2sbs/pattern_scan.hpp"
 #include "ds2sbs/stereo_camera.hpp"
@@ -37,10 +38,32 @@ void PollStereoHotkeys();
 void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye);
 
 /// Copies the `copy_len`-byte prologue at `target_fn` (checked against `expected_prefix`) into a
-/// trampoline, then writes a 14-byte absolute jump to `hook_fn` over it. `copy_len` must cover
-/// whole instructions with no RIP-relative operand and be at least 14.
+/// trampoline, publishes it in `*out_orig_fn`, then writes a 14-byte absolute jump to `hook_fn`
+/// over the prologue with every other thread suspended. `copy_len` must cover whole instructions
+/// with no RIP-relative operand and be 14..64.
 bool InstallPrologueTrampoline(std::uintptr_t target_fn, const std::uint8_t* expected_prefix,
                                std::size_t copy_len, void* hook_fn, void** out_orig_fn);
+
+enum class SuspendedApply : std::uint8_t {
+    Done,              // `out` holds the result of `patch::ApplyAll`
+    Busy,              // a thread stayed inside a range (or could not be suspended or read)
+    ThreadListFailed,  // nothing written
+};
+
+/// Suspends every other thread, and when none is executing inside a range in `writes`, applies
+/// them all with `patch::ApplyAll` (rollback included), then resumes. Retries a few times.
+SuspendedApply ApplyCodeWritesSuspended(const patch::CodeWrite* writes, std::size_t n,
+                                        patch::ApplyResult& out);
+
+/// A trampoline holding the first `copy_len` bytes of `target_fn` and a jump back after them.
+std::uint8_t* BuildTrampoline(std::uintptr_t target_fn, std::size_t copy_len);
+
+/// The `copy_len` bytes that jump to `hook_fn` (14-byte absolute jump, then NOPs).
+bool MakeHookJump(void* hook_fn, std::size_t copy_len, std::uint8_t* out) noexcept;
+
+/// One log-ready sentence for a failed `ApplyCodeWritesSuspended`; names the sites left patched.
+const char* DescribeApplyFailure(SuspendedApply how, const patch::ApplyResult& r,
+                                 const patch::CodeWrite* writes, char* buf, std::size_t size);
 
 /// Two real views in one frame (#446). Finds every site in `two_views::kSites` (exactly one match
 /// each, ruling 52) and checks its bytes; only when all are present does it patch and hook. If

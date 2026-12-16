@@ -95,7 +95,8 @@ vsync=0
 
 `stereo_mode=dual` turns on two real views (`stereo_mode=flat` leaves the game alone);
 `ds2_aa_off=1` (the default) forces the anti-aliasing mode to 0 and keeps dynamic resolution off
-while two views are on.
+while two views are on. `ds2_aa_off=0` is overridden while two views are on (the log says so): both
+eyes would share one temporal history until each gets its own.
 
 ## Two Real Views (`#446`, ruling 78)
 
@@ -103,7 +104,8 @@ With `stereo_mode=dual`, the game itself renders both eyes side by side in one f
 single-view frames the DLL hands the RenderSystem a view set of two records, each with half of the
 screen rect and its own eye camera (moved `-IPD/2` / `+IPD/2` along the camera's right vector,
 off-axis frustum for `convergence_m`). Patches make view 1 get the same lighting, fog, grading and
-post-processing as view 0. `Present` passes the game's frame through unchanged. Every site is in
+post-processing as view 0. `Present` passes the game's frame through unchanged. All code writes go in one batch with every other thread suspended; a
+failed write rolls back the earlier ones, and a failed rollback is logged by site name. Every site is in
 `include/ds2sbs/two_views.hpp` and in the hook map's "Two real views" section; if any one does not
 match exactly once in `.text` or its bytes differ, the DLL logs which, changes nothing, and the game
 runs flat (ruling 52).

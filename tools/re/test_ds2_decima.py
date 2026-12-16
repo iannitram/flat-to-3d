@@ -59,6 +59,80 @@ def text_section(path: pathlib.Path) -> bytes:
     raise AssertionError(".text not found")
 
 
+CODE_PATCH_HARNESS = r"""
+#include <cstring>
+#include "ds2sbs/code_patch.hpp"
+using namespace ds2sbs::patch;
+
+// Fails the call numbered `fail_at` (0-based over all Write calls) with `how`, and optionally
+// every restore of one site.
+struct FakeWriter final : CodeWriter {
+    int calls = 0;
+    int fail_at = -1;
+    WriteStatus how = WriteStatus::FailedUnchanged;
+    std::uint8_t* refuse_restore_at = nullptr;
+    WriteStatus Write(std::uint8_t* at, const std::uint8_t* bytes, std::size_t n) noexcept override {
+        const int k = calls++;
+        if (k == fail_at) {
+            if (how == WriteStatus::FailedChanged) std::memcpy(at, bytes, n);
+            return how;
+        }
+        if (at == refuse_restore_at && k > fail_at && fail_at >= 0) return WriteStatus::FailedUnchanged;
+        std::memcpy(at, bytes, n);
+        return WriteStatus::Ok;
+    }
+};
+
+static std::uint8_t mem[5][2];
+static const std::uint8_t olds[5][2] = {{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}};
+static const std::uint8_t news[5][2] = {{9, 1}, {9, 2}, {9, 3}, {9, 4}, {9, 5}};
+static CodeWrite writes[5];
+static void reset() {
+    static const char* names[5] = {"A", "B", "C", "D", "E"};
+    for (int i = 0; i < 5; ++i) {
+        std::memcpy(mem[i], olds[i], 2);
+        writes[i] = CodeWrite{names[i], mem[i], news[i], olds[i], 2};
+    }
+}
+static bool is_old(int i) { return std::memcmp(mem[i], olds[i], 2) == 0; }
+static bool is_new(int i) { return std::memcmp(mem[i], news[i], 2) == 0; }
+
+int main() {
+    {  // all succeed
+        reset(); FakeWriter w;
+        const ApplyResult r = ApplyAll(w, writes, 5);
+        if (!r.ok || r.restore_failed_count != 0) return 1;
+        for (int i = 0; i < 5; ++i) if (!is_new(i)) return 2;
+    }
+    for (int k = 0; k < 5; ++k) {  // write k fails without changing bytes: 0..k-1 put back
+        reset(); FakeWriter w; w.fail_at = k;
+        const ApplyResult r = ApplyAll(w, writes, 5);
+        if (r.ok || r.failed_index != static_cast<std::size_t>(k) || r.left_partly_patched()) return 10 + k;
+        for (int i = 0; i < 5; ++i) if (!is_old(i)) return 20 + k;
+        if (w.calls != 1 + k + k) return 30 + k;  // k+1 writes, k restores
+    }
+    {  // write 2 changes bytes then fails: 2, 1, 0 all put back
+        reset(); FakeWriter w; w.fail_at = 2; w.how = WriteStatus::FailedChanged;
+        const ApplyResult r = ApplyAll(w, writes, 5);
+        if (r.ok || r.failed_index != 2 || r.left_partly_patched()) return 40;
+        for (int i = 0; i < 5; ++i) if (!is_old(i)) return 41;
+    }
+    {  // write 3 fails, restoring site B fails: reported, B left patched, A and C restored
+        reset(); FakeWriter w; w.fail_at = 3; w.refuse_restore_at = mem[1];
+        const ApplyResult r = ApplyAll(w, writes, 5);
+        if (r.ok || r.failed_index != 3) return 50;
+        if (!r.left_partly_patched() || r.restore_failed_count != 1 || r.restore_failed[0] != 1) return 51;
+        if (!is_new(1) || !is_old(0) || !is_old(2) || !is_old(3)) return 52;
+    }
+    {  // too many writes: nothing touched
+        reset(); FakeWriter w;
+        const ApplyResult r = ApplyAll(w, writes, kMaxWrites + 1);
+        if (r.ok || !r.too_many || w.calls != 0) return 60;
+    }
+    return 0;
+}
+"""
+
 TWO_VIEW_MATH_HARNESS = r"""
 #include <cmath>
 #include <cstdio>
@@ -361,6 +435,27 @@ class Ds2DecimaTests(unittest.TestCase):
             self.assertEqual(len(hits), 1, f"{name}: {len(hits)} matches in .text")
             at = hits[0] + offset
             self.assertEqual(text[at:at + len(old.split())], bytes.fromhex(old.replace(" ", "")), name)
+
+    def _run_host_harness(self, source: str, name: str):
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++20 compiler (clang++/g++) found")
+        with tempfile.TemporaryDirectory() as td:
+            tdir = pathlib.Path(td)
+            cpp = tdir / f"{name}.cpp"
+            exe = tdir / name
+            cpp.write_text(source, encoding="utf-8")
+            comp = subprocess.run(
+                [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                 f"-I{DS2_DIR / 'include'}", str(cpp), "-o", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr + comp.stdout)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, f"{name} check #{run.returncode} failed")
+
+    def test_code_patch_rollback_with_injected_failures(self):
+        self._run_host_harness(CODE_PATCH_HARNESS, "code_patch_rollback")
 
     def test_two_view_math_host_cxx20(self):
         cxx = shutil.which("clang++") or shutil.which("g++")

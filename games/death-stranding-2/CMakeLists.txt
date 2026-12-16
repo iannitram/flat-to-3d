@@ -13,6 +13,7 @@ project(flat3d_ds2_decima_proxy VERSION 0.1.0 LANGUAGES CXX)
 add_library(ds2_version_proxy SHARED
     src/proxy_version.cpp
     src/camera_hook.cpp
+    src/code_patch.cpp
     src/sbs_present.cpp
     src/two_views.cpp
     version.def

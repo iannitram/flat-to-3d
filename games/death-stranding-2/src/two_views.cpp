@@ -67,18 +67,6 @@ struct FoundSite {
     std::vector<std::uint8_t> new_bytes;
 };
 
-bool WriteCode(std::uint8_t* at, const std::uint8_t* bytes, std::size_t n) {
-    DWORD prot = 0;
-    if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &prot)) {
-        return false;
-    }
-    std::memcpy(at, bytes, n);
-    DWORD dummy = 0;
-    VirtualProtect(at, n, prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), at, n);
-    return true;
-}
-
 // One eye's camera into a view record, with the game's own builders: the frustum is offset for the
 // eye, CameraState::SetFromViewFrustumInfo builds the camera, RecordFromCamera fills the record's
 // camera fields (including the CamSnap the GPU reads), and the previous CamSnap gets the current
@@ -200,7 +188,13 @@ bool InstallTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
         Log("two-views: stereo_mode is not dual; leaving the game's single view alone");
         return false;
     }
-    const bool aa_off = params.aa_off;
+    // The two views share one temporal history (TAA / DRS jitter), so anti-aliasing must stay off
+    // until each eye has its own history. `ds2_aa_off=0` is overridden, not honoured.
+    if (!params.aa_off) {
+        Log("two-views: ds2_aa_off=0 overridden; anti-aliasing is forced off with two views (no "
+            "per-eye temporal history yet)");
+    }
+    const bool aa_off = true;
 
     // Phase 1: find and check every site. Nothing is written until all are good.
     std::vector<FoundSite> found;
@@ -274,38 +268,54 @@ bool InstallTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
         return false;
     }
 
-    // Phase 2: patch, then hook. Any failure puts back what was written.
-    std::vector<const FoundSite*> written;
-    bool ok = true;
-    for (const FoundSite& f : found) {
-        if (f.site->kind != SiteKind::Patch) {
-            continue;
+    // Phase 2: every patch, then the hook jump last, in one batch with all other threads
+    // suspended. The trampoline is built and published before its jump is written.
+    std::uint8_t* tramp = BuildTrampoline(reinterpret_cast<std::uintptr_t>(hook->at),
+                                          hook->old_bytes.size());
+    static std::uint8_t hook_jump[64]{};
+    if (tramp == nullptr || hook->old_bytes.size() > sizeof(hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->old_bytes.size(), hook_jump)) {
+        Log("two-views: could not build the %s trampoline; nothing changed, the game runs flat",
+            hook->site->name);
+        if (tramp != nullptr) {
+            VirtualFree(tramp, 0, MEM_RELEASE);
         }
-        if (!WriteCode(f.at, f.new_bytes.data(), f.new_bytes.size())) {
-            Log("two-views: could not write %s", f.site->name);
-            ok = false;
-            break;
-        }
-        written.push_back(&f);
-    }
-    if (ok && !InstallPrologueTrampoline(reinterpret_cast<std::uintptr_t>(hook->at),
-                                         hook->old_bytes.data(), hook->old_bytes.size(),
-                                         reinterpret_cast<void*>(&HookSourceSet),
-                                         reinterpret_cast<void**>(&g_orig_source_set))) {
-        Log("two-views: could not hook %s", hook->site->name);
-        ok = false;
-    }
-    if (!ok) {
-        for (const FoundSite* f : written) {
-            WriteCode(f->at, f->old_bytes.data(), f->old_bytes.size());
-        }
-        Log("two-views: install failed; patches put back, the game runs flat");
         return false;
     }
-    Log("two-views: armed (%zu sites, %zu patches, anti-aliasing %s); two views start after %llu "
+    g_orig_source_set = reinterpret_cast<SourceSetFn>(tramp);
+    MemoryBarrier();
+
+    std::vector<patch::CodeWrite> writes;
+    writes.reserve(found.size());
+    for (const FoundSite& f : found) {
+        if (f.site->kind == SiteKind::Patch) {
+            writes.push_back(patch::CodeWrite{f.site->name, f.at, f.new_bytes.data(),
+                                              f.old_bytes.data(), f.new_bytes.size()});
+        }
+    }
+    const std::size_t patch_count = writes.size();
+    writes.push_back(patch::CodeWrite{hook->site->name, hook->at, hook_jump,
+                                      hook->old_bytes.data(), hook->old_bytes.size()});
+
+    patch::ApplyResult result{};
+    const SuspendedApply how = ApplyCodeWritesSuspended(writes.data(), writes.size(), result);
+    if (how != SuspendedApply::Done || !result.ok) {
+        char msg[1024];
+        Log("two-views: install refused: %s", DescribeApplyFailure(how, result, writes.data(), msg,
+                                                                    sizeof(msg)));
+        if (result.left_partly_patched()) {
+            Log("two-views: the game was left partly patched (see above); restart it without the "
+                "DLL if it misbehaves");
+        } else {
+            Log("two-views: nothing changed, the game runs flat");
+            g_orig_source_set = nullptr;
+            VirtualFree(tramp, 0, MEM_RELEASE);
+        }
+        return false;
+    }
+    Log("two-views: armed (%zu sites, %zu patches, anti-aliasing off); two views start after %llu "
         "single-view frames",
-        found.size(), written.size(), aa_off ? "off" : "unchanged",
-        static_cast<unsigned long long>(two_views::kWarmupFrames));
+        found.size(), patch_count, static_cast<unsigned long long>(two_views::kWarmupFrames));
     return true;
 }
 

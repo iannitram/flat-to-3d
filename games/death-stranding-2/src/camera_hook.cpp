@@ -35,7 +35,6 @@ constexpr const char* kSigStreamingManagerCtor =
 // self-contained 14-byte x64 absolute jump trampoline without external Detours libraries when
 // `gStreamingManager` is not yet constructed.
 constexpr std::size_t kCtorPrologueCopyBytes = 20;
-constexpr std::size_t kAbsJmpBytes = 14;
 
 constexpr const char* kSigStreamingManagerStore =
     "48 89 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 D2 41 B8 F8 0A 00 00 48 8B C8 48 8B D8 E8";
@@ -209,59 +208,6 @@ void* StreamingManagerCtorHook(void* manager) {
 
 
 }  // namespace
-
-namespace {
-
-void WriteAbsJump64(std::uint8_t* dst, std::uintptr_t target) noexcept {
-    // FF 25 00 00 00 00 <u64 target>  (jmp qword ptr [rip+0])
-    dst[0] = 0xFF;
-    dst[1] = 0x25;
-    dst[2] = 0x00;
-    dst[3] = 0x00;
-    dst[4] = 0x00;
-    dst[5] = 0x00;
-    std::memcpy(dst + 6, &target, sizeof(target));
-}
-
-}  // namespace
-
-bool InstallPrologueTrampoline(std::uintptr_t target_fn,
-                               const std::uint8_t* expected_prefix,
-                               std::size_t copy_len,
-                               void* hook_fn,
-                               void** out_orig_fn) {
-    if (copy_len < kAbsJmpBytes ||
-        std::memcmp(reinterpret_cast<const void*>(target_fn), expected_prefix, copy_len) != 0) {
-        return false;
-    }
-    auto* tramp = static_cast<std::uint8_t*>(
-        VirtualAlloc(nullptr, copy_len + kAbsJmpBytes, MEM_COMMIT | MEM_RESERVE,
-                     PAGE_EXECUTE_READWRITE));
-    if (tramp == nullptr) {
-        return false;
-    }
-    std::memcpy(tramp, reinterpret_cast<const void*>(target_fn), copy_len);
-    WriteAbsJump64(tramp + copy_len, target_fn + copy_len);
-    FlushInstructionCache(GetCurrentProcess(), tramp, copy_len + kAbsJmpBytes);
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(target_fn), copy_len, PAGE_EXECUTE_READWRITE,
-                        &old_prot)) {
-        VirtualFree(tramp, 0, MEM_RELEASE);
-        return false;
-    }
-    WriteAbsJump64(reinterpret_cast<std::uint8_t*>(target_fn),
-                   reinterpret_cast<std::uintptr_t>(hook_fn));
-    for (std::size_t i = kAbsJmpBytes; i < copy_len; ++i) {
-        reinterpret_cast<std::uint8_t*>(target_fn)[i] = 0x90;  // NOP remaining instruction bytes
-    }
-    DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(target_fn), copy_len, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target_fn), copy_len);
-
-    *out_orig_fn = tramp;
-    return true;
-}
 
 void OnDecimaCameraStateUpdate(decima::CameraState* state, stereo::Eye eye) {
     if (state == nullptr) {
