@@ -614,7 +614,12 @@ void LogGateState(void* render_manager, const char* tag) noexcept {
 
 // Layer-1 writes, on the render thread at the start of RenderViewports (after RenderFrame set the
 // sub-frame count to 2). Only when the dummy is active and its swapchain exists.
+constexpr std::uint64_t kGateOpenAfterFrames = 120ULL;
+constexpr std::uint64_t kMonoCreateLogFirst = 60ULL;
+constexpr std::uint64_t kMonoCreateLogLast = 63ULL;
+
 void ApplyLayer1Gates(void* render_manager) noexcept {
+    if (g_rv_calls.load(std::memory_order_relaxed) < kGateOpenAfterFrames) return;
     const auto mgr = reinterpret_cast<std::uintptr_t>(render_manager);
     const auto rd = Rd<std::uintptr_t>(mgr + hooks::kOffsetRenderManagerRenderDevice);
     const auto vr = Rd<std::uintptr_t>(mgr + hooks::kOffsetRenderDeviceDummyPtr);
@@ -640,8 +645,197 @@ void ApplyLayer1Gates(void* render_manager) noexcept {
     }
 }
 
+// ---- D3D12 creation log (gate step 3 debugging): a mono window and the first stereo frame ----
+std::atomic<bool> g_create_log_on{false};
+std::atomic<std::uint32_t> g_create_logs{0};
+std::atomic<bool> g_d3d_hooks_in{false};
+const char* g_create_window = "none";
+
+using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                      const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                      const D3D12_CLEAR_VALUE*, REFIID, void**);
+using CreatePlacedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*,
+                                                   D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+using CreateReservedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                     const D3D12_CLEAR_VALUE*, REFIID, void**);
+using CreateCommitted1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                       const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                       const D3D12_CLEAR_VALUE*, void*, REFIID, void**);
+using CreatePlaced1Fn = CreatePlacedFn;  // DESC1 starts with the DESC fields
+using CreateCommitted3Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                       const D3D12_RESOURCE_DESC*, UINT, const D3D12_CLEAR_VALUE*,
+                                                       void*, UINT32, const DXGI_FORMAT*, REFIID, void**);
+using CreatePlaced2Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, UINT,
+                                                    const D3D12_CLEAR_VALUE*, UINT32, const DXGI_FORMAT*, REFIID,
+                                                    void**);
+using CreateViewFn = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
+
+CreateCommittedFn g_orig_cc = nullptr;
+CreatePlacedFn g_orig_cp = nullptr;
+CreateReservedFn g_orig_cr = nullptr;
+CreateCommitted1Fn g_orig_cc1 = nullptr;
+CreateCommitted1Fn g_orig_cc2 = nullptr;
+CreatePlaced1Fn g_orig_cp1 = nullptr;
+CreateCommitted3Fn g_orig_cc3 = nullptr;
+CreatePlaced2Fn g_orig_cp2 = nullptr;
+CreateViewFn g_orig_rtv = nullptr;
+CreateViewFn g_orig_dsv = nullptr;
+CreateViewFn g_orig_srv = nullptr;
+
+[[nodiscard]] bool CreateLogAllowed() noexcept {
+    return g_create_log_on.load(std::memory_order_acquire) && g_create_logs.fetch_add(1, std::memory_order_relaxed) < 160U;
+}
+
+void LogResDesc(const char* api, const D3D12_RESOURCE_DESC* d, HRESULT hr, std::uintptr_t ret) noexcept {
+    if (d == nullptr) {
+        Log("d3d[%s] %s desc=null hr=%08lx", g_create_window, api, static_cast<unsigned long>(hr));
+        return;
+    }
+    Log("d3d[%s] %s dim=%u %llux%u arr=%u mips=%u fmt=%u samples=%u flags=%x hr=%08lx caller=exe+%llx", g_create_window,
+        api, static_cast<unsigned>(d->Dimension), static_cast<unsigned long long>(d->Width), d->Height,
+        static_cast<unsigned>(d->DepthOrArraySize), static_cast<unsigned>(d->MipLevels), static_cast<unsigned>(d->Format),
+        d->SampleDesc.Count, static_cast<unsigned>(d->Flags), static_cast<unsigned long>(hr),
+        static_cast<unsigned long long>(ret - g_exe_base));
+}
+
+HRESULT STDMETHODCALLTYPE HkCC(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
+                               const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
+                               REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cc(dev, hp, hf, d, st, cv, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreateCommittedResource", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCP(ID3D12Device* dev, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* d,
+                               D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cp(dev, h, off, d, st, cv, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreatePlacedResource", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCR(ID3D12Device* dev, const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES st,
+                               const D3D12_CLEAR_VALUE* cv, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cr(dev, d, st, cv, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreateReservedResource", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCC1(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
+                                const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
+                                void* sess, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cc1(dev, hp, hf, d, st, cv, sess, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreateCommittedResource1", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCC2(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
+                                const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
+                                void* sess, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cc2(dev, hp, hf, d, st, cv, sess, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreateCommittedResource2", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCP1(ID3D12Device* dev, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* d,
+                                D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cp1(dev, h, off, d, st, cv, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreatePlacedResource1", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCC3(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
+                                const D3D12_RESOURCE_DESC* d, UINT layout, const D3D12_CLEAR_VALUE* cv, void* sess,
+                                UINT32 nf, const DXGI_FORMAT* fmts, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cc3(dev, hp, hf, d, layout, cv, sess, nf, fmts, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreateCommittedResource3", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE HkCP2(ID3D12Device* dev, ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* d, UINT layout,
+                                const D3D12_CLEAR_VALUE* cv, UINT32 nf, const DXGI_FORMAT* fmts, REFIID iid, void** out) {
+    const HRESULT hr = g_orig_cp2(dev, h, off, d, layout, cv, nf, fmts, iid, out);
+    if (CreateLogAllowed()) LogResDesc("CreatePlacedResource2", d, hr, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    return hr;
+}
+
+void LogView(const char* api, ID3D12Resource* res, const void* desc, std::uintptr_t ret) noexcept {
+    // RTV/DSV/SRV descs all start with Format then ViewDimension; for the 2D-array dimensions the
+    // union starts with MipSlice (or MostDetailedMip+MipLevels for SRVs), FirstArraySlice, ArraySize.
+    unsigned fmt = 0;
+    unsigned dimv = 0;
+    std::uint32_t u[4]{};
+    if (desc != nullptr) {
+        std::memcpy(&fmt, desc, 4);
+        std::memcpy(&dimv, static_cast<const std::uint8_t*>(desc) + 4, 4);
+        std::memcpy(u, static_cast<const std::uint8_t*>(desc) + 8, sizeof(u));
+    }
+    D3D12_RESOURCE_DESC rd{};
+    if (res != nullptr) rd = res->GetDesc();
+    Log("d3d[%s] %s res=%p (%llux%u arr=%u fmt=%u) view fmt=%u dim=%u u=[%u %u %u %u] caller=exe+%llx", g_create_window,
+        api, static_cast<void*>(res), static_cast<unsigned long long>(rd.Width), rd.Height,
+        static_cast<unsigned>(rd.DepthOrArraySize), static_cast<unsigned>(rd.Format), fmt, dimv, u[0], u[1], u[2], u[3],
+        static_cast<unsigned long long>(ret - g_exe_base));
+}
+void STDMETHODCALLTYPE HkRTV(ID3D12Device* dev, ID3D12Resource* r, const void* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (CreateLogAllowed()) LogView("CreateRenderTargetView", r, d, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    g_orig_rtv(dev, r, d, h);
+}
+void STDMETHODCALLTYPE HkDSV(ID3D12Device* dev, ID3D12Resource* r, const void* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (CreateLogAllowed()) LogView("CreateDepthStencilView", r, d, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    g_orig_dsv(dev, r, d, h);
+}
+void STDMETHODCALLTYPE HkSRV(ID3D12Device* dev, ID3D12Resource* r, const void* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    if (CreateLogAllowed()) LogView("CreateShaderResourceView", r, d, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
+    g_orig_srv(dev, r, d, h);
+}
+
+// ID3D12Device vtable slots: 18 SRV, 20 RTV, 21 DSV, 27 CreateCommittedResource, 29 CreatePlacedResource,
+// 30 CreateReservedResource; Device4 53 CreateCommittedResource1; Device8 69 CreateCommittedResource2,
+// 70 CreatePlacedResource1; Device10 76 CreateCommittedResource3, 77 CreatePlacedResource2.
+void InstallD3dCreateLog() noexcept {
+    if (g_d3d_hooks_in.load(std::memory_order_acquire)) return;
+    ID3D12Device* const dev = CapturedD3D12Device();
+    if (dev == nullptr) return;
+    g_d3d_hooks_in.store(true, std::memory_order_release);
+    auto swap = [dev](std::size_t slot, void* fn, void** orig) {
+        return detour::SwapVtableSlot(dev, slot, fn, orig) ? 1 : 0;
+    };
+    int n = 0;
+    n += swap(18, reinterpret_cast<void*>(&HkSRV), reinterpret_cast<void**>(&g_orig_srv));
+    n += swap(20, reinterpret_cast<void*>(&HkRTV), reinterpret_cast<void**>(&g_orig_rtv));
+    n += swap(21, reinterpret_cast<void*>(&HkDSV), reinterpret_cast<void**>(&g_orig_dsv));
+    n += swap(27, reinterpret_cast<void*>(&HkCC), reinterpret_cast<void**>(&g_orig_cc));
+    n += swap(29, reinterpret_cast<void*>(&HkCP), reinterpret_cast<void**>(&g_orig_cp));
+    n += swap(30, reinterpret_cast<void*>(&HkCR), reinterpret_cast<void**>(&g_orig_cr));
+    IUnknown* probe = nullptr;
+    int v = 0;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&probe)))) {
+        probe->Release();
+        v = 4;
+        n += swap(53, reinterpret_cast<void*>(&HkCC1), reinterpret_cast<void**>(&g_orig_cc1));
+    }
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device8), reinterpret_cast<void**>(&probe)))) {
+        probe->Release();
+        v = 8;
+        n += swap(69, reinterpret_cast<void*>(&HkCC2), reinterpret_cast<void**>(&g_orig_cc2));
+        n += swap(70, reinterpret_cast<void*>(&HkCP1), reinterpret_cast<void**>(&g_orig_cp1));
+    }
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device10), reinterpret_cast<void**>(&probe)))) {
+        probe->Release();
+        v = 10;
+        n += swap(76, reinterpret_cast<void*>(&HkCC3), reinterpret_cast<void**>(&g_orig_cc3));
+        n += swap(77, reinterpret_cast<void*>(&HkCP2), reinterpret_cast<void**>(&g_orig_cp2));
+    }
+    Log("gate: D3D12 create log hooks in (%d slots, device interface level %d)", n, v);
+}
+
 std::uintptr_t __fastcall HookedRenderViewports(void* render_manager, void* arg2) {
     const std::uint64_t n = g_rv_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (g_install_complete.load(std::memory_order_acquire) && GateStage() >= 2U) {
+        InstallD3dCreateLog();
+        if (n == kMonoCreateLogFirst) {
+            g_create_window = "mono";
+            g_create_log_on.store(true, std::memory_order_release);
+            Log("gate: create log on (mono window, rv %llu..%llu)", static_cast<unsigned long long>(kMonoCreateLogFirst),
+                static_cast<unsigned long long>(kMonoCreateLogLast));
+        } else if (n == kMonoCreateLogLast) {
+            g_create_log_on.store(false, std::memory_order_release);
+            Log("gate: create log off (mono window logged %u)", g_create_logs.exchange(0));
+        }
+    }
     if (g_install_complete.load(std::memory_order_acquire)) {
         if (GateStage() >= 1U) {
             __try {
@@ -711,6 +905,16 @@ void BindViewToSwapChain(void* render_view) noexcept {
     WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewHeight, h);
     WriteField<std::uint32_t>(render_view, hooks::kOffsetRenderViewViewCount, slices);
     g_bound_view.store(render_view, std::memory_order_release);
+    if (g_scene_binds.load(std::memory_order_relaxed) == 0U) {
+        Log("gate: swapchain rtv fmt(+0x10)=%u; view +0x78=%p +0x80=%p", Rd<std::uint16_t>(rtv + 0x10),
+            Rd<void*>(view + 0x78), Rd<void*>(view + 0x80));
+    }
+    if (g_scene_binds.load(std::memory_order_relaxed) == 0U) {
+        g_create_window = "stereo";
+        g_create_logs.store(0, std::memory_order_relaxed);
+        g_create_log_on.store(true, std::memory_order_release);
+        Log("gate: create log on (first stereo frame)");
+    }
     g_scene_binds.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -879,6 +1083,7 @@ std::uintptr_t __fastcall HookedFrameGraphStep2(void* a1, void* a2, void* a3, vo
 
 std::uintptr_t __fastcall HookedRenderMirror(void* vr, void* ctx, void* rtv, std::uint64_t flag, std::uint64_t a5) {
     Trace("RenderMirrorTexture entry");
+    if (g_create_log_on.exchange(false)) Log("gate: create log off at RenderMirrorTexture");
     const std::uintptr_t r = g_orig_render_mirror(vr, ctx, rtv, flag, a5);
     Trace("RenderMirrorTexture returned");
     return r;
@@ -991,9 +1196,37 @@ void WINAPI HookedExitProcess(UINT exit_code) {
 LONG CALLBACK GateCrashLogger(EXCEPTION_POINTERS* info) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     // Skip the benign ones: debug strings, thread names, breakpoints.
-    if (code == DBG_PRINTEXCEPTION_C || code == DBG_PRINTEXCEPTION_WIDE_C || code == EXCEPTION_BREAKPOINT ||
+    if (code == DBG_PRINTEXCEPTION_C || code == DBG_PRINTEXCEPTION_WIDE_C ||
         code == static_cast<DWORD>(MS_VC_EXCEPTION_THREAD_NAME)) {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (code == EXCEPTION_BREAKPOINT) {
+        const std::uintptr_t rip = info->ContextRecord->Rip;
+        if (rip < g_exe_base + hooks::kCheckedTextRva ||
+            rip >= g_exe_base + hooks::kCheckedTextRva + hooks::kCheckedTextSize) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (rip - g_exe_base == hooks::kRvaRtLayoutAssert) {
+            // Render-target layout lookup failed: r9 = key (7 bits per slot: depth format, then RT0..RT7 formats),
+            // r11 = the bound-target state (RTV views at +0x20..+0x58, DSV view at +0x60; view word +0x10 = format).
+            const CONTEXT* c = info->ContextRecord;
+            Log("crash: render-target layout assert key=%llx (depth fmt=%llu rt0=%llu rt1=%llu rt2=%llu rt3=%llu)",
+                c->R9, c->R9 & 127ULL, (c->R9 >> 7) & 127ULL, (c->R9 >> 14) & 127ULL, (c->R9 >> 21) & 127ULL,
+                (c->R9 >> 28) & 127ULL);
+            __try {
+                for (int i = 0; i < 9; ++i) {
+                    const auto v = Rd<std::uintptr_t>(c->R11 + 0x20 + static_cast<std::uintptr_t>(i) * 8);
+                    if (v == 0) continue;
+                    const auto tex = Rd<std::uintptr_t>(v + hooks::kOffsetViewTexture);
+                    Log("crash:   slot %d view=%p fmt=%u tex=%p %ux%u arr=%u", i, reinterpret_cast<void*>(v),
+                        Rd<std::uint16_t>(v + 0x10), reinterpret_cast<void*>(tex),
+                        tex != 0 ? Rd<std::uint32_t>(tex + hooks::kOffsetTextureWidth) : 0U,
+                        tex != 0 ? Rd<std::uint32_t>(tex + hooks::kOffsetTextureHeight) : 0U,
+                        tex != 0 ? static_cast<unsigned>(Rd<std::uint16_t>(tex + hooks::kOffsetTextureArraySize)) : 0U);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
     }
     if (g_veh_logs.fetch_add(1, std::memory_order_relaxed) >= 16U) return EXCEPTION_CONTINUE_SEARCH;
     const CONTEXT* c = info->ContextRecord;
@@ -1023,6 +1256,12 @@ LONG CALLBACK GateCrashLogger(EXCEPTION_POINTERS* info) {
         Log("crash: exe values on stack:%s", found > 0 ? buf : " none");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI GateUnhandledFilter(EXCEPTION_POINTERS* info) {
+    Log("crash: unhandled-exception filter reached code=%08lx rip=%p",
+        info->ExceptionRecord->ExceptionCode, reinterpret_cast<void*>(info->ContextRecord->Rip));
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1306,7 +1545,8 @@ bool VerifyAndInstallGlacierHooks() noexcept {
             return false;
         }
         if (stage >= 1U) {
-            AddVectoredExceptionHandler(0, &GateCrashLogger);
+            AddVectoredExceptionHandler(1, &GateCrashLogger);  // first in the chain
+            SetUnhandledExceptionFilter(&GateUnhandledFilter);
             HookExitInAllModules();
         }
         Log("gate: stage %u hooks in (RenderViewports%s)", stage,

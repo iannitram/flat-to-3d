@@ -582,6 +582,13 @@ void RegisterEyeRenderTarget(std::uint32_t eye_index,
     ReleaseSRWLockExclusive(&g_sbs_lock);
 }
 
+ID3D12Device* CapturedD3D12Device() noexcept {
+    AcquireSRWLockShared(&g_sbs_lock);
+    ID3D12Device* const dev = g_d3d12_device;
+    ReleaseSRWLockShared(&g_sbs_lock);
+    return dev;
+}
+
 bool InstallDxgiSbsHooks() noexcept {
     HMODULE exe_mod = GetModuleHandleW(nullptr);
     bool iat_fac0 = false;

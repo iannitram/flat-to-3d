@@ -124,6 +124,9 @@ void PollGlacierHotkeys() noexcept;
 void RequestStereoModeToggle() noexcept;
 
 #ifdef _WIN32
+/** @brief The game's D3D12 device, once its direct queue was seen (nullptr before). */
+[[nodiscard]] ID3D12Device* CapturedD3D12Device() noexcept;
+
 /**
  * @brief Registers a `1920x1080` (`eye_width x eye_height`) D3D12 eye color surface observed
  *        during stereo rendering so `IDXGISwapChain::Present` can composite left (`[0..1920)`)

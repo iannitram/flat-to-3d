@@ -457,6 +457,10 @@ inline constexpr HookSpec kSpecFrameGraphStep2{
     "48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 78 4C 8B E1 45",
     true,
 };
+/** @brief Row 32: render-target layout lookup `0xd2db50` (bound RTV formats at state `+0x20..+0x58`, DSV at
+ *         `+0x60`, view word `+0x10` = DXGI format, 7 bits per slot) and its not-found `int3` at `0xd2dcd5`. */
+inline constexpr std::size_t kRvaRtLayoutLookup = 0xd2db50;
+inline constexpr std::size_t kRvaRtLayoutAssert = 0xd2dcd5;
 inline constexpr HookSpec kSpecSubFrameCountRead{
     "RenderViewports sub-frame count read",
     kRvaSubFrameCountRead,
