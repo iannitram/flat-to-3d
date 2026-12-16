@@ -90,7 +90,7 @@ With the aspect fixed, the map ground in the eyes was flat white and top-down. I
 
 The camera log (`pos`, `forward`) shows the map is easy to detect. The map swaps the primary camera to an overview about 2,950 m up, looking almost straight down (`pos.y = 2953`, `forward.y = -0.98`). Gameplay stays below about 600 m. At that range a 64 mm eye separation gives no visible depth.
 
-`place_eyes` in `games/spiderman2/src/stereo_rig.cpp` sets auto-2D while `pos.y > 1500` and `forward.y < -0.7`. The compositor then shows the game's mono frame, map tint and UI included, in both eyes. 3D returns when the map closes. The log line is `auto_2d=... map_camera=1`.
+*(Superseded for the tint: #488 found the cause, a per-view look ID; see [offscreen-eye-view-missing-look-id.md](offscreen-eye-view-missing-look-id.md). Auto-2D still applies by default.)* `place_eyes` in `games/spiderman2/src/stereo_rig.cpp` sets auto-2D while `pos.y > 1500` and `forward.y < -0.7`. The compositor then shows the game's mono frame, map tint and UI included, in both eyes. 3D returns when the map closes. The log line is `auto_2d=... map_camera=1`.
 
 To compare 3D and 2D on any screen, toggle with `F8` (or gamepad Back+LB) and look at both. If 2D looks right and 3D doesn't, the eye views are missing a pass that only the primary view gets.
 
