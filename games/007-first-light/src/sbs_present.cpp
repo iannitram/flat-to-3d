@@ -517,6 +517,9 @@ std::uint64_t g_turn_until = 0;
 std::uint64_t g_mouse_until = 0;
 
 std::atomic<ID3D12Resource*> g_ui_res{nullptr};  // the UI pass's target (draw probe)
+std::atomic<std::uint32_t> g_out_w{0};             // backbuffer size (the UI target has it), 0 until a Present
+std::atomic<std::uint32_t> g_out_h{0};
+std::atomic<int> g_right_ui_live{-1};               // right_ui set from the test key file (-1: the ini value)
 std::atomic<std::uint32_t> g_ui_draw_index{0};     // draws into it since the last Present
 void LogClearStats() noexcept;
 void LogDrawStats() noexcept;
@@ -665,6 +668,11 @@ void PumpTestKeys(HWND hwnd, std::uint64_t present_no) noexcept {
                     } else {
                         SetSkipHash(std::strtoull(t, nullptr, 16));
                     }
+                    continue;
+                }
+                if (line[0] == 'U') {  // "U <n>": right_ui mode for main_is_left (see runtime.hpp)
+                    g_right_ui_live.store(static_cast<int>(std::strtol(line + 1, nullptr, 10)), std::memory_order_relaxed);
+                    Log("keys: right_ui now %d", g_right_ui_live.load(std::memory_order_relaxed));
                     continue;
                 }
                 if (line[0] == 'D') {  // "D <mask>": hud_depth_mask (which same-size depth clears to replace)
@@ -824,8 +832,9 @@ Texture2DArray eyeL : register(t0);
 Texture2DArray eyeR : register(t1);
 Texture2D hud : register(t2);
 SamplerState smp : register(s0);
-cbuffer C : register(b0) { float shift_uv; float hud_on; float ui_alpha; float main_left; };
+cbuffer C : register(b0) { float shift_uv; float hud_on; float ui_alpha; float main_left; float right_ui; float3 pad; };
 Texture2D ui : register(t3);
+Texture2D hudless : register(t4);
 struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V o; float2 t = float2((id << 1) & 2, id & 2);
@@ -842,6 +851,21 @@ float4 ps(V i) : SV_Target {
         }
         float3 cr = float3(0, 0, 0);
         if (ue >= 0.0 && ue <= 1.0) cr = eyeR.SampleLevel(smp, float3(ue, i.uv.y, 0), 0).rgb;
+        // uu: where the left half shows this screen position of the game's frame, so the UI lands on the same
+        // place in both halves (screen depth) whatever the convergence shift.
+        float uu = u + shift_uv;
+        if (right_ui > 3.5) return float4(hudless.SampleLevel(smp, float2(u, i.uv.y), 0).rgb, 1.0);
+        if (right_ui > 2.5) return float4(ui.SampleLevel(smp, float2(u, i.uv.y), 0).aaa, 1.0);
+        if (right_ui > 1.5) {
+            // The UI is where the UI target differs from its HUD-less copy: take the frame's pixel there.
+            if (uu > 1.0) return float4(cr, 1.0);
+            float3 f = ui.SampleLevel(smp, float2(uu, i.uv.y), 0).rgb;
+            float3 h = hudless.SampleLevel(smp, float2(uu, i.uv.y), 0).rgb;
+            float3 d = abs(f - h);
+            float a = saturate(max(d.r, max(d.g, d.b)) * 16.0);
+            return float4(lerp(cr, f, a), 1.0);
+        }
+        if (right_ui > 0.5) return float4(cr, 1.0);
         float4 us = ui.SampleLevel(smp, float2(u, i.uv.y), 0);
         return float4(cr * (1.0 - us.a) + us.rgb * us.a, 1.0);
     }
@@ -860,6 +884,8 @@ float4 ps(V i) : SV_Target {
 }
 )";
 
+constexpr UINT kCompositeSrvs = 5;  // t0 eye L, t1 eye R, t2 HUD copy, t3 UI target, t4 HUD-less colour
+
 using D3DCompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*,
                                       UINT, UINT, ID3DBlob**, ID3DBlob**);
 using SerializeRootSigFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**,
@@ -869,7 +895,7 @@ struct ShaderComposite {
     bool ready = false;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12DescriptorHeap> srv_heap;  // 4 ring slots x 3 SRVs
+    ComPtr<ID3D12DescriptorHeap> srv_heap;  // 4 ring slots x kCompositeSrvs SRVs
     ComPtr<ID3D12DescriptorHeap> rtv_heap;  // 4 ring slots x 1 RTV
     UINT srv_inc = 0;
     UINT rtv_inc = 0;
@@ -896,14 +922,14 @@ struct ShaderComposite {
             Log("composite: shader compile failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
             return false;
         }
-        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0};
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kCompositeSrvs, 0, 0, 0};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[0].DescriptorTable.NumDescriptorRanges = 1;
         params[0].DescriptorTable.pDescriptorRanges = &range;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants.Num32BitValues = 4;
+        params[1].Constants.Num32BitValues = 8;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_STATIC_SAMPLER_DESC samp{};
         samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -934,7 +960,8 @@ struct ShaderComposite {
             Log("composite: pipeline state failed");
             return false;
         }
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4U * kCompositeSrvs,
+                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap))) ||
             FAILED(dev->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&rtv_heap)))) {
@@ -1293,9 +1320,58 @@ DXGI_FORMAT TypedFormat(DXGI_FORMAT f) noexcept {
     }
 }
 
+// main_is_left right-half UI: the UI target holds the whole frame (scene, then the UI drawn over it, alpha ~1), so it
+// cannot be laid over the right eye as it is. Just before the first draw under "DrawUI" each frame, the draw probe
+// copies the UI target (the HUD-less frame); the composite takes the frame's pixels only where they differ from it.
+constexpr D3D12_RESOURCE_STATES kShaderRead =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+ComPtr<ID3D12Resource> g_ui_before;              // HUD-less copy of the UI target (COPY_DEST between uses)
+std::atomic<bool> g_ui_before_taken{false};      // copied since the last Present
+std::atomic<std::uint64_t> g_ui_before_copies{0};
+SRWLOCK g_ui_before_lock = SRWLOCK_INIT;
+
+std::uint32_t RightUiMode() noexcept {
+    const int live = g_right_ui_live.load(std::memory_order_relaxed);
+    return live >= 0 ? static_cast<std::uint32_t>(live) : ActiveConfig().right_ui;
+}
+
+// From the draw hook, before the first UI draw of the frame into the UI target: copy it on the game's list.
+void CopyUiBefore(ID3D12GraphicsCommandList* cl, ID3D12Resource* ui) noexcept {
+    if (g_ui_before_taken.exchange(true, std::memory_order_acq_rel)) return;
+    AcquireSRWLockExclusive(&g_ui_before_lock);
+    const D3D12_RESOURCE_DESC ud = ui->GetDesc();
+    if (!g_ui_before || g_ui_before->GetDesc().Width != ud.Width || g_ui_before->GetDesc().Height != ud.Height ||
+        g_ui_before->GetDesc().Format != ud.Format) {
+        g_ui_before.Reset();
+        ComPtr<ID3D12Device> dev;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC d = ud;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        d.MipLevels = 1;
+        d.DepthOrArraySize = 1;
+        if (FAILED(cl->GetDevice(IID_PPV_ARGS(&dev))) ||
+            FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&g_ui_before)))) {
+            g_ui_before.Reset();
+            ReleaseSRWLockExclusive(&g_ui_before_lock);
+            Log("ui-before: copy texture failed");
+            return;
+        }
+        Log("ui-before: copy texture %llux%u fmt %u", static_cast<unsigned long long>(d.Width), d.Height,
+            static_cast<unsigned>(d.Format));
+    }
+    Barrier(cl, ui, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->CopyResource(g_ui_before.Get(), ui);
+    Barrier(cl, ui, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ReleaseSRWLockExclusive(&g_ui_before_lock);
+    g_ui_before_copies.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Returns true if it drew; false to fall back to the copy composite.
 bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D12Resource* eye_r) noexcept {
     const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
+    g_out_w.store(static_cast<std::uint32_t>(bd.Width), std::memory_order_relaxed);
+    g_out_h.store(bd.Height, std::memory_order_relaxed);
     if (!g_shader_comp.Init(g_d3d12_device, bd.Format) || !g_shader_comp.EnsureHud(g_d3d12_device, bd)) return false;
     ID3D12GraphicsCommandList* cl = g_ring.Begin();
     if (cl == nullptr) return false;
@@ -1313,10 +1389,16 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     Barrier(cl, eye_l, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Barrier(cl, eye_r, 0, eye_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    const std::uint32_t right_ui = RightUiMode();
+    // The HUD-less copy (the latest one taken; the lock keeps it alive until the composite list is recorded).
+    AcquireSRWLockShared(&g_ui_before_lock);
+    ID3D12Resource* hudless = right_ui >= 2U && g_ui_before_copies.load(std::memory_order_acquire) != 0U ? g_ui_before.Get()
+                                                                                                    : nullptr;
+    if (hudless != nullptr) Barrier(cl, hudless, 0, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
 
     // 2. Descriptors for this ring slot.
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = sc.srv_heap->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += slot * 4U * sc.srv_inc;
+    cpu.ptr += slot * kCompositeSrvs * sc.srv_inc;
     for (int e = 0; e < 2; ++e) {
         ID3D12Resource* r = e == 0 ? eye_l : eye_r;
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
@@ -1355,6 +1437,16 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
         }
         D3D12_CPU_DESCRIPTOR_HANDLE h3{cpu.ptr + 3U * sc.srv_inc};
         g_d3d12_device->CreateShaderResourceView(src3, &v3, h3);
+        // t4: the HUD-less copy of the UI target (the HUD copy when there is none: no UI on the right).
+        D3D12_SHADER_RESOURCE_VIEW_DESC v4 = v;
+        v4.Format = bd.Format;
+        ID3D12Resource* src4 = sc.hud_tex.Get();
+        if (hudless != nullptr) {
+            v4.Format = TypedFormat(hudless->GetDesc().Format);
+            src4 = hudless;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE h4{cpu.ptr + 4U * sc.srv_inc};
+        g_d3d12_device->CreateShaderResourceView(src4, &v4, h4);
     }
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = sc.rtv_heap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += slot * sc.rtv_inc;
@@ -1365,13 +1457,13 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetGraphicsRootSignature(sc.root.Get());
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = sc.srv_heap->GetGPUDescriptorHandleForHeapStart();
-    gpu.ptr += slot * 4U * sc.srv_inc;
+    gpu.ptr += slot * kCompositeSrvs * sc.srv_inc;
     cl->SetGraphicsRootDescriptorTable(0, gpu);
     const D3D12_RESOURCE_DESC ed = eye_l->GetDesc();
-    const float consts[4]{static_cast<float>(StereoConvergenceShiftPx()) / static_cast<float>(ed.Width),
+    const float consts[8]{static_cast<float>(StereoConvergenceShiftPx()) / static_cast<float>(ed.Width),
                           hud_on ? 1.0f : 0.0f, ui != nullptr ? 1.0f : 0.0f,
-                          ActiveConfig().main_is_left ? 1.0f : 0.0f};
-    cl->SetGraphicsRoot32BitConstants(1, 4, consts, 0);
+                          ActiveConfig().main_is_left ? 1.0f : 0.0f, static_cast<float>(right_ui), 0.0f, 0.0f, 0.0f};
+    cl->SetGraphicsRoot32BitConstants(1, 8, consts, 0);
     cl->SetPipelineState(sc.pso.Get());
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(bd.Width), static_cast<float>(bd.Height), 0.0f, 1.0f};
     const D3D12_RECT sr{0, 0, static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height)};
@@ -1383,6 +1475,8 @@ bool ShaderCompositePair(ID3D12Resource* backbuffer, ID3D12Resource* eye_l, ID3D
 
     Barrier(cl, eye_l, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
     Barrier(cl, eye_r, 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, eye_state);
+    if (hudless != nullptr) Barrier(cl, hudless, 0, kShaderRead, D3D12_RESOURCE_STATE_COPY_DEST);
+    ReleaseSRWLockShared(&g_ui_before_lock);
     const bool capture = ActiveConfig().capture_every != 0U && g_capture.Init(g_d3d12_device, eye_l, backbuffer);
     if (capture) g_capture.Schedule(cl, eye_l, eye_r, sc.hud_tex.Get(), backbuffer, eye_state);
     Barrier(cl, backbuffer, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
@@ -1451,6 +1545,8 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
         DXGI_SWAP_CHAIN_DESC desc{};
         if (SUCCEEDED(swap_chain->GetDesc(&desc))) {
             EnsureBorderlessSbsWindow(desc.OutputWindow);
+            g_out_w.store(desc.BufferDesc.Width, std::memory_order_relaxed);
+            g_out_h.store(desc.BufferDesc.Height, std::memory_order_relaxed);
             const GlacierConfig& cfg = ActiveConfig();
             Log("dxgi: first IDXGISwapChain::Present backbuffer=%ux%u fmt=%u hwnd=%p "
                 "target_sbs=%ux%u (L=[0..%u) R=[%u..%u))",
@@ -1597,6 +1693,7 @@ void NoteDepthFrame() noexcept {
         g_depth_mask.store(ActiveConfig().hud_depth_mask, std::memory_order_relaxed);
     }
     const std::uint32_t ui_draws = g_ui_draw_index.exchange(0, std::memory_order_relaxed);
+    if (ui_draws != 0U) g_ui_before_taken.store(false, std::memory_order_release);
     if (ui_draws != 0U && g_present_count.load(std::memory_order_relaxed) % 600U == 0U) {
         Log("draws: %u draws into the UI target before this Present", ui_draws);
     }
@@ -2081,10 +2178,15 @@ bool NoteDraw(ID3D12GraphicsCommandList* cl, std::uint32_t count, std::uint32_t 
         }
         ReleaseSRWLockShared(&g_skip_event_lock);
     }
-    // The UI pass's own target (hud_from_ui): the output-size target drawn under the "DrawUI" event.
-    if (st.rt_res != nullptr && st.rt_w == cfg.draw_log_w && st.rt_h == cfg.draw_log_h) {
+    // The UI pass's own target (hud_from_ui): the output-size target drawn under the "DrawUI" event (the backbuffer
+    // size once a Present has been seen: 3840x1080 on the glasses, 1920x1200 on the panel).
+    const std::uint32_t out_w = g_out_w.load(std::memory_order_relaxed);
+    const std::uint32_t ui_w = out_w != 0U ? out_w : cfg.draw_log_w;
+    const std::uint32_t ui_h = out_w != 0U ? g_out_h.load(std::memory_order_relaxed) : cfg.draw_log_h;
+    if (st.rt_res != nullptr && st.rt_w == ui_w && st.rt_h == ui_h) {
         for (const auto& name : st.ev) {
             if (std::strstr(name, "DrawUI") != nullptr) {
+                if (cfg.main_is_left && RightUiMode() == 2U && !skip) CopyUiBefore(cl, st.rt_res);
                 ID3D12Resource* prev = g_ui_res.exchange(st.rt_res, std::memory_order_acq_rel);
                 if (prev != st.rt_res) {
                     const D3D12_RESOURCE_DESC d = st.rt_res->GetDesc();

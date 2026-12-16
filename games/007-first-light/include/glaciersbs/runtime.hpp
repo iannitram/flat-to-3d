@@ -67,6 +67,10 @@ struct GlacierConfig {
     bool skip_normal_scene = false;
     /** @brief Stage 6: the game's normal pass renders the left eye (camera at -IPD/2), one extra pass the right eye. */
     bool main_is_left = false;
+    /** @brief With main_is_left, what the right half shows over the right eye: 0 = the UI target (as before),
+     *  1 = nothing (no HUD), 2 = the UI cut out of the game's frame where it differs from the HUD-less colour that
+     *  the game hands to FidelityFX frame generation, 3 = debug: the UI target's alpha, 4 = debug: the HUD-less colour. */
+    std::uint32_t right_ui = 0U;
     /** @brief With skip_normal_scene: hand back a zeroed traversal result instead of the last real one. */
     bool skip_rect_zero = false;
     /** @brief With skip_normal_scene: run the normal pass with the camera lifted this many metres instead (0 = skip). */

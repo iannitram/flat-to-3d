@@ -119,6 +119,8 @@ void LoadIniConfig() {
             g_config.normal_lift_m = std::strtof(val.c_str(), nullptr);
         } else if (key == "main_is_left") {
             g_config.main_is_left = (val == "1");
+        } else if (key == "right_ui") {
+            g_config.right_ui = static_cast<std::uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
         } else if (key == "skip_rect_zero") {
             g_config.skip_rect_zero = (val == "1");
         } else if (key == "skip_normal_scene") {
