@@ -33,6 +33,9 @@ GAME_DIR = ROOT / "games" / "007-first-light"
 BUILD_WIN_SH = ROOT / "tools" / "build-win.sh"
 
 
+# The re-found addresses for Steam build 27297822 (1.4.0.0); same row format, counted apart.
+MAP_27297822 = "Map for build 27297822 (1.4.0.0)"
+
 def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
     """Mechanically parses `docs/hooks/3768760-007-first-light.md` into verified vs lead sets."""
     verified_hex: set[int] = set()
@@ -62,13 +65,14 @@ def parse_glacier_hook_doc(md_text: str) -> dict[str, object]:
         if not line.startswith("|") or line.startswith("|---"):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
-        if section == "Map" and len(cells) >= 7:
+        if section in ("Map", MAP_27297822) and len(cells) >= 7:
             if cells[0] == "#":
                 continue
             status_cell = cells[5].lower()
             is_verified = status_cell.startswith("verified")
             if is_verified:
-                verified_row_count += 1
+                if section == "Map":
+                    verified_row_count += 1
                 # Exclude the 4 non-dummy scan mentions in row 7 ("four in functions outside the
                 # device code: 0xf53096 ...").
                 row_scan_part = line.split("four in functions outside the device code:", 1)[0]
@@ -214,22 +218,24 @@ class Glacier007Tests(unittest.TestCase):
             )
 
         # Confirm all required verified RVAs from the specification are wired in glacier_hooks.hpp.
+        # (build 27297822 values; see "Map for build 27297822 (1.4.0.0)" in the hook map)
         required_rvas = {
-            0x2DCE588,  # Row 1: ZRenderVRDeviceDummy vtable
-            0xED9C60,   # Row 2: Activate
-            0xED9D10,   # Row 3: Deactivate
-            0xED8920,   # Row 4: SetMode
-            0xED8A40,   # Row 4: GetMode
-            0xED8A50,   # Row 2 & 4: GetViewCount
-            0xEC14D0,   # Row 6: GetIpd
-            0xED9260,   # Row 7: IsHmdPresent
-            0xE66BF0,   # Row 9: GetVRDeviceDummy
-            0xE64D00,   # Row 10: CreateVRDeviceDummy
-            0x3B950,    # Row 13: GetApplicationOptionBool
-            0xD021C0,   # Row 14: ZRenderDevice::Present
-            0xD19580,   # Row 16: SRenderCameraData receiver
+            0x2E79748,  # Row 1: ZRenderVRDeviceDummy vtable
+            0xF123D0,   # Row 2: Activate
+            0xF12480,   # Row 3: Deactivate
+            0xF11090,   # Row 4: SetMode
+            0xF111B0,   # Row 4: GetMode
+            0xF111C0,   # Row 4: GetViewCount
+            0xEF99F0,   # Row 6: GetIpd
+            0xF119D0,   # Row 7: IsHmdPresent
+            0xE9ECA0,   # Row 9: GetVRDeviceDummy
+            0xE9DE6B,   # Row 10: CreateVRDeviceDummy (pattern site inside 0xe9cd80)
+            0x3CA90,    # Row 13: GetApplicationOptionBool
+            0xD3D0E0,   # Row 14: ZRenderDevice::Present
+            0xFAC130,   # Row 16: SRenderCameraData receiver
         }
-        self.assertTrue(required_rvas.issubset(seen_hex))
+        missing = sorted(hex(v) for v in required_rvas - seen_hex)
+        self.assertEqual(missing, [], f"required RVAs not wired in the 007 sources: {missing}")
 
         # Verify `dinput8.def` exports all 5 standard DirectInput 8 symbols.
         def_text = (GAME_DIR / "dinput8.def").read_text(encoding="utf-8")

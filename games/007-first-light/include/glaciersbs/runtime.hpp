@@ -71,7 +71,7 @@ void Log(const char* fmt, ...);
 void SetStereo3DActive(bool active) noexcept;
 
 /**
- * @brief Returns the number of `SRenderCameraData` (`0xd19580`) invocations observed for `eye_idx`
+ * @brief Returns the number of `SRenderCameraData` (`0xfac130`) invocations observed for `eye_idx`
  *        (`0` = left eye, `1` = right eye) during the most recently completed engine frame.
  */
 [[nodiscard]] std::uint32_t LastFrameEyeCameraCount(std::uint32_t eye_idx) noexcept;
