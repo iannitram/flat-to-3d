@@ -9,6 +9,8 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include "ui_sbs.hpp"
+
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -223,6 +225,7 @@ void InstallDeviceHooks(std::uintptr_t dev, double fov_deg) {
     g_device_vtable_copy[1 + 11] = reinterpret_cast<std::uintptr_t>(&HookedCalcOffset);
     g_device_vtable_copy[1 + 12] = reinterpret_cast<std::uintptr_t>(&HookedProjection);
     *reinterpret_cast<std::uintptr_t*>(dev) = reinterpret_cast<std::uintptr_t>(&g_device_vtable_copy[1]);
+    SetStereoActive(true);
     Log("probe: device hooks on (%d slots; slot 11+12 ours; fov_from_game=%d convergence=%.2f m)",
         n, g_fov_from_game ? 1 : 0, g_convergence_m);
 }
@@ -421,6 +424,7 @@ void Attach() {
     g_main_tid = GetCurrentThreadId();
     g_start_tick = GetTickCount();
     DeleteFileW((g_dir + L"flat3d-mafia.log").c_str());
+    InitUiSbs(&Log, ReadIniDouble("hud_sbs", 1.0) != 0.0);
     Log("flat3d-mafia probe: attached (#500)");
     if (HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr)) CloseHandle(t);
 }
@@ -434,9 +438,24 @@ void Attach() {
     }
 
 extern "C" {
-FWD(HRESULT, CreateDXGIFactory, (REFIID a, void** b), (a, b))
-FWD(HRESULT, CreateDXGIFactory1, (REFIID a, void** b), (a, b))
-FWD(HRESULT, CreateDXGIFactory2, (UINT a, REFIID b, void** c), (a, b, c))
+HRESULT WINAPI CreateDXGIFactory(REFIID a, void** b) {
+    using Fn = HRESULT(WINAPI*)(REFIID, void**);
+    const HRESULT hr = reinterpret_cast<Fn>(mafia::Real("CreateDXGIFactory"))(a, b);
+    if (SUCCEEDED(hr) && b && *b) mafia::OnFactoryCreated(*b);
+    return hr;
+}
+HRESULT WINAPI CreateDXGIFactory1(REFIID a, void** b) {
+    using Fn = HRESULT(WINAPI*)(REFIID, void**);
+    const HRESULT hr = reinterpret_cast<Fn>(mafia::Real("CreateDXGIFactory1"))(a, b);
+    if (SUCCEEDED(hr) && b && *b) mafia::OnFactoryCreated(*b);
+    return hr;
+}
+HRESULT WINAPI CreateDXGIFactory2(UINT a, REFIID b, void** c) {
+    using Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
+    const HRESULT hr = reinterpret_cast<Fn>(mafia::Real("CreateDXGIFactory2"))(a, b, c);
+    if (SUCCEEDED(hr) && c && *c) mafia::OnFactoryCreated(*c);
+    return hr;
+}
 FWD(HRESULT, DXGIDeclareAdapterRemovalSupport, (), ())
 FWD(HRESULT, DXGIGetDebugInterface1, (UINT a, REFIID b, void** c), (a, b, c))
 }
