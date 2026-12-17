@@ -10,12 +10,14 @@
 #include <intrin.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <mutex>
 #include <string>
 
@@ -127,33 +129,85 @@ double ReadIniDouble(const char* key, double fallback) {
 // settings = (*0x456BE40())->[+0x110]; +0x100 = eye offset (metres, per eye), +0x104 = FOV (degrees).
 std::atomic<float*> g_eye_offset_m{nullptr};  // settings +0x100: eye offset per eye, metres (read live by slot 11)
 double g_convergence_m = 0.0;
+bool g_fov_from_game = true;
+using CalcOffsetFn = void (*)(void* self, int view_index, double* view_rotation, float world_to_meters, double* view_location);
 using ProjFn = double* (*)(void* self, double* out, int view_index);
+CalcOffsetFn g_orig_calc = nullptr;
 ProjFn g_orig_proj = nullptr;
+std::atomic<float> g_game_fov[2]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
+std::atomic<std::uint64_t> g_calc_calls{0};
+std::atomic<std::uint64_t> g_proj_calls{0};
 std::uintptr_t g_device_vtable_copy[1 + 128]{};
 
-// Slot 12 GetStereoProjectionMatrix: the engine's matrix (symmetric, reversed-Z, infinite far), then an off-axis shift
-// so a point straight ahead at the convergence distance lands at the same place in both eyes:
-// M[2][0] = sign * M[0][0] * eye_offset / convergence (left eye = view 0 = -1, as slot 11 shifts it left).
+// Slot 11 CalculateStereoViewOffset: keeps the engine's eye offset (via settings +0x100) and probes the caller's
+// FMinimalViewInfo for the live game camera FOV (in UE5, FMinimalViewInfo.FOV follows Rotation at +0x18).
+void HookedCalcOffset(void* self, int view_index, double* view_rotation, float world_to_meters, double* view_location) {
+    g_orig_calc(self, view_index, view_rotation, world_to_meters, view_location);
+    if ((view_index == 0 || view_index == 1) && view_rotation != nullptr) {
+        const auto ret_rva = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_base;
+        float fov18 = std::numeric_limits<float>::quiet_NaN();
+        float fov1c = std::numeric_limits<float>::quiet_NaN();
+        float fov20 = std::numeric_limits<float>::quiet_NaN();
+        const auto rot_addr = reinterpret_cast<std::uintptr_t>(view_rotation);
+        if (Readable(rot_addr + 0x18, 12)) {
+            std::memcpy(&fov18, reinterpret_cast<const void*>(rot_addr + 0x18), sizeof(fov18));
+            std::memcpy(&fov1c, reinterpret_cast<const void*>(rot_addr + 0x1c), sizeof(fov1c));
+            std::memcpy(&fov20, reinterpret_cast<const void*>(rot_addr + 0x20), sizeof(fov20));
+        }
+        if (std::isfinite(fov18) && fov18 >= 20.0f && fov18 <= 150.0f) {
+            g_game_fov[view_index].store(fov18, std::memory_order_relaxed);
+        }
+        if (g_calc_calls.fetch_add(1, std::memory_order_relaxed) < 16) {
+            Log("slot11: view=%d caller_rva=0x%llx rot=(%.2f,%.2f,%.2f) wtm=%.1f f18=%.2f f1c=%.2f f20=%.2f",
+                view_index, static_cast<unsigned long long>(ret_rva), view_rotation[0], view_rotation[1],
+                view_rotation[2], static_cast<double>(world_to_meters), static_cast<double>(fov18),
+                static_cast<double>(fov1c), static_cast<double>(fov20));
+        }
+    }
+}
+
+// Slot 12 GetStereoProjectionMatrix: the engine's matrix (symmetric, reversed-Z, infinite far), then live game FOV
+// (when fov_deg=0) and an off-axis shift so a point straight ahead at the convergence distance lands at the same place
+// in both eyes: M[2][0] = sign * M[0][0] * eye_offset / convergence (left eye = view 0 = -1, as slot 11 shifts it left).
 double* HookedProjection(void* self, double* out, int view_index) {
     double* m = g_orig_proj(self, out, view_index);
-    const float* eo = g_eye_offset_m.load(std::memory_order_acquire);
-    const int sign = view_index == 0 ? -1 : (view_index == 1 ? 1 : 0);
-    if (m != nullptr && eo != nullptr && sign != 0 && g_convergence_m > 0.0) {
-        m[8] = sign * m[0] * static_cast<double>(*eo) / g_convergence_m;
+    if (m != nullptr && (view_index == 0 || view_index == 1)) {
+        const double orig_m00 = m[0];
+        const double orig_m11 = m[5];
+        double fov = std::numeric_limits<double>::quiet_NaN();
+        if (g_fov_from_game) {
+            fov = static_cast<double>(g_game_fov[view_index].load(std::memory_order_relaxed));
+        }
+        if (std::isfinite(fov) && fov >= 20.0 && fov <= 150.0 && orig_m00 > 0.0 && orig_m11 > 0.0) {
+            constexpr double kPi = 3.14159265358979323846;
+            const double aspect = orig_m11 / orig_m00;
+            m[0] = 1.0 / std::tan(fov * (kPi / 360.0));
+            m[5] = m[0] * aspect;
+        }
+        const float* eo = g_eye_offset_m.load(std::memory_order_acquire);
+        const int sign = view_index == 0 ? -1 : 1;
+        if (eo != nullptr && g_convergence_m > 0.0) {
+            m[8] = sign * m[0] * static_cast<double>(*eo) / g_convergence_m;
+        }
+        if (g_proj_calls.fetch_add(1, std::memory_order_relaxed) < 8) {
+            Log("slot12: view=%d orig=(%.5f,%.5f) fov=%.2f -> m00=%.5f m11=%.5f m20=%.6f",
+                view_index, orig_m00, orig_m11, fov, m[0], m[5], m[8]);
+        }
     }
     return m;
 }
 
-// Points the device at a copy of its vtable whose slot 12 is HookedProjection (a data write on the device object).
-void InstallConvergence(std::uintptr_t dev) {
-    g_convergence_m = ReadIniDouble("convergence_m", 0.0);
-    if (!(g_convergence_m >= 0.3 && g_convergence_m <= 100.0)) {
-        Log("probe: convergence off (convergence_m=%.2f; 0.3..100 turns it on)", g_convergence_m);
+// Points the device at a copy of its vtable whose slot 11 is HookedCalcOffset and slot 12 is HookedProjection.
+void InstallDeviceHooks(std::uintptr_t dev, double fov_deg) {
+    const double conv = ReadIniDouble("convergence_m", 0.0);
+    g_convergence_m = (conv >= 0.3 && conv <= 100.0) ? conv : 0.0;
+    g_fov_from_game = !(fov_deg >= 30.0 && fov_deg <= 150.0);
+    const std::uintptr_t vt = LoadPtr(dev);
+    if (vt != g_base + kFakeDeviceVtableRva) {
+        Log("probe: device vtable 0x%llx is not the fake device's; device hooks off",
+            static_cast<unsigned long long>(vt - g_base));
         return;
     }
-    const std::uintptr_t vt = LoadPtr(dev);
-    if (vt != g_base + kFakeDeviceVtableRva) { Log("probe: device vtable 0x%llx is not the fake device's; convergence off",
-                                                   static_cast<unsigned long long>(vt - g_base)); return; }
     const std::uintptr_t lo = g_base + 0x1000, hi = g_base + 0x899C000;
     int n = 0;
     while (n < 128 && Readable(vt + n * 8, 8)) {
@@ -161,13 +215,16 @@ void InstallConvergence(std::uintptr_t dev) {
         if (f < lo || f >= hi) break;
         ++n;
     }
-    if (n <= 12) { Log("probe: device vtable has %d slots; convergence off", n); return; }
+    if (n <= 12) { Log("probe: device vtable has %d slots; device hooks off", n); return; }
     g_device_vtable_copy[0] = LoadPtr(vt - 8);
     for (int i = 0; i < n; ++i) g_device_vtable_copy[1 + i] = LoadPtr(vt + i * 8);
+    g_orig_calc = reinterpret_cast<CalcOffsetFn>(g_device_vtable_copy[1 + 11]);
     g_orig_proj = reinterpret_cast<ProjFn>(g_device_vtable_copy[1 + 12]);
+    g_device_vtable_copy[1 + 11] = reinterpret_cast<std::uintptr_t>(&HookedCalcOffset);
     g_device_vtable_copy[1 + 12] = reinterpret_cast<std::uintptr_t>(&HookedProjection);
     *reinterpret_cast<std::uintptr_t*>(dev) = reinterpret_cast<std::uintptr_t>(&g_device_vtable_copy[1]);
-    Log("probe: convergence %.2f m on (device vtable copy, %d slots, slot 12 ours)", g_convergence_m, n);
+    Log("probe: device hooks on (%d slots; slot 11+12 ours; fov_from_game=%d convergence=%.2f m)",
+        n, g_fov_from_game ? 1 : 0, g_convergence_m);
 }
 
 void ApplyEyeOffset() {
@@ -228,7 +285,7 @@ extern "C" void OnEngineCall(std::uint32_t slot) {
             Log("probe: device FOV %.2f -> %.2f", *reinterpret_cast<float*>(dev + 8), fov);
             *reinterpret_cast<float*>(dev + 8) = static_cast<float>(fov);
         }
-        if (dev) InstallConvergence(dev);
+        if (dev) InstallDeviceHooks(dev, fov);
         *reinterpret_cast<std::uintptr_t*>(g_engine) = g_orig_vtable;  // put the game's vtable back
         Log("probe: original vtable restored");
     }
