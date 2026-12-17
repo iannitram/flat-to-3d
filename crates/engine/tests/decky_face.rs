@@ -212,6 +212,23 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
                 switch_on: true,
                 plays_3d: true,
                 flat_reason: None,
+                depth: 40,
+                depth_min: 0,
+                depth_max: 100,
+                depth_default: 40,
+                stereo_3d: true,
+                sbs: true,
+                control_seq: 1,
+            }),
+        ),
+        (
+            "LiveControlState",
+            json!(api::LiveControlState {
+                store_key: "steam:1".into(),
+                depth: 40,
+                stereo_3d: true,
+                sbs: true,
+                seq: 1,
             }),
         ),
         (

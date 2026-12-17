@@ -13,6 +13,13 @@ fn row(appid: u32, on: bool) -> GameRow {
         switch_on: on,
         plays_3d: on,
         flat_reason: None,
+        depth: 0,
+        depth_min: 0,
+        depth_max: 100,
+        depth_default: 0,
+        stereo_3d: true,
+        sbs: true,
+        control_seq: 0,
     }
 }
 

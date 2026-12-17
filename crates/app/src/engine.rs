@@ -59,12 +59,21 @@ fn load_rows(p: &EnginePaths, filter: &str) -> Result<Vec<GameRow>, String> {
     let state = glasses::detect_in_paths(p)
         .map_err(|e| desktop::format_io_error(&e))?
         .state;
-    Ok(rows::game_rows(
+    let live = |key: &flat3d_inject::recipes::StoreKey| {
+        flat3d_inject::live_control::read(&flat3d_inject::live_control::record_path(
+            &p.live_dir(),
+            key,
+        ))
+        .ok()
+        .flatten()
+    };
+    Ok(rows::game_rows_with_live(
         &cat.games,
         &cat.recipes,
         filter,
         &settings,
         state,
+        &live,
     ))
 }
 

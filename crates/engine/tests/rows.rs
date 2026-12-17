@@ -38,6 +38,7 @@ fn r(
             free: "yes".into(),
             safe: safe.into(),
             checked: "2026-12-11".into(),
+            depth: Default::default(),
         },
     )
 }

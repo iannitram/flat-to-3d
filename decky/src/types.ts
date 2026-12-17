@@ -110,6 +110,15 @@ export interface SwitchState {
   on: boolean;
 }
 
+/** Wire interface mirrored from `pub struct LiveControlState` in `crates/engine/src/api.rs`. */
+export interface LiveControlState {
+  store_key: string;
+  depth: number;
+  stereo_3d: boolean;
+  sbs: boolean;
+  seq: number;
+}
+
 /** Wire interface mirrored from `pub struct InstallReport` in `crates/engine/src/api.rs`. */
 export interface InstallReport {
   written: string[];
@@ -127,4 +136,11 @@ export interface GameRow {
   switch_on: boolean;
   plays_3d: boolean;
   flat_reason: string | null;
+  depth: number;
+  depth_min: number;
+  depth_max: number;
+  depth_default: number;
+  stereo_3d: boolean;
+  sbs: boolean;
+  control_seq: number;
 }

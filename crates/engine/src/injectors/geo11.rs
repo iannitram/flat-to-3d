@@ -192,7 +192,11 @@ impl Geo11Settings {
                         "tab" => Layout::Tab,
                         "sbs_reversed" => Layout::SbsRev,
                         "tab_reversed" => Layout::TabRev,
-                        _ => return Err(bad_recipe(format!("invalid geo11-layout: {value}; expected sbs, tab, sbs_reversed or tab_reversed"))),
+                        _ => {
+                            return Err(bad_recipe(format!(
+                                "invalid geo11-layout: {value}; expected sbs, tab, sbs_reversed or tab_reversed"
+                            )));
+                        }
                     };
                 }
                 "geo11-separation" => {

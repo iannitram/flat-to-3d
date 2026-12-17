@@ -35,6 +35,7 @@ fn r(appid: u32, status: &str, route_id: Option<&str>, safe: &str) -> (StoreKey,
             free: "yes".into(),
             safe: safe.into(),
             checked: "2026-12-11".into(),
+            depth: Default::default(),
         },
     )
 }

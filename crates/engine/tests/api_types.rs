@@ -16,6 +16,7 @@ fn sm2_recipe() -> flat3d_inject::recipes::Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-10-31".into(),
+        depth: Default::default(),
     }
 }
 

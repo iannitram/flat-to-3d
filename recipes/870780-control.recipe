@@ -35,6 +35,10 @@ stereo-mod: https://helixmod.blogspot.com/2019/10/control-3d-vision-ready-fix-lo
 stereo-free: yes
 stereo-safe: yes
 stereo-checked: 2026-12-13
+# Live depth slider (3DS style; 0 is flat) for the per-game control record (M41, ruling 79)
+depth-min: 0
+depth-max: 100
+depth-default: 40
 geo11-fix: control-fix
 geo11-exe: Control_DX11.exe
 geo11-layout: sbs

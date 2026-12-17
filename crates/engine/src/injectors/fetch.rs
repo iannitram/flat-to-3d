@@ -169,13 +169,24 @@ impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownKey(key) => write!(f, "unknown pin key {key}"),
-            Self::TbdAtPin(key) => write!(f, "{key} has no recorded sha256; run packaging/pin.sh {key}"),
-            Self::Manual { key, page, note } => write!(f, "{key} must be fetched manually; see {page}: {note}"),
+            Self::TbdAtPin(key) => write!(
+                f,
+                "{key} has no recorded sha256; run packaging/pin.sh {key}"
+            ),
+            Self::Manual { key, page, note } => {
+                write!(f, "{key} must be fetched manually; see {page}: {note}")
+            }
             Self::BadPin { key, field } => write!(f, "{key} has an invalid or missing {field} pin"),
             Self::Scheme(url) => write!(f, "unsupported URL scheme for {url}"),
             Self::Command { command, message } => write!(f, "{command} failed: {message}"),
-            Self::SizeMismatch { key, expected, got } => write!(f, "{key} size mismatch: expected {expected}, got {got}; run packaging/pin.sh {key} --check"),
-            Self::ShaMismatch { key, expected, got } => write!(f, "{key} sha256 mismatch: expected {expected}, got {got}; run packaging/pin.sh {key} --check"),
+            Self::SizeMismatch { key, expected, got } => write!(
+                f,
+                "{key} size mismatch: expected {expected}, got {got}; run packaging/pin.sh {key} --check"
+            ),
+            Self::ShaMismatch { key, expected, got } => write!(
+                f,
+                "{key} sha256 mismatch: expected {expected}, got {got}; run packaging/pin.sh {key} --check"
+            ),
             Self::Io(message) => f.write_str(message),
         }
     }

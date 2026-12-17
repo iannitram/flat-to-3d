@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use super::{status_colour, status_label};
 use crate::api::{Game, GlassesState};
 use crate::launch_decision::{decide, LaunchDecision};
+use crate::live_control::LiveControl;
 use crate::recipes::{Recipe, StoreKey};
 use crate::status::{filter_by_status, sort_games};
 use crate::switches::Settings;
@@ -39,6 +40,21 @@ pub struct GameRow {
     /// When `plays_3d` is `false`, explains the highest-priority blocker causing the game to launch
     /// flat via [`crate::launch_decision::FlatReason::ui_reason`]. `None` when `plays_3d` is `true`.
     pub flat_reason: Option<String>,
+    /// Current live depth slider value (`0` is flat), from the per-game control record or the
+    /// recipe's `depth-default` (`SPEC.md` M41).
+    pub depth: u32,
+    /// Lowest depth slider value from the recipe's `depth-min` (`0` when omitted).
+    pub depth_min: u32,
+    /// Highest depth slider value from the recipe's `depth-max` (`100` when omitted).
+    pub depth_max: u32,
+    /// Depth used before the owner moves the slider, from the recipe's `depth-default`.
+    pub depth_default: u32,
+    /// `true` while the in-game 3D switch is on (defaults to `true`).
+    pub stereo_3d: bool,
+    /// `true` while the in-game SBS switch is on (defaults to `true`).
+    pub sbs: bool,
+    /// Monotonic live control change counter (`0` when the game has no record yet).
+    pub control_seq: u64,
 }
 
 /// Evaluates why a game would launch flat instead of in Full-SBS 3D, returning `None` when
@@ -70,12 +86,34 @@ pub fn game_rows(
     settings: &Settings,
     glasses: GlassesState,
 ) -> Vec<GameRow> {
+    game_rows_with_live(games, recipes, filter, settings, glasses, &|_| None)
+}
+
+/// Like [`game_rows`], but joins each game's live control record through `live` (`SPEC.md` M41).
+///
+/// `live` is looked up by [`crate::recipes::StoreKey`] and returns the game's persisted
+/// [`LiveControl`] (or `None` before the owner has changed anything). The depth is clamped to the
+/// recipe's range, while `stereo_3d` / `sbs` default to on and the change counter to `0`.
+pub fn game_rows_with_live(
+    games: &[Game],
+    recipes: &BTreeMap<StoreKey, Recipe>,
+    filter: &str,
+    settings: &Settings,
+    glasses: GlassesState,
+    live: &dyn Fn(&StoreKey) -> Option<LiveControl>,
+) -> Vec<GameRow> {
     sort_games(&filter_by_status(games, filter))
         .into_iter()
         .map(|game| {
             let switch_on = settings.game_on(game.appid);
             let recipe = game.has_recipe.then(|| recipes.get(&game.key())).flatten();
             let reason = flat_reason(glasses, switch_on, recipe);
+            let range = recipe.map(|recipe| recipe.depth).unwrap_or_default();
+            let record = live(&game.key());
+            let depth = record
+                .as_ref()
+                .map(|record| record.depth)
+                .unwrap_or(range.default);
             GameRow {
                 appid: game.appid,
                 name: game.name.clone(),
@@ -85,6 +123,13 @@ pub fn game_rows(
                 switch_on,
                 plays_3d: reason.is_none(),
                 flat_reason: reason,
+                depth: crate::live_control::clamp(depth, &range),
+                depth_min: range.min,
+                depth_max: range.max,
+                depth_default: range.default,
+                stereo_3d: record.as_ref().is_none_or(|record| record.stereo_3d),
+                sbs: record.as_ref().is_none_or(|record| record.sbs),
+                control_seq: record.as_ref().map_or(0, |record| record.seq),
             }
         })
         .collect()

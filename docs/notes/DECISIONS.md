@@ -104,6 +104,9 @@ Ruling 14 (where decisions, research and status are kept) is retired: they now l
 | `stereo-free` | `"yes"` · `"no"` · `unclear` (quoted so YAML keeps them as text; a build-our-own route counts as `"yes"`) |
 | `stereo-safe` | `"yes"` · `"no"` (`"no"` = anti-cheat or always-online) |
 | `stereo-checked` | date of the last research pass, `YYYY-MM-DD` |
+| `depth-min` | a whole number, `0` by default; the depth slider's lowest value (`SPEC.md` M41, ruling 79) |
+| `depth-max` | a whole number, `100` by default; the depth slider's highest value (`0` is flat) |
+| `depth-default` | a whole number between `depth-min` and `depth-max`; the depth used before the owner moves the slider (`depth-min` by default) |
 
 Each game's notes also carry a `## 3D (stereo)` section. The per-game records themselves (one page per game, 99 games) were kept outside this repo; [library-scan.tsv](library-scan.tsv) lists the games they cover, and [research/library_engine_scan.md](research/library_engine_scan.md) holds the per-game classification table. Moving the records into the repo is part of building the Inject app.
 
