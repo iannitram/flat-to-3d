@@ -157,9 +157,7 @@ mod tests {
 
     fn sample_report() -> XrayReport {
         XrayReport {
-            source_path:
-                "/home/deck/.local/share/Steam/userdata/1/760/remote/570/screenshots/shot.png"
-                    .to_string(),
+            source_path: "/tmp/steam/userdata/1/760/remote/570/screenshots/shot.png".to_string(),
             width: 3840,
             height: 1080,
             grid_cols: GRID_COLS,

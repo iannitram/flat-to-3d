@@ -1,5 +1,5 @@
 //! Single I/O boundary for `flat3d-app`: resolves [`EnginePaths`] and calls `flat3d_inject` Rust
-//! library functions directly on worker threads with zero `Command::new` subprocesses in `app`.
+//! library functions directly on worker threads with zero subprocess spawns in `app`.
 
 use crate::{gamepad, games_page, logs_page, setup_page, xray_page, Effect, Message};
 use flat3d_inject::api::{ApiError, DoctorReport};
