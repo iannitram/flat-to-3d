@@ -1,0 +1,18 @@
+# Animal Crossing: New Horizons on ACNH-Universal (store key native:acnh-universal)
+#
+# Outside 1.0 (ruling 79, #481, #506): native two-view Full-SBS stereo (3840x1080, 1920x1080 per
+# eye) implemented directly in the ACNH-Universal port (`video.stereo = sbs`).
+
+store-key: native:acnh-universal
+name: Animal Crossing: New Horizons
+stereo-status: build
+stereo-route: native: ACNH-Universal video.stereo=sbs, full sbs 3840x1080
+stereo-engine: custom
+stereo-api: vulkan
+stereo-mod: https://github.com/iannitram/ACNH-Universal
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-16
+depth-min: 0
+depth-max: 100
+depth-default: 50
