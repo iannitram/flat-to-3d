@@ -21,6 +21,7 @@
 
 #include "alters/build_facts.hpp"
 #include "alters/runtime.hpp"
+#include "ui_sbs.hpp"
 
 namespace alters {
 namespace {
@@ -139,13 +140,16 @@ Config LoadConfig() {
                 config.fov_from_game = ParseBool(val, config.fov_from_game);
             } else if (key == "swap_eyes") {
                 config.swap_eyes = ParseBool(val, config.swap_eyes);
+            } else if (key == "hud_sbs") {
+                config.hud_sbs = ParseBool(val, config.hud_sbs);
             }
         }
         std::fclose(f);
     }
-    Log("config: ipd_mm=%.1f convergence_m=%.2f enabled=%d fov_from_game=%d swap_eyes=%d",
+    Log("config: ipd_mm=%.1f convergence_m=%.2f enabled=%d fov_from_game=%d swap_eyes=%d hud_sbs=%d",
         config.ipd_mm, config.convergence_m, config.enabled ? 1 : 0, config.fov_from_game ? 1 : 0,
-        config.swap_eyes ? 1 : 0);
+        config.swap_eyes ? 1 : 0, config.hud_sbs ? 1 : 0);
+    InitUiSbs(&Log, config.hud_sbs);
     return config;
 }
 
@@ -161,19 +165,34 @@ extern "C" {
 HRESULT WINAPI CreateDXGIFactory(REFIID riid, void** factory) {
     using Fn = HRESULT(WINAPI*)(REFIID, void**);
     const auto fn = reinterpret_cast<Fn>(alters::RealDxgiExport("CreateDXGIFactory"));
-    return fn != nullptr ? fn(riid, factory) : E_NOTIMPL;
+    if (fn == nullptr) return E_NOTIMPL;
+    const HRESULT hr = fn(riid, factory);
+    if (SUCCEEDED(hr) && factory != nullptr && *factory != nullptr) {
+        alters::OnFactoryCreated(*factory);
+    }
+    return hr;
 }
 
 HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void** factory) {
     using Fn = HRESULT(WINAPI*)(REFIID, void**);
     const auto fn = reinterpret_cast<Fn>(alters::RealDxgiExport("CreateDXGIFactory1"));
-    return fn != nullptr ? fn(riid, factory) : E_NOTIMPL;
+    if (fn == nullptr) return E_NOTIMPL;
+    const HRESULT hr = fn(riid, factory);
+    if (SUCCEEDED(hr) && factory != nullptr && *factory != nullptr) {
+        alters::OnFactoryCreated(*factory);
+    }
+    return hr;
 }
 
 HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void** factory) {
     using Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
     const auto fn = reinterpret_cast<Fn>(alters::RealDxgiExport("CreateDXGIFactory2"));
-    return fn != nullptr ? fn(flags, riid, factory) : E_NOTIMPL;
+    if (fn == nullptr) return E_NOTIMPL;
+    const HRESULT hr = fn(flags, riid, factory);
+    if (SUCCEEDED(hr) && factory != nullptr && *factory != nullptr) {
+        alters::OnFactoryCreated(*factory);
+    }
+    return hr;
 }
 
 HRESULT WINAPI DXGIDeclareAdapterRemovalSupport() {
@@ -212,6 +231,7 @@ BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     alters::g_is_game_process.store(true, std::memory_order_release);
     DeleteFileW((alters::g_game_dir + alters::kLogFileName).c_str());
     alters::Log("flat3d-alters: attached to %ls (dxgi.dll proxy, #490)", alters::facts::kExeName);
+    alters::InitUiSbs(&alters::Log, true);
 
     // A non-null `reserved` means a static load: the exe imports dxgi.dll, so we are loaded while
     // its imports are resolved, before its entry point runs and before any engine thread exists.

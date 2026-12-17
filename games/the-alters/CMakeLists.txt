@@ -9,6 +9,7 @@ project(flat3d_alters_dxgi_proxy VERSION 0.1.0 LANGUAGES CXX)
 add_library(alters_dxgi_proxy SHARED
     src/proxy_dxgi.cpp
     src/stereo_device.cpp
+    src/ui_sbs.cpp
     dxgi.def
 )
 

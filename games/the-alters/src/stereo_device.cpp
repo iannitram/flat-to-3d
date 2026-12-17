@@ -26,6 +26,7 @@
 
 #include "alters/build_facts.hpp"
 #include "alters/runtime.hpp"
+#include "ui_sbs.hpp"
 #include "alters/stereo_math.hpp"
 
 namespace alters {
@@ -460,6 +461,7 @@ void HotkeyLoop() {
         if (f9 && !f9_down) {
             const bool bypass = !g_req_bypass.load();
             g_req_bypass.store(bypass);
+            SetStereoActive(!bypass);
             Log("hotkey F9: %s (from the next eye pair)",
                 bypass ? "bypass, original slots" : "our slots");
         }
@@ -470,6 +472,7 @@ void HotkeyLoop() {
             const ULONGLONG now = GetTickCount64();
             if (g_patched_device.load() != nullptr) {
                 patched_logged = true;
+                SetStereoActive(!g_req_bypass.load());
                 Log("worker: device patched %llu ms after the worker started",
                     static_cast<unsigned long long>(now - start));
             } else if (now >= next_progress) {
