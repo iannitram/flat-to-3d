@@ -216,3 +216,99 @@ fn notifications_toggle_suppresses_transition_alerts() {
     let effects = update(&mut app, Message::GlassesLoaded(Ok((report, false))));
     assert!(effects.iter().all(|e| !matches!(e, Effect::Notify(_))));
 }
+
+#[test]
+fn stereo_xray_flow_applies_depth_saves_preset_exports_diagnostics_and_renders() {
+    use flat3d_app::xray_page::{XrayMsg, XrayViewMode};
+    use flat3d_inject::face::xray;
+    use flat3d_inject::stereo_xray::{ComfortVerdict, TileZone, XrayReport, GRID_COLS, GRID_ROWS};
+
+    let mut app = App::default();
+    app.games.rows = vec![sample_row(2651280)];
+
+    let effects = update(
+        &mut app,
+        Message::Games(games_page::Msg::AnalyzeGame(2651280)),
+    );
+    assert_eq!(app.active, Tab::Glasses);
+    assert!(app.xray.busy);
+    assert_eq!(app.xray.target_appid, Some(2651280));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::AnalyzeScreenshot {
+            appid: Some(2651280),
+            current_depth: Some((65, 0, 100)),
+            ..
+        }
+    )));
+
+    let mut tiles = vec![TileZone::SafeDepth; GRID_COLS * GRID_ROWS];
+    tiles[0] = TileZone::HudPlane;
+    tiles[1] = TileZone::NearLimit;
+    tiles[2] = TileZone::Diverged;
+    tiles[3] = TileZone::Mismatch;
+    let report = XrayReport {
+        source_path: "/tmp/shot.png".into(),
+        width: 3840,
+        height: 1080,
+        grid_cols: GRID_COLS,
+        grid_rows: GRID_ROWS,
+        tiles,
+        p5_px: -0.5,
+        p50_px: 14.2,
+        p95_px: 38.0,
+        max_far_px: 45.6,
+        hud_disparity_px: 0.3,
+        hud_aligned: true,
+        eyes_swapped: false,
+        lr_sync_score: 0.94,
+        ceiling_deg: 1.0,
+        ceiling_px: 33.7,
+        verdict: ComfortVerdict::Diverged,
+        recommended_depth: Some(48),
+    };
+    assert!(update(&mut app, Message::Xray(XrayMsg::Analyzed(Ok(report)))).is_empty());
+    assert!(!app.xray.busy);
+    assert!(app.xray.report.is_some());
+
+    let apply_eff = update(&mut app, Message::Xray(XrayMsg::ApplyRecommendedDepth));
+    assert_eq!(
+        apply_eff,
+        vec![Effect::SetLiveControl {
+            appid: 2651280,
+            depth: Some(48),
+            stereo_3d: None,
+            sbs: None,
+        }]
+    );
+    assert_eq!(app.games.rows[0].depth, 48);
+
+    let save_eff = update(&mut app, Message::Xray(XrayMsg::SaveRecommendedPreset));
+    assert!(matches!(save_eff.as_slice(), [Effect::SavePresets(_)]));
+    assert!(app
+        .games
+        .presets_for(2651280)
+        .iter()
+        .any(|p| p.name == xray::PRESET_NAME_AUTO));
+
+    assert!(update(&mut app, Message::Xray(XrayMsg::SetCeilingDeg(1.5))).is_empty());
+    assert_eq!(app.xray.ceiling_deg, 1.5);
+    assert!(update(
+        &mut app,
+        Message::Xray(XrayMsg::SetViewMode(XrayViewMode::LrSync))
+    )
+    .is_empty());
+    app.sbs_view = false;
+    let _ = view_shell(&app);
+    app.sbs_view = true;
+    let _ = view_shell(&app);
+
+    let export_eff = update(&mut app, Message::Logs(logs_page::Msg::ExportPressed));
+    match export_eff.as_slice() {
+        [Effect::ExportDiagnostics(bundle)] => {
+            assert!(bundle.contains("[Stereo X-Ray]"));
+            assert!(bundle.contains("Safe max depth: 48"));
+        }
+        other => panic!("expected ExportDiagnostics, got {other:?}"),
+    }
+}

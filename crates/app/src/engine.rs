@@ -1,17 +1,18 @@
 //! Single I/O boundary for `flat3d-app`: resolves [`EnginePaths`] and calls `flat3d_inject` Rust
 //! library functions directly on worker threads with zero `Command::new` subprocesses in `app`.
 
-use crate::{gamepad, games_page, logs_page, setup_page, Effect, Message};
+use crate::{gamepad, games_page, logs_page, setup_page, xray_page, Effect, Message};
 use flat3d_inject::api::{ApiError, DoctorReport};
-use flat3d_inject::face::desktop;
 use flat3d_inject::face::logs::{read_logs, DEFAULT_LOG_LINES};
+use flat3d_inject::face::{desktop, xray};
 use flat3d_inject::glasses::GlassesReport;
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::presets::PresetStore;
 use flat3d_inject::recipes::StoreKey;
 use flat3d_inject::rows::GameRow;
+use flat3d_inject::stereo_xray::{self, ComfortVerdict, XrayReport};
 use flat3d_inject::xreal_host::{load_host_prefs, save_host_prefs, XrealHostCommand};
-use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, switches, sys, undo};
+use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, steam, switches, sys, undo};
 use std::future::Future;
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -198,6 +199,27 @@ fn apply_and_save_host_command(p: &EnginePaths, cmd: XrealHostCommand) -> Messag
     Message::Noop
 }
 
+fn analyze_screenshot(
+    p: &EnginePaths,
+    appid: Option<u32>,
+    ceiling_deg: f32,
+    current_depth: Option<(u32, u32, u32)>,
+) -> Result<XrayReport, String> {
+    let steam_root = steam::screenshots::default_steam_root(&p.home);
+    let path = steam::screenshots::find_latest_screenshot(&steam_root, appid)
+        .ok_or_else(|| xray::NO_SCREENSHOT_FOUND.to_string())?;
+    let fov_deg = stereo_xray::fov_from_display_dirs(&p.display_dirs);
+    let mut report =
+        stereo_xray::analyze_file(&path, fov_deg, ceiling_deg).map_err(|e| error_text(&e))?;
+    if !report.eyes_swapped && report.verdict != ComfortVerdict::Desynced {
+        if let Some((cur, min, max)) = current_depth {
+            report.recommended_depth =
+                stereo_xray::recommend_depth(cur, min, max, report.max_far_px, report.ceiling_px);
+        }
+    }
+    Ok(report)
+}
+
 fn run_doctor(p: &EnginePaths) -> Result<DoctorReport, String> {
     let mut runner = exec::SystemRunner;
     Ok(cli::doctor::doctor_report(p, &mut runner))
@@ -242,6 +264,16 @@ pub fn perform_at(p: &EnginePaths, effect: Effect) -> Message {
             desktop::send_desktop_notification(&mut runner, &notif);
             Message::Noop
         }
+        Effect::AnalyzeScreenshot {
+            appid,
+            ceiling_deg,
+            current_depth,
+        } => Message::Xray(xray_page::XrayMsg::Analyzed(analyze_screenshot(
+            p,
+            appid,
+            ceiling_deg,
+            current_depth,
+        ))),
         Effect::Copy(_) => Message::Noop,
     }
 }
@@ -267,6 +299,7 @@ fn error_message(effect: &Effect, text: String) -> Message {
         Effect::LoadHostPrefs => Message::HostPrefsLoaded(Err(text)),
         Effect::LoadLogs => Message::Logs(logs_page::Msg::Failed(text)),
         Effect::ExportDiagnostics(_) => Message::Logs(logs_page::Msg::ExportDone(Err(text))),
+        Effect::AnalyzeScreenshot { .. } => Message::Xray(xray_page::XrayMsg::Analyzed(Err(text))),
         Effect::ApplyHostCommand(_) | Effect::Notify(_) | Effect::Copy(_) => Message::Noop,
     }
 }

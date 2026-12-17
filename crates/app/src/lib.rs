@@ -31,13 +31,16 @@ pub mod view_games;
 pub mod view_glasses_page;
 pub mod view_logs;
 pub mod view_setup;
+pub mod view_xray;
+pub mod xray_page;
 
 use flat3d_inject::api::GlassesState;
 use flat3d_inject::face::desktop::{self, DesktopNotification, TrayStatus};
+use flat3d_inject::face::xray;
 use flat3d_inject::glasses::GlassesReport;
-use flat3d_inject::presets::PresetStore;
+use flat3d_inject::presets::{PresetStore, StereoPreset};
 use flat3d_inject::xreal_host::{probe_host_state, XrealHostCommand};
-use iced::widget::{button, column, container, row, text, toggler, Space};
+use iced::widget::{button, column, container, row, scrollable, text, toggler, Space};
 use iced::{Alignment, Element, Length};
 
 const SIDEBAR_WIDTH: f32 = 228.0;
@@ -110,6 +113,8 @@ pub struct App {
     pub focus: gamepad::FocusState,
     /// Sub-state for [`Tab::Glasses`].
     pub glasses_page: glasses_page::GlassesPageState,
+    /// Sub-state for the Stereo Comfort X-Ray card on [`Tab::Glasses`].
+    pub xray: xray_page::XrayState,
     /// Sub-state for [`Tab::Games`].
     pub games: games_page::GamesState,
     /// Sub-state for [`Tab::Setup`].
@@ -132,6 +137,7 @@ impl Default for App {
             notifications_enabled: true,
             focus: gamepad::FocusState::default(),
             glasses_page: glasses_page::GlassesPageState::default(),
+            xray: xray_page::XrayState::default(),
             games: games_page::GamesState::default(),
             setup: setup_page::SetupState::default(),
             logs: logs_page::LogsState::default(),
@@ -170,6 +176,8 @@ pub enum Message {
     Nav(gamepad::NavAction),
     /// Event scoped to the Glasses tab ([`glasses_page::GlassesMessage`]).
     Glasses(glasses_page::GlassesMessage),
+    /// Event scoped to the Stereo Comfort X-Ray card ([`xray_page::XrayMsg`]).
+    Xray(xray_page::XrayMsg),
     /// Event scoped to the Games tab ([`games_page::Msg`]).
     Games(games_page::Msg),
     /// Event scoped to the Setup tab ([`setup_page::Msg`]).
@@ -237,6 +245,15 @@ pub enum Effect {
     ExportDiagnostics(String),
     /// Send a best-effort desktop notification via `flat3d_inject`.
     Notify(DesktopNotification),
+    /// Analyze the latest Steam Full-SBS screenshot for stereo comfort and safe max depth.
+    AnalyzeScreenshot {
+        /// Optional Steam application ID to scope screenshot discovery.
+        appid: Option<u32>,
+        /// Far-plane divergence comfort ceiling in degrees.
+        ceiling_deg: f32,
+        /// Optional `(current, min, max)` M41 depth tuple for Auto-Depth recommendation.
+        current_depth: Option<(u32, u32, u32)>,
+    },
 }
 
 fn select_tab_effects(app: &mut App, tab: Tab) -> Vec<Effect> {
@@ -422,31 +439,91 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
                 glasses_page::GlassesEffect::ApplyHostCommand(cmd) => E::ApplyHostCommand(cmd),
             })
             .collect(),
+        Message::Xray(message) => match xray_page::update(&mut app.xray, message) {
+            Some(xray_page::XrayAction::AnalyzeLatest { appid, ceiling_deg }) => {
+                let current_depth = appid.and_then(|id| {
+                    app.games
+                        .rows
+                        .iter()
+                        .find(|r| r.appid == id)
+                        .map(|r| (r.depth, r.depth_min, r.depth_max))
+                });
+                vec![E::AnalyzeScreenshot {
+                    appid,
+                    ceiling_deg,
+                    current_depth,
+                }]
+            }
+            Some(xray_page::XrayAction::ApplyDepth { appid, depth }) => {
+                if let Some(row) = app.games.rows.iter_mut().find(|r| r.appid == appid) {
+                    row.depth = depth;
+                }
+                vec![E::SetLiveControl {
+                    appid,
+                    depth: Some(depth),
+                    stereo_3d: None,
+                    sbs: None,
+                }]
+            }
+            Some(xray_page::XrayAction::SaveSafePreset { appid, depth }) => {
+                let (ratio, stereo_3d, sbs) = if let Some(row) =
+                    app.games.rows.iter().find(|r| r.appid == appid)
+                {
+                    let span = row.depth_max.saturating_sub(row.depth_min);
+                    let r = if span == 0 {
+                        0.0
+                    } else {
+                        (depth.saturating_sub(row.depth_min) as f32 / span as f32).clamp(0.0, 1.0)
+                    };
+                    (r, row.stereo_3d, row.sbs)
+                } else {
+                    ((depth as f32 / 100.0).clamp(0.0, 1.0), true, true)
+                };
+                let preset = StereoPreset {
+                    name: xray::PRESET_NAME_AUTO.into(),
+                    depth: ratio,
+                    stereo_3d,
+                    sbs,
+                };
+                let key = desktop::steam_preset_key(appid);
+                app.games.presets.upsert(&key, preset);
+                vec![E::SavePresets(app.games.presets.clone())]
+            }
+            None => vec![],
+        },
         Message::Games(message) => {
             let needs_clamp = matches!(
                 message,
                 games_page::Msg::Rows(Ok(_)) | games_page::Msg::Filter(_)
             );
-            let out = games_page::update(&mut app.games, message)
-                .map(|a| match a {
-                    games_page::Action::LoadRows { filter } => E::LoadRows { filter },
-                    games_page::Action::SetSwitch { appid, on } => E::SetSwitch { appid, on },
-                    games_page::Action::SetLiveControl {
-                        appid,
-                        depth,
-                        stereo_3d,
-                        sbs,
-                    } => E::SetLiveControl {
-                        appid,
-                        depth,
-                        stereo_3d,
-                        sbs,
-                    },
-                    games_page::Action::Undo(id) => E::Undo(id),
-                    games_page::Action::SavePresets(store) => E::SavePresets(store),
-                })
-                .into_iter()
-                .collect();
+            let out = match games_page::update(&mut app.games, message) {
+                Some(games_page::Action::LoadRows { filter }) => vec![E::LoadRows { filter }],
+                Some(games_page::Action::SetSwitch { appid, on }) => {
+                    vec![E::SetSwitch { appid, on }]
+                }
+                Some(games_page::Action::SetLiveControl {
+                    appid,
+                    depth,
+                    stereo_3d,
+                    sbs,
+                }) => vec![E::SetLiveControl {
+                    appid,
+                    depth,
+                    stereo_3d,
+                    sbs,
+                }],
+                Some(games_page::Action::Undo(id)) => vec![E::Undo(id)],
+                Some(games_page::Action::SavePresets(store)) => vec![E::SavePresets(store)],
+                Some(games_page::Action::AnalyzeGame(appid)) => {
+                    let mut effects = select_tab_effects(app, Tab::Glasses);
+                    effects.extend(update(
+                        app,
+                        Message::Xray(xray_page::XrayMsg::AnalyzePressed(Some(appid))),
+                    ));
+                    effects
+                }
+                None => vec![],
+            };
             if needs_clamp {
                 app.focus.clamp(app.games.rows.len());
             }
@@ -467,12 +544,16 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
                         .into_iter()
                         .map(|s| desktop::format_step_line(s.done, &s.title, &s.hint))
                         .collect();
-                    let bundle = desktop::format_diagnostics_bundle(
+                    let mut bundle = desktop::format_diagnostics_bundle(
                         app.glasses,
                         &app.glasses_detail,
                         &doctor_lines,
                         &app.logs.lines,
                     );
+                    if let Some(report) = &app.xray.report {
+                        bundle.push('\n');
+                        bundle.push_str(&xray::format_diagnostics_section(report));
+                    }
                     E::ExportDiagnostics(bundle)
                 }
             })
@@ -619,18 +700,26 @@ fn view_workspace(app: &App) -> Element<'_, Message> {
         .style(theme::sidebar_style);
 
     let ready_games = app.games.rows.iter().filter(|r| r.plays_3d).count();
-    let page: Element<'_, Message> =
-        match app.active {
-            Tab::Setup => view_setup::view_with_context(&app.setup, app.glasses, ready_games)
-                .map(Message::Setup),
-            Tab::Glasses => {
-                view_glasses_page::view(&app.glasses_page, app.glasses, &app.glasses_detail)
-                    .map(Message::Glasses)
-            }
-            Tab::Games => view_games::view_with_focus(&app.games, Some(app.focus.item_index))
-                .map(Message::Games),
-            Tab::Logs => view_logs::view(&app.logs).map(Message::Logs),
-        };
+    let page: Element<'_, Message> = match app.active {
+        Tab::Setup => {
+            view_setup::view_with_context(&app.setup, app.glasses, ready_games).map(Message::Setup)
+        }
+        Tab::Glasses => scrollable(
+            column![
+                view_glasses_page::view_cards(&app.glasses_page, app.glasses, &app.glasses_detail,)
+                    .map(Message::Glasses),
+                view_xray::view(&app.xray).map(Message::Xray),
+            ]
+            .spacing(16)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .into(),
+        Tab::Games => {
+            view_games::view_with_focus(&app.games, Some(app.focus.item_index)).map(Message::Games)
+        }
+        Tab::Logs => view_logs::view(&app.logs).map(Message::Logs),
+    };
 
     let main_pane = column![view_glasses(app), page]
         .spacing(14)
