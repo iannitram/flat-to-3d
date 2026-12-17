@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::api::GlassesState;
@@ -699,6 +699,188 @@ pub struct XrealControlClient<S = TcpStream> {
     busy_pause: Duration,
 }
 
+/// Finds the most specific non-loopback, non-Tailscale interface in `/proc/net/route` matching
+/// `target` (used to bind link-local `169.254.2.1` sockets directly to the glasses USB NIC).
+pub fn find_link_local_iface(route_table: &str, target: Ipv4Addr) -> Option<String> {
+    let target_le = u32::from_le_bytes(target.octets());
+    let mut best: Option<(u32, String)> = None;
+    for line in route_table.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(iface) = cols.next() else {
+            continue;
+        };
+        if iface == "lo" || iface.starts_with("tailscale") {
+            continue;
+        }
+        let Some(dest_hex) = cols.next() else {
+            continue;
+        };
+        // Skip Gateway, Flags, RefCnt, Use, Metric (cols 2..=6) to reach Mask (col 7).
+        let Some(mask_hex) = cols.nth(5) else {
+            continue;
+        };
+        let (Ok(dest), Ok(mask)) = (
+            u32::from_str_radix(dest_hex, 16),
+            u32::from_str_radix(mask_hex, 16),
+        ) else {
+            continue;
+        };
+        if mask == 0 {
+            continue;
+        }
+        if (target_le & mask) == (dest & mask) {
+            let bits = mask.count_ones();
+            if best.as_ref().is_none_or(|(b, _)| bits > *b) {
+                best = Some((bits, iface.to_string()));
+            }
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+#[cfg(target_os = "linux")]
+fn connect_bound_to_device(
+    v4: SocketAddrV4,
+    iface: &str,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    use std::os::fd::FromRawFd;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+    const SOCK_NONBLOCK: i32 = 0o4000;
+    const SOCK_CLOEXEC: i32 = 0o2000000;
+    const SOL_SOCKET: i32 = 1;
+    const SO_ERROR: i32 = 4;
+    const SO_BINDTODEVICE: i32 = 25;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const O_NONBLOCK: i32 = 0o4000;
+    const POLLOUT: i16 = 0x0004;
+    const EINPROGRESS: i32 = 115;
+
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32;
+        fn getsockopt(fd: i32, level: i32, optname: i32, optval: *mut u8, optlen: *mut u32) -> i32;
+        fn connect(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> i32;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    let Ok(if_bytes) = std::ffi::CString::new(iface) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid interface name",
+        ));
+    };
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let close_guard = |raw_fd: i32| {
+        let _ = unsafe { close(raw_fd) };
+    };
+
+    let bytes = if_bytes.as_bytes_with_nul();
+    if unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_BINDTODEVICE,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    } < 0
+    {
+        let err = std::io::Error::last_os_error();
+        close_guard(fd);
+        return Err(err);
+    }
+
+    let sa = SockAddrIn {
+        sin_family: AF_INET as u16,
+        sin_port: v4.port().to_be(),
+        sin_addr: u32::from_ne_bytes(v4.ip().octets()),
+        sin_zero: [0; 8],
+    };
+    let rc = unsafe {
+        connect(
+            fd,
+            &sa as *const SockAddrIn,
+            std::mem::size_of::<SockAddrIn>() as u32,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(EINPROGRESS) {
+            close_guard(fd);
+            return Err(err);
+        }
+        let mut pfd = PollFd {
+            fd,
+            events: POLLOUT,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let prc = unsafe { poll(&mut pfd as *mut PollFd, 1, ms) };
+        if prc == 0 {
+            close_guard(fd);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ));
+        }
+        if prc < 0 {
+            let perr = std::io::Error::last_os_error();
+            close_guard(fd);
+            return Err(perr);
+        }
+        let mut so_err: i32 = 0;
+        let mut optlen = std::mem::size_of::<i32>() as u32;
+        if unsafe {
+            getsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_ERROR,
+                (&mut so_err as *mut i32).cast::<u8>(),
+                &mut optlen,
+            )
+        } < 0
+        {
+            let gerr = std::io::Error::last_os_error();
+            close_guard(fd);
+            return Err(gerr);
+        }
+        if so_err != 0 {
+            close_guard(fd);
+            return Err(std::io::Error::from_raw_os_error(so_err));
+        }
+    }
+
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    if flags >= 0 {
+        let _ = unsafe { fcntl(fd, F_SETFL, flags & !O_NONBLOCK) };
+    }
+    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+}
+
 impl XrealControlClient<TcpStream> {
     /// Connects to the Xreal One Pro control channel at `addr` with a short connect/read/write
     /// `timeout`.
@@ -706,6 +888,28 @@ impl XrealControlClient<TcpStream> {
         let sock_addr: SocketAddr = addr
             .parse()
             .map_err(|e| XrealControlError::InvalidAddress(format!("'{addr}': {e}")))?;
+        #[cfg(target_os = "linux")]
+        let stream = if let SocketAddr::V4(v4) = sock_addr {
+            if v4.ip().is_link_local() {
+                let iface = std::fs::read_to_string("/proc/net/route")
+                    .ok()
+                    .and_then(|table| find_link_local_iface(&table, *v4.ip()));
+                if let Some(iface) = iface {
+                    connect_bound_to_device(v4, &iface, timeout)
+                        .map_err(|e| XrealControlError::Io(format!("connect {addr}: {e}")))?
+                } else {
+                    TcpStream::connect_timeout(&sock_addr, timeout)
+                        .map_err(|e| XrealControlError::Io(format!("connect {addr}: {e}")))?
+                }
+            } else {
+                TcpStream::connect_timeout(&sock_addr, timeout)
+                    .map_err(|e| XrealControlError::Io(format!("connect {addr}: {e}")))?
+            }
+        } else {
+            TcpStream::connect_timeout(&sock_addr, timeout)
+                .map_err(|e| XrealControlError::Io(format!("connect {addr}: {e}")))?
+        };
+        #[cfg(not(target_os = "linux"))]
         let stream = TcpStream::connect_timeout(&sock_addr, timeout)
             .map_err(|e| XrealControlError::Io(format!("connect {addr}: {e}")))?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -1621,5 +1825,25 @@ mod tests {
         assert_eq!(load_host_prefs(&dir).unwrap(), updated);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_link_local_iface_picks_most_specific_non_tailscale_iface() {
+        let route_table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wlan0\t00000000\t010010AC\t0003\t0\t0\t600\t00000000\t0\t0\t0
+tailscale0\t0002FEA9\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+enp198s0f3u1i1\t0000FEA9\t0102FEA9\t0003\t0\t0\t101\t0000FFFF\t0\t0\t0
+enp198s0f3u1i1\t0002FEA9\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0
+enp198s0f3u1i3\t0001FEA9\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            find_link_local_iface(route_table, Ipv4Addr::new(169, 254, 2, 1)).as_deref(),
+            Some("enp198s0f3u1i1")
+        );
+        assert_eq!(
+            find_link_local_iface(route_table, Ipv4Addr::new(192, 168, 1, 1)),
+            None
+        );
     }
 }
