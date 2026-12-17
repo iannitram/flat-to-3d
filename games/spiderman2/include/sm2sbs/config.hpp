@@ -48,7 +48,10 @@ struct Config {
     bool eye_map_look{true};  // #488: eyes take the world map's look (view+0x1e30) while it is open
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
-    bool rest_main_view{true};
+    // Resting the primary view (primary + 0x13f8 = 0) skips its display pipeline,
+    // leaving the Coherent UI overlay target empty and rendering menus right-eye only.
+    // Opt in via `rest_main_view = true` in sm2vr-sbs.ini if desired.
+    bool rest_main_view{false};
     bool rest_main_view_marks{true};
 
     float ipd_metres() const noexcept {
