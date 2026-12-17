@@ -12,7 +12,9 @@ use flat3d_inject::recipes::StoreKey;
 use flat3d_inject::rows::GameRow;
 use flat3d_inject::stereo_xray::{self, ComfortVerdict, XrayReport};
 use flat3d_inject::xreal_host::{
-    check_firmware, load_host_prefs, save_host_prefs, FirmwareInfo, XrealHostCommand,
+    apply_brightness_live, apply_keep_awake_live, brightness_level_to_percent, check_firmware,
+    control_addr_for_paths, load_host_prefs, save_host_prefs, FirmwareInfo, XrealControlClient,
+    XrealHostCommand, XrealHostPrefs, DEFAULT_CONTROL_TIMEOUT,
 };
 use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, steam, switches, sys, undo};
 use std::future::Future;
@@ -185,15 +187,39 @@ fn set_live_control(
         .map_err(|e| error_text(&e))
 }
 
+fn load_host(p: &EnginePaths) -> Result<XrealHostPrefs, String> {
+    let mut prefs = load_host_prefs(&p.config).map_err(|e| error_text(&e))?;
+    let addr = control_addr_for_paths(p);
+    if let Ok(mut client) = XrealControlClient::connect(&addr, DEFAULT_CONTROL_TIMEOUT) {
+        if let Ok(level) = client.get_brightness() {
+            prefs.brightness = brightness_level_to_percent(level);
+        }
+    }
+    Ok(prefs)
+}
+
 fn apply_and_save_host_command(p: &EnginePaths, cmd: XrealHostCommand) -> Message {
     let mut prefs = load_host_prefs(&p.config).unwrap_or_default();
+    let addr = control_addr_for_paths(p);
     match cmd {
         XrealHostCommand::SetKeepAwake(on) => {
             prefs.keep_awake = on;
+            if let Ok((saved_wear, saved_sleep)) = apply_keep_awake_live(
+                &addr,
+                DEFAULT_CONTROL_TIMEOUT,
+                on,
+                prefs.saved_wear_detection,
+                prefs.saved_sleep_level,
+            ) {
+                prefs.saved_wear_detection = saved_wear;
+                prefs.saved_sleep_level = saved_sleep;
+            }
             let _ = save_host_prefs(&p.config, &prefs);
         }
         XrealHostCommand::SetBrightness(level) => {
-            prefs.brightness = level.min(100);
+            let clamped = level.min(100);
+            prefs.brightness = clamped;
+            let _ = apply_brightness_live(&addr, DEFAULT_CONTROL_TIMEOUT, clamped);
             let _ = save_host_prefs(&p.config, &prefs);
         }
         XrealHostCommand::RequestMode(_) => {}
@@ -253,9 +279,7 @@ pub fn perform_at(p: &EnginePaths, effect: Effect) -> Message {
         Effect::RunSetup(setup_page::SetupKind::Doctor) => {
             Message::Setup(setup_page::Msg::Done(run_doctor(p)))
         }
-        Effect::LoadHostPrefs => {
-            Message::HostPrefsLoaded(load_host_prefs(&p.config).map_err(|e| error_text(&e)))
-        }
+        Effect::LoadHostPrefs => Message::HostPrefsLoaded(load_host(p)),
         Effect::ApplyHostCommand(cmd) => apply_and_save_host_command(p, cmd),
         Effect::LoadLogs => Message::Logs(logs_page::Msg::Lines(read_logs(p, DEFAULT_LOG_LINES))),
         Effect::ExportDiagnostics(content) => Message::Logs(logs_page::Msg::ExportDone(

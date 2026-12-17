@@ -5,9 +5,10 @@
 //! hardware controls that require the glasses' physical buttons unless USB host control is active.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::api::GlassesState;
 use crate::exec::CommandRunner;
@@ -17,16 +18,158 @@ use crate::paths::EnginePaths;
 pub const DEFAULT_BRIGHTNESS: u8 = 80;
 /// Default Xreal One Pro USB-network control channel endpoint.
 pub const DEFAULT_CONTROL_ADDR: &str = "169.254.2.1:52999";
+/// Short TCP connect/read/write timeout used for interactive host control commands.
+pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_millis(800);
 /// Official Xreal web OTA firmware updater URL.
 pub const XREAL_OTA_URL: &str = "https://www.xreal.com/ota";
 /// Fallback latest Xreal One Pro firmware version when offline or unconfigured.
 pub const FALLBACK_LATEST_FIRMWARE: &str = "1.9.2";
 
-const OP_GET_VERSION: u16 = 0x271D;
+/// Status code returned by Xreal One / One Pro display setters while a display change settles.
+pub const BUSY_STATUS: u64 = 5001;
+/// Maximum retry window when the glasses answer [`BUSY_STATUS`].
+pub const BUSY_DEADLINE: Duration = Duration::from_secs(8);
+/// Pause between retries when the glasses answer [`BUSY_STATUS`].
+pub const BUSY_PAUSE: Duration = Duration::from_millis(250);
+/// Highest hardware brightness step accepted by `SET_BRIGHTNESS` (`0..=9`).
+pub const MAX_BRIGHTNESS_LEVEL: u8 = 9;
+/// Default wear-detection state restored when turning keep-awake off without a saved snapshot.
+pub const DEFAULT_WEAR_DETECTION: bool = true;
+/// Default sleep timer level restored when turning keep-awake off without a saved snapshot.
+pub const DEFAULT_SLEEP_LEVEL: u32 = 2;
+/// Fallback highest sleep timer level used when `GET_SLEEP_LEVEL_COUNT` is unavailable.
+pub const FALLBACK_KEEP_AWAKE_SLEEP_LEVEL: u32 = 5;
+
 const REQUEST_BIT: u32 = 0x8000_0000;
 const GET_BODY: [u8; 2] = [0x18, 0x00];
+const ACTION_BODY: [u8; 2] = [0x1A, 0x00];
 const MAX_FRAME_LEN: usize = 65_536;
 const MAX_SKIPPED_FRAMES: usize = 32;
+
+/// Allow-listed Xreal One / One Pro TCP control opcodes matching `third_party/xreal/xreal_one_protocol.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum XrealOp {
+    GetWearDetection = 0x2718,
+    SetWearDetection = 0x2719,
+    GetBrightness = 0x271B,
+    SetBrightness = 0x271C,
+    GetVersion = 0x271D,
+    GetDimmer = 0x2726,
+    SetDimmer = 0x2727,
+    GetSleepLevelCount = 0x2805,
+    GetSleepLevel = 0x2806,
+    SetSleepLevel = 0x2807,
+    GetUltrawide = 0x2825,
+    SetUltrawide = 0x2826,
+    Recenter = 0x2827,
+    SetSpatialMode = 0x282C,
+    GetSpatialMode = 0x28B5,
+}
+
+impl XrealOp {
+    /// Wire message identifier (`u16` big-endian).
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    /// Protocol operation name used in diagnostics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GetWearDetection => "GET_WEAR_DETECTION",
+            Self::SetWearDetection => "SET_WEAR_DETECTION",
+            Self::GetBrightness => "GET_BRIGHTNESS",
+            Self::SetBrightness => "SET_BRIGHTNESS",
+            Self::GetVersion => "GET_VERSION",
+            Self::GetDimmer => "GET_DIMMER",
+            Self::SetDimmer => "SET_DIMMER",
+            Self::GetSleepLevelCount => "GET_SLEEP_LEVEL_COUNT",
+            Self::GetSleepLevel => "GET_SLEEP_LEVEL",
+            Self::SetSleepLevel => "SET_SLEEP_LEVEL",
+            Self::GetUltrawide => "GET_ULTRAWIDE",
+            Self::SetUltrawide => "SET_ULTRAWIDE",
+            Self::Recenter => "RECENTER",
+            Self::SetSpatialMode => "SET_SPATIAL_MODE",
+            Self::GetSpatialMode => "GET_SPATIAL_MODE",
+        }
+    }
+}
+
+/// Electrochromic dimmer levels supported by `GET_DIMMER` / `SET_DIMMER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum XrealDimmer {
+    Clear = 0,
+    Shade = 1,
+    Theatre = 2,
+}
+
+impl TryFrom<u64> for XrealDimmer {
+    type Error = XrealControlError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Clear),
+            1 => Ok(Self::Shade),
+            2 => Ok(Self::Theatre),
+            other => Err(XrealControlError::Protocol(format!(
+                "unknown dimmer level {other}"
+            ))),
+        }
+    }
+}
+
+/// Spatial screen modes supported by `GET_SPATIAL_MODE` / `SET_SPATIAL_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum XrealSpatialMode {
+    Anchor = 0,
+    Follow = 1,
+    SideView = 2,
+}
+
+impl TryFrom<u64> for XrealSpatialMode {
+    type Error = XrealControlError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Anchor),
+            1 => Ok(Self::Follow),
+            2 => Ok(Self::SideView),
+            other => Err(XrealControlError::Protocol(format!(
+                "unknown spatial mode {other}"
+            ))),
+        }
+    }
+}
+
+/// Error returned by the pure-Rust Xreal One Pro TCP control channel client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XrealControlError {
+    InvalidAddress(String),
+    Io(String),
+    Protocol(String),
+    Rejected { op: XrealOp, status: u64 },
+    Timeout(String),
+    InvalidArgument(String),
+}
+
+impl fmt::Display for XrealControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAddress(msg) => write!(f, "invalid control address: {msg}"),
+            Self::Io(msg) => write!(f, "control channel io: {msg}"),
+            Self::Protocol(msg) => write!(f, "control protocol error: {msg}"),
+            Self::Rejected { op, status } => {
+                write!(f, "glasses rejected {}: status {status}", op.name())
+            }
+            Self::Timeout(msg) => write!(f, "control channel timeout: {msg}"),
+            Self::InvalidArgument(msg) => write!(f, "invalid control argument: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for XrealControlError {}
 
 /// Current display mode reported for connected Xreal One Pro glasses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -168,6 +311,13 @@ pub const XREAL_HOST_FILE: &str = "xreal-host.json";
 pub struct XrealHostPrefs {
     pub keep_awake: bool,
     pub brightness: u8,
+    /// Pre-keep-awake wear-detection state captured from the glasses so disabling keep-awake
+    /// restores the user's original setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_wear_detection: Option<bool>,
+    /// Pre-keep-awake sleep timer level captured from the glasses for restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_sleep_level: Option<u32>,
 }
 
 impl Default for XrealHostPrefs {
@@ -175,6 +325,8 @@ impl Default for XrealHostPrefs {
         Self {
             keep_awake: false,
             brightness: DEFAULT_BRIGHTNESS,
+            saved_wear_detection: None,
+            saved_sleep_level: None,
         }
     }
 }
@@ -271,10 +423,8 @@ pub fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32, Option<u64>)> {
 /// Compares `installed` against `latest`, returning [`FirmwareStatus::UpdateAvailable`] when
 /// `installed` is behind `latest`.
 pub fn compare_firmware_versions(installed: &str, latest: &str) -> FirmwareStatus {
-    let (Some(inst), Some(lat)) = (
-        parse_version_tuple(installed),
-        parse_version_tuple(latest),
-    ) else {
+    let (Some(inst), Some(lat)) = (parse_version_tuple(installed), parse_version_tuple(latest))
+    else {
         return FirmwareStatus::Unknown;
     };
     let inst_sem = (inst.0, inst.1, inst.2);
@@ -291,15 +441,81 @@ pub fn compare_firmware_versions(installed: &str, latest: &str) -> FirmwareStatu
     }
 }
 
-/// Encodes one `GET_VERSION` (`0x271D`) request frame for the Xreal One control channel.
-pub fn encode_get_version_frame(txid: u32) -> [u8; 12] {
+/// Maps a UI brightness percentage (`0..=100`) to the Xreal hardware step (`0..=9`).
+pub fn percent_to_brightness_level(percent: u8) -> u8 {
+    ((u16::from(percent.min(100)) * u16::from(MAX_BRIGHTNESS_LEVEL) + 50) / 100) as u8
+}
+
+/// Maps an Xreal hardware brightness step (`0..=9`) to a UI brightness percentage (`0..=100`).
+pub fn brightness_level_to_percent(level: u8) -> u8 {
+    ((u16::from(level.min(MAX_BRIGHTNESS_LEVEL)) * 100 + 4) / u16::from(MAX_BRIGHTNESS_LEVEL)) as u8
+}
+
+/// Encodes an unsigned protobuf varint.
+pub fn encode_varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while value >= 0x80 {
+        out.push(((value & 0x7F) as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+/// Encodes a protobuf integer setter payload (`1a <len> 08 <varint>`), matching
+/// `xreal_one_protocol.set_int_body`.
+pub fn encode_set_int_body(value: u64) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(11);
+    inner.push(0x08);
+    inner.extend_from_slice(&encode_varint(value));
+    let mut out = Vec::with_capacity(2 + inner.len());
+    out.push(0x1A);
+    out.extend_from_slice(&encode_varint(inner.len() as u64));
+    out.extend_from_slice(&inner);
+    out
+}
+
+/// Encodes a complete Xreal One control frame (`msg_id`, `len`, `txid | REQUEST_BIT`, `body`).
+pub fn encode_frame(op: XrealOp, txid: u32, body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + body.len());
+    let len_after_header = (4 + body.len()) as u32;
+    frame.extend_from_slice(&op.code().to_be_bytes());
+    frame.extend_from_slice(&len_after_header.to_be_bytes());
+    frame.extend_from_slice(&(txid | REQUEST_BIT).to_be_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Encodes a `GET_*` request frame (`GET_BODY = [0x18, 0x00]`).
+pub fn encode_get_frame(op: XrealOp, txid: u32) -> [u8; 12] {
     let mut frame = [0u8; 12];
     let len_after_header = (4 + GET_BODY.len()) as u32;
-    frame[0..2].copy_from_slice(&OP_GET_VERSION.to_be_bytes());
+    frame[0..2].copy_from_slice(&op.code().to_be_bytes());
     frame[2..6].copy_from_slice(&len_after_header.to_be_bytes());
     frame[6..10].copy_from_slice(&(txid | REQUEST_BIT).to_be_bytes());
     frame[10..12].copy_from_slice(&GET_BODY);
     frame
+}
+
+/// Encodes a `SET_*` integer request frame (`1a <len> 08 <varint>`).
+pub fn encode_set_int_frame(op: XrealOp, txid: u32, value: u64) -> Vec<u8> {
+    encode_frame(op, txid, &encode_set_int_body(value))
+}
+
+/// Encodes an action request frame (`ACTION_BODY = [0x1A, 0x00]`, e.g. `RECENTER`).
+pub fn encode_action_frame(op: XrealOp, txid: u32) -> [u8; 12] {
+    let mut frame = [0u8; 12];
+    let len_after_header = (4 + ACTION_BODY.len()) as u32;
+    frame[0..2].copy_from_slice(&op.code().to_be_bytes());
+    frame[2..6].copy_from_slice(&len_after_header.to_be_bytes());
+    frame[6..10].copy_from_slice(&(txid | REQUEST_BIT).to_be_bytes());
+    frame[10..12].copy_from_slice(&ACTION_BODY);
+    frame
+}
+
+/// Encodes one `GET_VERSION` (`0x271D`) request frame for the Xreal One control channel.
+pub fn encode_get_version_frame(txid: u32) -> [u8; 12] {
+    encode_get_frame(XrealOp::GetVersion, txid)
 }
 
 fn read_varint(buf: &[u8], idx: &mut usize) -> Result<u64, String> {
@@ -323,6 +539,13 @@ fn skip_field(buf: &[u8], idx: &mut usize, wire: u64) -> Result<(), String> {
     match wire {
         0 => {
             let _ = read_varint(buf, idx)?;
+            Ok(())
+        }
+        1 => {
+            if *idx + 8 > buf.len() {
+                return Err("truncated fixed64 field".into());
+            }
+            *idx += 8;
             Ok(())
         }
         2 => {
@@ -365,82 +588,384 @@ fn extract_field_bytes(buf: &[u8], target: u64) -> Result<Option<&[u8]>, String>
     Ok(found)
 }
 
-/// Decodes a `GET_VERSION` protobuf payload (after the 4-byte txid) into the firmware string.
-pub fn decode_version_response(payload: &[u8]) -> Result<String, String> {
-    let nested = extract_field_bytes(payload, 4)?
-        .ok_or_else(|| "missing response field 4".to_string())?;
+enum FieldValue<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn parse_response_field2(
+    op: XrealOp,
+    payload: &[u8],
+) -> Result<Option<FieldValue<'_>>, XrealControlError> {
+    let nested = extract_field_bytes(payload, 4)
+        .map_err(XrealControlError::Protocol)?
+        .ok_or_else(|| {
+            XrealControlError::Protocol(format!("{}: missing response field 4", op.name()))
+        })?;
     let mut idx = 0;
     let mut status = 0u64;
-    let mut version_bytes: Option<&[u8]> = None;
+    let mut value: Option<FieldValue<'_>> = None;
     while idx < nested.len() {
-        let key = read_varint(nested, &mut idx)?;
+        let key = read_varint(nested, &mut idx).map_err(XrealControlError::Protocol)?;
         let number = key >> 3;
         let wire = key & 7;
         match (number, wire) {
-            (1, 0) => status = read_varint(nested, &mut idx)?,
+            (1, 0) => {
+                status = read_varint(nested, &mut idx).map_err(XrealControlError::Protocol)?;
+            }
+            (2, 0) => {
+                let v = read_varint(nested, &mut idx).map_err(XrealControlError::Protocol)?;
+                value = Some(FieldValue::Varint(v));
+            }
             (2, 2) => {
-                let len = read_varint(nested, &mut idx)? as usize;
+                let len =
+                    read_varint(nested, &mut idx).map_err(XrealControlError::Protocol)? as usize;
                 if idx + len > nested.len() {
-                    return Err("truncated version string".into());
+                    return Err(XrealControlError::Protocol(format!(
+                        "{}: truncated response value",
+                        op.name()
+                    )));
                 }
-                version_bytes = Some(&nested[idx..idx + len]);
+                value = Some(FieldValue::Bytes(&nested[idx..idx + len]));
                 idx += len;
             }
-            _ => skip_field(nested, &mut idx, wire)?,
+            _ => skip_field(nested, &mut idx, wire).map_err(XrealControlError::Protocol)?,
         }
     }
     if status != 0 {
-        return Err(format!("glasses rejected GET_VERSION: status {status}"));
+        return Err(XrealControlError::Rejected { op, status });
     }
-    let raw = version_bytes.ok_or_else(|| "missing version string in response".to_string())?;
-    let version = std::str::from_utf8(raw)
-        .map_err(|e| format!("invalid utf8 firmware version: {e}"))?
-        .trim()
-        .to_string();
-    if version.is_empty() {
-        return Err("empty firmware version string".into());
+    Ok(value)
+}
+
+/// Decodes a status-only response (used by `SET_*` and `RECENTER`).
+pub fn decode_status_response(op: XrealOp, payload: &[u8]) -> Result<(), XrealControlError> {
+    let _ = parse_response_field2(op, payload)?;
+    Ok(())
+}
+
+/// Decodes an integer response (proto3 omits field 2 when its value is `0`).
+pub fn decode_int_response(op: XrealOp, payload: &[u8]) -> Result<u64, XrealControlError> {
+    match parse_response_field2(op, payload)? {
+        None => Ok(0),
+        Some(FieldValue::Varint(v)) => Ok(v),
+        Some(FieldValue::Bytes(_)) => Err(XrealControlError::Protocol(format!(
+            "{}: expected varint in field 2, got bytes",
+            op.name()
+        ))),
     }
-    Ok(version)
+}
+
+/// Decodes a UTF-8 string response (e.g. `GET_VERSION`).
+pub fn decode_string_response(op: XrealOp, payload: &[u8]) -> Result<String, XrealControlError> {
+    match parse_response_field2(op, payload)? {
+        Some(FieldValue::Bytes(raw)) => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|e| {
+                    XrealControlError::Protocol(format!("{}: invalid utf8: {e}", op.name()))
+                })?
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                return Err(XrealControlError::Protocol(format!(
+                    "{}: empty string response",
+                    op.name()
+                )));
+            }
+            Ok(text)
+        }
+        Some(FieldValue::Varint(_)) => Err(XrealControlError::Protocol(format!(
+            "{}: expected string bytes in field 2, got varint",
+            op.name()
+        ))),
+        None => Err(XrealControlError::Protocol(format!(
+            "{}: missing string in response",
+            op.name()
+        ))),
+    }
+}
+
+/// Decodes a `GET_VERSION` protobuf payload (after the 4-byte txid) into the firmware string.
+pub fn decode_version_response(payload: &[u8]) -> Result<String, String> {
+    decode_string_response(XrealOp::GetVersion, payload).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust synchronous TCP client for the Xreal One Pro USB-network control channel
+/// (`169.254.2.1:52999`).
+pub struct XrealControlClient<S = TcpStream> {
+    stream: S,
+    txid: u32,
+    busy_deadline: Duration,
+    busy_pause: Duration,
+}
+
+impl XrealControlClient<TcpStream> {
+    /// Connects to the Xreal One Pro control channel at `addr` with a short connect/read/write
+    /// `timeout`.
+    pub fn connect(addr: &str, timeout: Duration) -> Result<Self, XrealControlError> {
+        let sock_addr: SocketAddr = addr
+            .parse()
+            .map_err(|e| XrealControlError::InvalidAddress(format!("'{addr}': {e}")))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, timeout)
+            .map_err(|e| XrealControlError::Io(format!("connect {addr}: {e}")))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.set_nodelay(true);
+        Ok(Self::from_stream(stream))
+    }
+}
+
+impl<S: Read + Write> XrealControlClient<S> {
+    /// Wraps an existing `Read + Write` stream (used in tests and by [`Self::connect`]).
+    pub fn from_stream(stream: S) -> Self {
+        Self {
+            stream,
+            txid: 0,
+            busy_deadline: BUSY_DEADLINE,
+            busy_pause: BUSY_PAUSE,
+        }
+    }
+
+    /// Overrides the `BUSY` (`5001`) retry deadline and pause interval.
+    pub fn with_busy_retry(mut self, deadline: Duration, pause: Duration) -> Self {
+        self.busy_deadline = deadline;
+        self.busy_pause = pause;
+        self
+    }
+
+    fn next_txid(&mut self) -> u32 {
+        self.txid = (self.txid % 0x7FFF_FFFF) + 1;
+        self.txid
+    }
+
+    fn request_raw(&mut self, op: XrealOp, body: &[u8]) -> Result<Vec<u8>, XrealControlError> {
+        let txid = self.next_txid();
+        let frame = encode_frame(op, txid, body);
+        self.stream
+            .write_all(&frame)
+            .map_err(|e| XrealControlError::Io(format!("write {}: {e}", op.name())))?;
+
+        for _ in 0..MAX_SKIPPED_FRAMES {
+            let mut hdr = [0u8; 6];
+            self.stream
+                .read_exact(&mut hdr)
+                .map_err(|e| XrealControlError::Io(format!("read header {}: {e}", op.name())))?;
+            let msg_id = u16::from_be_bytes([hdr[0], hdr[1]]);
+            let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+            if len > MAX_FRAME_LEN {
+                return Err(XrealControlError::Protocol(format!(
+                    "{}: frame too large ({len} bytes)",
+                    op.name()
+                )));
+            }
+            let mut resp_body = vec![0u8; len];
+            self.stream
+                .read_exact(&mut resp_body)
+                .map_err(|e| XrealControlError::Io(format!("read body {}: {e}", op.name())))?;
+            if resp_body.len() >= 4 {
+                let rx_txid =
+                    u32::from_be_bytes([resp_body[0], resp_body[1], resp_body[2], resp_body[3]]);
+                if msg_id == op.code() && (rx_txid & !REQUEST_BIT) == txid {
+                    return Ok(resp_body[4..].to_vec());
+                }
+            }
+        }
+        Err(XrealControlError::Timeout(format!(
+            "timed out waiting for {} response after {MAX_SKIPPED_FRAMES} frames",
+            op.name()
+        )))
+    }
+
+    fn set_int_with_busy_retry(
+        &mut self,
+        op: XrealOp,
+        value: u64,
+    ) -> Result<(), XrealControlError> {
+        let body = encode_set_int_body(value);
+        let deadline = Instant::now() + self.busy_deadline;
+        loop {
+            let payload = self.request_raw(op, &body)?;
+            match decode_status_response(op, &payload) {
+                Ok(()) => return Ok(()),
+                Err(XrealControlError::Rejected {
+                    status: BUSY_STATUS,
+                    ..
+                }) if Instant::now() + self.busy_pause <= deadline => {
+                    std::thread::sleep(self.busy_pause);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Queries installed firmware version (`GET_VERSION`, `0x271D`).
+    pub fn get_version(&mut self) -> Result<String, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetVersion, &GET_BODY)?;
+        decode_string_response(XrealOp::GetVersion, &payload)
+    }
+
+    /// Queries hardware brightness step (`GET_BRIGHTNESS`, `0x271B`, returns `0..=9`).
+    pub fn get_brightness(&mut self) -> Result<u8, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetBrightness, &GET_BODY)?;
+        let raw = decode_int_response(XrealOp::GetBrightness, &payload)?;
+        u8::try_from(raw)
+            .map_err(|_| XrealControlError::Protocol(format!("brightness out of range: {raw}")))
+    }
+
+    /// Sets hardware brightness step (`SET_BRIGHTNESS`, `0x271C`, valid range `0..=9`).
+    pub fn set_brightness(&mut self, level: u8) -> Result<(), XrealControlError> {
+        if level > MAX_BRIGHTNESS_LEVEL {
+            return Err(XrealControlError::InvalidArgument(format!(
+                "brightness level must be 0..={MAX_BRIGHTNESS_LEVEL}, got {level}"
+            )));
+        }
+        self.set_int_with_busy_retry(XrealOp::SetBrightness, u64::from(level))
+    }
+
+    /// Queries proximity wear-detection state (`GET_WEAR_DETECTION`, `0x2718`).
+    pub fn get_wear_detection(&mut self) -> Result<bool, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetWearDetection, &GET_BODY)?;
+        Ok(decode_int_response(XrealOp::GetWearDetection, &payload)? != 0)
+    }
+
+    /// Enables or disables proximity wear-detection (`SET_WEAR_DETECTION`, `0x2719`).
+    pub fn set_wear_detection(&mut self, on: bool) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetWearDetection, u64::from(on))
+    }
+
+    /// Queries the number of supported sleep timer levels (`GET_SLEEP_LEVEL_COUNT`, `0x2805`).
+    pub fn get_sleep_level_count(&mut self) -> Result<u32, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetSleepLevelCount, &GET_BODY)?;
+        let raw = decode_int_response(XrealOp::GetSleepLevelCount, &payload)?;
+        u32::try_from(raw).map_err(|_| {
+            XrealControlError::Protocol(format!("sleep level count out of range: {raw}"))
+        })
+    }
+
+    /// Queries the current sleep timer level (`GET_SLEEP_LEVEL`, `0x2806`).
+    pub fn get_sleep_level(&mut self) -> Result<u32, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetSleepLevel, &GET_BODY)?;
+        let raw = decode_int_response(XrealOp::GetSleepLevel, &payload)?;
+        u32::try_from(raw)
+            .map_err(|_| XrealControlError::Protocol(format!("sleep level out of range: {raw}")))
+    }
+
+    /// Sets the sleep timer level (`SET_SLEEP_LEVEL`, `0x2807`).
+    pub fn set_sleep_level(&mut self, level: u32) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetSleepLevel, u64::from(level))
+    }
+
+    /// Queries the electrochromic dimmer level (`GET_DIMMER`, `0x2726`).
+    pub fn get_dimmer(&mut self) -> Result<XrealDimmer, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetDimmer, &GET_BODY)?;
+        XrealDimmer::try_from(decode_int_response(XrealOp::GetDimmer, &payload)?)
+    }
+
+    /// Sets the electrochromic dimmer level (`SET_DIMMER`, `0x2727`).
+    pub fn set_dimmer(&mut self, dimmer: XrealDimmer) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetDimmer, dimmer as u64)
+    }
+
+    /// Queries the spatial screen mode (`GET_SPATIAL_MODE`, `0x28B5`).
+    pub fn get_spatial_mode(&mut self) -> Result<XrealSpatialMode, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetSpatialMode, &GET_BODY)?;
+        XrealSpatialMode::try_from(decode_int_response(XrealOp::GetSpatialMode, &payload)?)
+    }
+
+    /// Sets the spatial screen mode (`SET_SPATIAL_MODE`, `0x282C`), retrying on `BUSY` (`5001`).
+    pub fn set_spatial_mode(&mut self, mode: XrealSpatialMode) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetSpatialMode, mode as u64)
+    }
+
+    /// Queries whether UltraWide mode is enabled (`GET_ULTRAWIDE`, `0x2825`).
+    pub fn get_ultrawide(&mut self) -> Result<bool, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetUltrawide, &GET_BODY)?;
+        Ok(decode_int_response(XrealOp::GetUltrawide, &payload)? != 0)
+    }
+
+    /// Enables or disables UltraWide mode (`SET_ULTRAWIDE`, `0x2826`), retrying on `BUSY` (`5001`).
+    pub fn set_ultrawide(&mut self, on: bool) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetUltrawide, u64::from(on))
+    }
+
+    /// Recenters the virtual screen (`RECENTER`, `0x2827`).
+    pub fn recenter(&mut self) -> Result<(), XrealControlError> {
+        let payload = self.request_raw(XrealOp::Recenter, &ACTION_BODY)?;
+        decode_status_response(XrealOp::Recenter, &payload)
+    }
 }
 
 /// Queries the connected Xreal One Pro glasses at `addr` (e.g. `169.254.2.1:52999`) for their
 /// installed firmware version.
 pub fn query_installed_firmware(addr: &str, timeout: Duration) -> Result<String, String> {
-    let sock_addr: SocketAddr = addr
-        .parse()
-        .map_err(|e| format!("invalid control address '{addr}': {e}"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&sock_addr, timeout).map_err(|e| format!("connect: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut client = XrealControlClient::connect(addr, timeout).map_err(|e| e.to_string())?;
+    client.get_version().map_err(|e| e.to_string())
+}
 
-    let txid = 1u32;
-    stream
-        .write_all(&encode_get_version_frame(txid))
-        .map_err(|e| format!("write: {e}"))?;
+/// Resolves the Xreal One Pro TCP control endpoint from `xreal-one-pro.display`, falling back to
+/// [`DEFAULT_CONTROL_ADDR`].
+pub fn control_addr_for_paths(p: &EnginePaths) -> String {
+    read_xreal_display_text(p)
+        .as_deref()
+        .and_then(|txt| display_kv_value(txt, "control-endpoint"))
+        .unwrap_or(DEFAULT_CONTROL_ADDR)
+        .to_string()
+}
 
-    for _ in 0..MAX_SKIPPED_FRAMES {
-        let mut hdr = [0u8; 6];
-        stream
-            .read_exact(&mut hdr)
-            .map_err(|e| format!("read header: {e}"))?;
-        let msg_id = u16::from_be_bytes([hdr[0], hdr[1]]);
-        let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
-        if len > MAX_FRAME_LEN {
-            return Err(format!("frame too large: {len} bytes"));
-        }
-        let mut body = vec![0u8; len];
-        stream
-            .read_exact(&mut body)
-            .map_err(|e| format!("read body: {e}"))?;
-        if body.len() >= 4 {
-            let rx_txid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-            if msg_id == OP_GET_VERSION && (rx_txid & !REQUEST_BIT) == txid {
-                return decode_version_response(&body[4..]);
-            }
-        }
+/// Applies keep-awake live to the glasses at `addr`.
+///
+/// When `on` is `true`, captures the current wear-detection and sleep-level settings (unless
+/// already saved), disables wear detection, and raises the sleep level to `count - 1` (or
+/// [`FALLBACK_KEEP_AWAKE_SLEEP_LEVEL`]). When `on` is `false`, restores the saved (or default)
+/// wear-detection and sleep-level values.
+pub fn apply_keep_awake_live(
+    addr: &str,
+    timeout: Duration,
+    on: bool,
+    saved_wear: Option<bool>,
+    saved_sleep: Option<u32>,
+) -> Result<(Option<bool>, Option<u32>), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    if on {
+        let prev_wear = match saved_wear {
+            Some(v) => v,
+            None => client
+                .get_wear_detection()
+                .unwrap_or(DEFAULT_WEAR_DETECTION),
+        };
+        let prev_sleep = match saved_sleep {
+            Some(v) => v,
+            None => client.get_sleep_level().unwrap_or(DEFAULT_SLEEP_LEVEL),
+        };
+        let target_sleep = client
+            .get_sleep_level_count()
+            .ok()
+            .filter(|&count| count > 0)
+            .map(|count| count - 1)
+            .unwrap_or(FALLBACK_KEEP_AWAKE_SLEEP_LEVEL);
+        client.set_wear_detection(false)?;
+        client.set_sleep_level(target_sleep)?;
+        Ok((Some(prev_wear), Some(prev_sleep)))
+    } else {
+        let restore_wear = saved_wear.unwrap_or(DEFAULT_WEAR_DETECTION);
+        let restore_sleep = saved_sleep.unwrap_or(DEFAULT_SLEEP_LEVEL);
+        client.set_wear_detection(restore_wear)?;
+        client.set_sleep_level(restore_sleep)?;
+        Ok((None, None))
     }
-    Err("timed out waiting for GET_VERSION response".into())
+}
+
+/// Applies a UI brightness percentage (`0..=100`) live to the glasses at `addr`, returning the
+/// hardware brightness step (`0..=9`) that was written.
+pub fn apply_brightness_live(
+    addr: &str,
+    timeout: Duration,
+    percent: u8,
+) -> Result<u8, XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    let level = percent_to_brightness_level(percent);
+    client.set_brightness(level)?;
+    Ok(level)
 }
 
 fn display_kv_value<'a>(text: &'a str, target_key: &str) -> Option<&'a str> {
@@ -736,5 +1261,365 @@ mod tests {
         assert_eq!(ver_off.as_deref(), Some("1.9.2"));
         assert_eq!(url_off, "https://www.xreal.com/ota");
         assert!(!online_off);
+    }
+
+    fn build_response_frame(op: XrealOp, txid: u32, status: u64, int_val: Option<u64>) -> Vec<u8> {
+        let mut nested = Vec::new();
+        if status != 0 {
+            nested.push(0x08);
+            nested.extend_from_slice(&encode_varint(status));
+        }
+        if let Some(v) = int_val {
+            nested.push(0x10);
+            nested.extend_from_slice(&encode_varint(v));
+        }
+        let mut payload = Vec::new();
+        payload.push(0x22);
+        payload.extend_from_slice(&encode_varint(nested.len() as u64));
+        payload.extend_from_slice(&nested);
+
+        let mut frame = Vec::new();
+        let len = (4 + payload.len()) as u32;
+        frame.extend_from_slice(&op.code().to_be_bytes());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&txid.to_be_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    fn read_request_frame(stream: &mut TcpStream) -> (u16, u32, Vec<u8>) {
+        let mut hdr = [0u8; 6];
+        stream.read_exact(&mut hdr).unwrap();
+        let msg_id = u16::from_be_bytes([hdr[0], hdr[1]]);
+        let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        let txid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) & !REQUEST_BIT;
+        (msg_id, txid, body[4..].to_vec())
+    }
+
+    #[test]
+    fn wire_codecs_match_xreal_one_protocol_for_all_ops() {
+        assert_eq!(encode_varint(0), vec![0x00]);
+        assert_eq!(encode_varint(127), vec![0x7F]);
+        assert_eq!(encode_varint(128), vec![0x80, 0x01]);
+        assert_eq!(encode_varint(5001), vec![0x89, 0x27]);
+
+        // GET_BRIGHTNESS (0x271B)
+        assert_eq!(
+            encode_get_frame(XrealOp::GetBrightness, 1),
+            [0x27, 0x1B, 0x00, 0x00, 0x00, 0x06, 0x80, 0x00, 0x00, 0x01, 0x18, 0x00]
+        );
+        // GET_SLEEP_LEVEL_COUNT (0x2805)
+        assert_eq!(
+            encode_get_frame(XrealOp::GetSleepLevelCount, 2),
+            [0x28, 0x05, 0x00, 0x00, 0x00, 0x06, 0x80, 0x00, 0x00, 0x02, 0x18, 0x00]
+        );
+        // SET_BRIGHTNESS (0x271C) = 7 -> body 1a 02 08 07
+        assert_eq!(
+            encode_set_int_frame(XrealOp::SetBrightness, 3, 7),
+            vec![
+                0x27, 0x1C, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x03, 0x1A, 0x02, 0x08, 0x07
+            ]
+        );
+        // SET_WEAR_DETECTION (0x2719) = 0
+        assert_eq!(
+            encode_set_int_frame(XrealOp::SetWearDetection, 4, 0),
+            vec![
+                0x27, 0x19, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x04, 0x1A, 0x02, 0x08, 0x00
+            ]
+        );
+        // SET_SLEEP_LEVEL (0x2807) = 5
+        assert_eq!(
+            encode_set_int_frame(XrealOp::SetSleepLevel, 5, 5),
+            vec![
+                0x28, 0x07, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x05, 0x1A, 0x02, 0x08, 0x05
+            ]
+        );
+        // SET_DIMMER (0x2727) = Theatre (2)
+        assert_eq!(
+            encode_set_int_frame(XrealOp::SetDimmer, 6, XrealDimmer::Theatre as u64),
+            vec![
+                0x27, 0x27, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x06, 0x1A, 0x02, 0x08, 0x02
+            ]
+        );
+        // SET_SPATIAL_MODE (0x282C) = Follow (1)
+        assert_eq!(
+            encode_set_int_frame(XrealOp::SetSpatialMode, 7, XrealSpatialMode::Follow as u64),
+            vec![
+                0x28, 0x2C, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x07, 0x1A, 0x02, 0x08, 0x01
+            ]
+        );
+        // SET_ULTRAWIDE (0x2826) = 1
+        assert_eq!(
+            encode_set_int_frame(XrealOp::SetUltrawide, 8, 1),
+            vec![
+                0x28, 0x26, 0x00, 0x00, 0x00, 0x08, 0x80, 0x00, 0x00, 0x08, 0x1A, 0x02, 0x08, 0x01
+            ]
+        );
+        // RECENTER (0x2827) uses ACTION_BODY [0x1A, 0x00]
+        assert_eq!(
+            encode_action_frame(XrealOp::Recenter, 9),
+            [0x28, 0x27, 0x00, 0x00, 0x00, 0x06, 0x80, 0x00, 0x00, 0x09, 0x1A, 0x00]
+        );
+
+        // Proto3 omitted field 2 decodes as 0.
+        assert_eq!(
+            decode_int_response(XrealOp::GetBrightness, &[0x22, 0x00]).unwrap(),
+            0
+        );
+        // Field 2 = varint 6.
+        assert_eq!(
+            decode_int_response(XrealOp::GetSleepLevelCount, &[0x22, 0x02, 0x10, 0x06]).unwrap(),
+            6
+        );
+        // Status 5001 (BUSY) -> Rejected.
+        assert_eq!(
+            decode_status_response(XrealOp::SetSpatialMode, &[0x22, 0x03, 0x08, 0x89, 0x27]),
+            Err(XrealControlError::Rejected {
+                op: XrealOp::SetSpatialMode,
+                status: BUSY_STATUS
+            })
+        );
+    }
+
+    #[test]
+    fn brightness_percent_and_hardware_level_conversions_are_monotonic() {
+        assert_eq!(percent_to_brightness_level(0), 0);
+        assert_eq!(percent_to_brightness_level(50), 5);
+        assert_eq!(percent_to_brightness_level(80), 7);
+        assert_eq!(percent_to_brightness_level(100), 9);
+        assert_eq!(percent_to_brightness_level(255), 9);
+
+        assert_eq!(brightness_level_to_percent(0), 0);
+        assert_eq!(brightness_level_to_percent(5), 56);
+        assert_eq!(brightness_level_to_percent(9), 100);
+        assert_eq!(brightness_level_to_percent(99), 100);
+    }
+
+    #[test]
+    fn tcp_client_executes_all_ops_skips_events_and_retries_busy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut spatial_attempts = 0u32;
+
+            for _ in 0..11 {
+                let (msg_id, txid, body) = read_request_frame(&mut stream);
+                // Inject an unsolicited event frame before every response to verify skipping.
+                let unsolicited = build_response_frame(XrealOp::GetVersion, 0x00FF, 0, Some(1));
+                stream.write_all(&unsolicited).unwrap();
+
+                let resp = match msg_id {
+                    0x271B => {
+                        assert_eq!(body, GET_BODY);
+                        build_response_frame(XrealOp::GetBrightness, txid, 0, Some(6))
+                    }
+                    0x271C => {
+                        assert_eq!(body, encode_set_int_body(8));
+                        build_response_frame(XrealOp::SetBrightness, txid, 0, None)
+                    }
+                    0x2719 => {
+                        assert_eq!(body, encode_set_int_body(0));
+                        build_response_frame(XrealOp::SetWearDetection, txid, 0, None)
+                    }
+                    0x2805 => {
+                        assert_eq!(body, GET_BODY);
+                        build_response_frame(XrealOp::GetSleepLevelCount, txid, 0, Some(6))
+                    }
+                    0x2807 => {
+                        assert_eq!(body, encode_set_int_body(5));
+                        build_response_frame(XrealOp::SetSleepLevel, txid, 0, None)
+                    }
+                    0x2727 => {
+                        assert_eq!(body, encode_set_int_body(XrealDimmer::Shade as u64));
+                        build_response_frame(XrealOp::SetDimmer, txid, 0, None)
+                    }
+                    0x282C => {
+                        assert_eq!(body, encode_set_int_body(XrealSpatialMode::Anchor as u64));
+                        spatial_attempts += 1;
+                        let status = if spatial_attempts < 3 { BUSY_STATUS } else { 0 };
+                        build_response_frame(XrealOp::SetSpatialMode, txid, status, None)
+                    }
+                    0x2826 => {
+                        assert_eq!(body, encode_set_int_body(1));
+                        build_response_frame(XrealOp::SetUltrawide, txid, 0, None)
+                    }
+                    0x2827 => {
+                        assert_eq!(body, ACTION_BODY);
+                        build_response_frame(XrealOp::Recenter, txid, 0, None)
+                    }
+                    other => panic!("unexpected opcode 0x{other:04X}"),
+                };
+                stream.write_all(&resp).unwrap();
+            }
+            spatial_attempts
+        });
+
+        let mut client = XrealControlClient::connect(&addr, Duration::from_secs(2))
+            .unwrap()
+            .with_busy_retry(Duration::from_millis(500), Duration::from_millis(10));
+
+        assert_eq!(client.get_brightness().unwrap(), 6);
+        assert!(client.set_brightness(10).is_err());
+        client.set_brightness(8).unwrap();
+        client.set_wear_detection(false).unwrap();
+        assert_eq!(client.get_sleep_level_count().unwrap(), 6);
+        client.set_sleep_level(5).unwrap();
+        client.set_dimmer(XrealDimmer::Shade).unwrap();
+        client.set_spatial_mode(XrealSpatialMode::Anchor).unwrap();
+        client.set_ultrawide(true).unwrap();
+        client.recenter().unwrap();
+
+        assert_eq!(server.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn apply_keep_awake_and_brightness_live_capture_and_restore_state() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = std::thread::spawn(move || {
+            let mut ops_seen = Vec::new();
+            // Connection 1: keep_awake = true (get wear, get sleep, get sleep count, set wear 0, set sleep 5)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                for _ in 0..5 {
+                    let (msg_id, txid, body) = read_request_frame(&mut stream);
+                    ops_seen.push((msg_id, body.clone()));
+                    let resp = match msg_id {
+                        0x2718 => build_response_frame(XrealOp::GetWearDetection, txid, 0, Some(1)),
+                        0x2806 => build_response_frame(XrealOp::GetSleepLevel, txid, 0, Some(2)),
+                        0x2805 => {
+                            build_response_frame(XrealOp::GetSleepLevelCount, txid, 0, Some(6))
+                        }
+                        0x2719 => build_response_frame(XrealOp::SetWearDetection, txid, 0, None),
+                        0x2807 => build_response_frame(XrealOp::SetSleepLevel, txid, 0, None),
+                        other => panic!("unexpected op 0x{other:04X}"),
+                    };
+                    stream.write_all(&resp).unwrap();
+                }
+            }
+            // Connection 2: keep_awake = false (set wear 1, set sleep 2)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                for _ in 0..2 {
+                    let (msg_id, txid, body) = read_request_frame(&mut stream);
+                    ops_seen.push((msg_id, body.clone()));
+                    let resp = match msg_id {
+                        0x2719 => build_response_frame(XrealOp::SetWearDetection, txid, 0, None),
+                        0x2807 => build_response_frame(XrealOp::SetSleepLevel, txid, 0, None),
+                        other => panic!("unexpected op 0x{other:04X}"),
+                    };
+                    stream.write_all(&resp).unwrap();
+                }
+            }
+            // Connection 3: brightness = 80% -> hardware level 7
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (msg_id, txid, body) = read_request_frame(&mut stream);
+                ops_seen.push((msg_id, body.clone()));
+                let resp = build_response_frame(XrealOp::SetBrightness, txid, 0, None);
+                stream.write_all(&resp).unwrap();
+            }
+            ops_seen
+        });
+
+        let (saved_wear, saved_sleep) =
+            apply_keep_awake_live(&addr, Duration::from_secs(2), true, None, None).unwrap();
+        assert_eq!(saved_wear, Some(true));
+        assert_eq!(saved_sleep, Some(2));
+
+        let (cleared_wear, cleared_sleep) = apply_keep_awake_live(
+            &addr,
+            Duration::from_secs(2),
+            false,
+            saved_wear,
+            saved_sleep,
+        )
+        .unwrap();
+        assert_eq!(cleared_wear, None);
+        assert_eq!(cleared_sleep, None);
+
+        let level = apply_brightness_live(&addr, Duration::from_secs(2), 80).unwrap();
+        assert_eq!(level, 7);
+
+        let ops = server.join().unwrap();
+        assert_eq!(ops[3], (0x2719, encode_set_int_body(0)));
+        assert_eq!(ops[4], (0x2807, encode_set_int_body(5)));
+        assert_eq!(ops[5], (0x2719, encode_set_int_body(1)));
+        assert_eq!(ops[6], (0x2807, encode_set_int_body(2)));
+        assert_eq!(ops[7], (0x271C, encode_set_int_body(7)));
+    }
+
+    #[test]
+    fn busy_retry_returns_rejected_once_deadline_expires() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut count = 0u32;
+            while count < 4 {
+                let mut hdr = [0u8; 6];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let txid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) & !REQUEST_BIT;
+                count += 1;
+                let resp = build_response_frame(XrealOp::SetUltrawide, txid, BUSY_STATUS, None);
+                stream.write_all(&resp).unwrap();
+            }
+            count
+        });
+
+        let mut client = XrealControlClient::connect(&addr, Duration::from_secs(2))
+            .unwrap()
+            .with_busy_retry(Duration::from_millis(25), Duration::from_millis(10));
+
+        let err = client.set_ultrawide(true).unwrap_err();
+        assert_eq!(
+            err,
+            XrealControlError::Rejected {
+                op: XrealOp::SetUltrawide,
+                status: BUSY_STATUS
+            }
+        );
+        drop(client);
+        assert!(server.join().unwrap() >= 2);
+    }
+
+    #[test]
+    fn host_prefs_round_trip_preserves_backwards_compatibility() {
+        let dir = std::env::temp_dir().join(format!(
+            "flat3d-xreal-host-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy = r#"{"keep_awake":true,"brightness":90}"#;
+        std::fs::write(dir.join(XREAL_HOST_FILE), legacy).unwrap();
+        let loaded = load_host_prefs(&dir).unwrap();
+        assert!(loaded.keep_awake);
+        assert_eq!(loaded.brightness, 90);
+        assert_eq!(loaded.saved_wear_detection, None);
+        assert_eq!(loaded.saved_sleep_level, None);
+
+        let updated = XrealHostPrefs {
+            keep_awake: true,
+            brightness: 75,
+            saved_wear_detection: Some(true),
+            saved_sleep_level: Some(2),
+        };
+        save_host_prefs(&dir, &updated).unwrap();
+        assert_eq!(load_host_prefs(&dir).unwrap(), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
