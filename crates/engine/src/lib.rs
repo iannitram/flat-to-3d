@@ -23,14 +23,15 @@
 //!   `SteamStore`), [`epic_user_settings`] (`EpicStore` and Proton `user_settings.py` hook),
 //!   [`recipes`] (store-keyed `.recipe` parser, validator, and unified finder), [`catalog`]
 //!   (installed store games joined with recipes), [`glasses`] (stateless `/sys/class/drm` +
-//!   `.display` glasses detector), and [`systems`] (OS/GPU profile matching for `doctor`).
+//!   `.display` glasses detector), [`xreal_host`] (Xreal One Pro host control model), and
+//!   [`systems`] (OS/GPU profile matching for `doctor`).
 //! - **Launch & Persistence**: [`launch_decision`] (single 3D-or-flat policy and `FlatReason`
 //!   wording), [`wrapper`] (`flat3d-run` execution pipeline), [`injectors`] (stereo route handlers
 //!   and SHA-256-pinned downloads), [`undo`] and [`ini_patch`] (reversible game-tree edits),
 //!   [`launch_options`] (`flat3d-run %command%` composition), [`switches`]
 //!   (`~/.config/flat3d/settings`), [`live_control`] (per-game live depth / `stereo_3d` / `sbs`
-//!   record, `SPEC.md` M41), [`install`] (`~/.local/` user-space installer), [`runs`], and
-//!   [`state`].
+//!   record, `SPEC.md` M41), [`presets`] (per-game stereo presets), [`install`] (`~/.local/`
+//!   user-space installer), [`runs`], and [`state`].
 //! - **Infrastructure & CLI**: [`paths`] (`EnginePaths` XDG resolution), [`fsx`] (atomic file
 //!   writes), [`exec`] (process-runner trait seam), [`sys`] (UID and epoch helpers), [`cli`]
 //!   (argument parser and command handlers), and [`testing`] (scripted runner double for tests).
@@ -50,6 +51,7 @@ pub mod launch_decision;
 pub mod launch_options;
 pub mod live_control;
 pub mod paths;
+pub mod presets;
 pub mod recipes;
 pub mod runs;
 pub mod state;
@@ -63,6 +65,7 @@ pub mod systems;
 pub mod testing;
 pub mod undo;
 pub mod wrapper;
+pub mod xreal_host;
 
 pub use face::{collection, logs, rows};
 
