@@ -83,6 +83,10 @@ fn rows_are_sorted_with_label_and_colour() {
             .collect::<Vec<_>>(),
         vec!["Works now", "Likely", "Untested"]
     );
+    assert_eq!(
+        got.iter().map(|r| r.has_recipe).collect::<Vec<_>>(),
+        vec![true, true, false]
+    );
 }
 
 #[test]

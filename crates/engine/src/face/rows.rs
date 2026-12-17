@@ -33,6 +33,9 @@ pub struct GameRow {
     pub status_label: String,
     /// 7-character `#RRGGBB` hex accent colour for the readiness badge.
     pub status_colour: String,
+    /// `true` when a shipped `.recipe` was found for this title, so the live depth slider and 3D
+    /// and SBS switches apply (`SPEC.md` M24, M41, ruling 79).
+    pub has_recipe: bool,
     /// Current per-game 3D toggle state from `~/.config/flat3d/settings` (defaults to `true`).
     pub switch_on: bool,
     /// `true` iff launching this game right now will activate Full-SBS 3D (`flat_reason.is_none()`).
@@ -120,6 +123,7 @@ pub fn game_rows_with_live(
                 status_label: status_label(&game.status).to_string(),
                 status_colour: status_colour(&game.status).to_string(),
                 status: game.status.clone(),
+                has_recipe: game.has_recipe,
                 switch_on,
                 plays_3d: reason.is_none(),
                 flat_reason: reason,
