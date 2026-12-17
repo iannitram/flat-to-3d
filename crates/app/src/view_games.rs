@@ -2,7 +2,7 @@
 
 use crate::games_page::{GamesState, Msg};
 use crate::theme;
-use flat3d_inject::face::desktop;
+use flat3d_inject::face::{desktop, xray};
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, slider, text, text_input, toggler, Space,
 };
@@ -44,7 +44,7 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
             .padding([3, 8])
             .style(theme::pill_style(theme::ACCENT_BLUE));
 
-        let header_row = row![
+        let mut header_row = row![
             column![
                 text(&game.name).size(17).color(theme::TEXT_PRIMARY),
                 row![store_pill, status_pill].spacing(6),
@@ -54,12 +54,21 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
             toggler(game.switch_on)
                 .label(desktop::STEREO_3D_LABEL)
                 .on_toggle(move |on| Msg::Switch { appid, on }),
-            button(text(desktop::UNDO_BUTTON).size(13))
-                .style(theme::danger_button_style())
-                .on_press(Msg::UndoPressed(appid)),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
+        if game.has_recipe {
+            header_row = header_row.push(
+                button(text(xray::GAME_ANALYZE_BUTTON).size(13))
+                    .style(theme::secondary_button_style())
+                    .on_press(Msg::AnalyzeGame(appid)),
+            );
+        }
+        header_row = header_row.push(
+            button(text(desktop::UNDO_BUTTON).size(13))
+                .style(theme::danger_button_style())
+                .on_press(Msg::UndoPressed(appid)),
+        );
 
         let mut details = column![header_row].spacing(10).width(Length::Fill);
 

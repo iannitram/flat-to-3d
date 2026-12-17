@@ -28,8 +28,8 @@ const DEPTH_BAR_HEIGHT_PX: f32 = 14.0;
 /// Width of sliders in the calibration and host-control cards.
 const CONTROL_SLIDER_WIDTH: f32 = 220.0;
 
-/// Renders [`GlassesPageState`] into an `iced` [`Element`] parameterized over [`GlassesMessage`].
-pub fn view<'a>(
+/// Renders [`GlassesPageState`] cards without an outer scroll wrapper for composition.
+pub fn view_cards<'a>(
     state: &'a GlassesPageState,
     glasses: Option<GlassesState>,
     glasses_detail: &'a str,
@@ -38,11 +38,21 @@ pub fn view<'a>(
     let calibration_card = view_calibration_card(state);
     let host_card = view_host_card(state);
 
-    let body = column![profile_card, calibration_card, host_card]
+    column![profile_card, calibration_card, host_card]
         .spacing(16)
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .into()
+}
 
-    scrollable(body).width(Length::Fill).into()
+/// Renders [`GlassesPageState`] into an `iced` [`Element`] parameterized over [`GlassesMessage`].
+pub fn view<'a>(
+    state: &'a GlassesPageState,
+    glasses: Option<GlassesState>,
+    glasses_detail: &'a str,
+) -> Element<'a, GlassesMessage> {
+    scrollable(view_cards(state, glasses, glasses_detail))
+        .width(Length::Fill)
+        .into()
 }
 
 fn view_profile_card<'a>(

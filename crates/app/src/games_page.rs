@@ -111,6 +111,8 @@ pub enum Msg {
     SavePreset(u32),
     /// User clicked Reset Presets for `appid`, restoring builtin defaults.
     ResetPresets(u32),
+    /// User clicked Stereo X-Ray for `appid` to analyze its latest Steam screenshot.
+    AnalyzeGame(u32),
 }
 
 /// Engine work requested by [`update`] in response to a [`Msg`].
@@ -143,6 +145,8 @@ pub enum Action {
     },
     /// Persist the updated [`PresetStore`] to disk.
     SavePresets(PresetStore),
+    /// Open the Stereo X-Ray panel and analyze the latest Steam screenshot for `appid`.
+    AnalyzeGame(u32),
 }
 
 /// Converts a normalized `0.0..=1.0` preset depth ratio into a row's `[depth_min, depth_max]` range.
@@ -291,5 +295,6 @@ pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
             state.preset_drafts.remove(&appid);
             Some(Action::SavePresets(state.presets.clone()))
         }
+        Msg::AnalyzeGame(appid) => Some(Action::AnalyzeGame(appid)),
     }
 }
