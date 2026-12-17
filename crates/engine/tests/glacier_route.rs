@@ -207,7 +207,7 @@ fn glacier_ensure_applied_and_undo_restore_fake_retail_folder_byte_for_byte() {
     let ini = fs::read_to_string(retail.join("flat3d-glacier.ini")).unwrap();
     for expected in [
         "ipd_mm=64.0",
-        "checked_build=27297822",
+        "checked_build=27382578",
         "offline=1",
         "sbs_width=3840",
         "sbs_height=1080",

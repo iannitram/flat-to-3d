@@ -35,9 +35,9 @@ id = "exe-sha256"
 section = "setup"
 kind = "cmd"
 who = "script"
-text = "Verify 007FirstLight.exe SHA-256 matches FR #288 verified build 27297822."
+text = "Verify 007FirstLight.exe SHA-256 matches FR #288 verified build 27382578."
 run = ["sha256sum", "{ans:exe}"]
-expect = "1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25"
+expect = "11825f3ef0821c8d527968caf129c7527c3e6f18c13aabd487df387678860e9e"
 
 [[step]]
 id = "glasses-3d"
