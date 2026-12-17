@@ -35,13 +35,7 @@ pub struct GlassesPageState {
 impl Default for GlassesPageState {
     fn default() -> Self {
         Self {
-            host: XrealHostState {
-                available: false,
-                keep_awake: false,
-                brightness: flat3d_inject::xreal_host::DEFAULT_BRIGHTNESS,
-                display_mode: XrealDisplayMode::Unknown,
-                detail: String::new(),
-            },
+            host: XrealHostState::default(),
             test_depth: 0.5,
             show_crosshair: true,
             swap_eyes: false,
@@ -64,6 +58,14 @@ pub enum GlassesMessage {
     SetKeepAwake(bool),
     /// User adjusted the Xreal brightness slider (`0..=100`).
     SetBrightness(u8),
+    /// User selected an electrochromic dimmer level (`0` = Clear, `1` = Shade, `2` = Theatre).
+    SetDimmer(u8),
+    /// User adjusted the color temperature slider (`0..=8`).
+    SetColorTemp(u8),
+    /// User toggled the glasses OLED display on or off.
+    SetScreenEnabled(bool),
+    /// User clicked Recenter.
+    Recenter,
     /// User pressed one of the display-mode buttons (Normal 2D or Full-SBS 3D).
     RequestMode(XrealDisplayMode),
     /// User moved the stereo calibration test-depth slider (`0.0..=1.0`).
@@ -117,6 +119,30 @@ pub fn update(state: &mut GlassesPageState, msg: GlassesMessage) -> Vec<GlassesE
             vec![GlassesEffect::ApplyHostCommand(
                 XrealHostCommand::SetBrightness(clamped),
             )]
+        }
+        GlassesMessage::SetDimmer(level) => {
+            let clamped = level.min(2);
+            state.host = apply_host_command(&state.host, XrealHostCommand::SetDimmer(clamped));
+            vec![GlassesEffect::ApplyHostCommand(
+                XrealHostCommand::SetDimmer(clamped),
+            )]
+        }
+        GlassesMessage::SetColorTemp(level) => {
+            let clamped = level.min(8);
+            state.host = apply_host_command(&state.host, XrealHostCommand::SetColorTemp(clamped));
+            vec![GlassesEffect::ApplyHostCommand(
+                XrealHostCommand::SetColorTemp(clamped),
+            )]
+        }
+        GlassesMessage::SetScreenEnabled(on) => {
+            state.host = apply_host_command(&state.host, XrealHostCommand::SetScreenEnabled(on));
+            vec![GlassesEffect::ApplyHostCommand(
+                XrealHostCommand::SetScreenEnabled(on),
+            )]
+        }
+        GlassesMessage::Recenter => {
+            state.host = apply_host_command(&state.host, XrealHostCommand::Recenter);
+            vec![GlassesEffect::ApplyHostCommand(XrealHostCommand::Recenter)]
         }
         GlassesMessage::RequestMode(mode) => {
             let mode_copy = duplicate_mode(&mode);

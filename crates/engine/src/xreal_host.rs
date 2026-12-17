@@ -57,9 +57,19 @@ pub enum XrealOp {
     GetVersion = 0x271D,
     GetDimmer = 0x2726,
     SetDimmer = 0x2727,
+    GetWearingState = 0x273C,
+    SetScreenEnable = 0x2753,
+    GetScreenEnable = 0x2754,
+    GetEdid = 0x275E,
+    SetEdid = 0x275F,
+    GetTemperature = 0x2789,
     GetSleepLevelCount = 0x2805,
     GetSleepLevel = 0x2806,
     SetSleepLevel = 0x2807,
+    GetColorTemp = 0x281F,
+    SetColorTemp = 0x2820,
+    GetInputMode = 0x2821,
+    SetInputMode = 0x2822,
     GetUltrawide = 0x2825,
     SetUltrawide = 0x2826,
     Recenter = 0x2827,
@@ -83,9 +93,19 @@ impl XrealOp {
             Self::GetVersion => "GET_VERSION",
             Self::GetDimmer => "GET_DIMMER",
             Self::SetDimmer => "SET_DIMMER",
+            Self::GetWearingState => "GET_WEARING_STATE",
+            Self::SetScreenEnable => "SET_SCREEN_ENABLE",
+            Self::GetScreenEnable => "GET_SCREEN_ENABLE",
+            Self::GetEdid => "GET_EDID",
+            Self::SetEdid => "SET_EDID",
+            Self::GetTemperature => "GET_TEMPERATURE",
             Self::GetSleepLevelCount => "GET_SLEEP_LEVEL_COUNT",
             Self::GetSleepLevel => "GET_SLEEP_LEVEL",
             Self::SetSleepLevel => "SET_SLEEP_LEVEL",
+            Self::GetColorTemp => "GET_COLOR_TEMP",
+            Self::SetColorTemp => "SET_COLOR_TEMP",
+            Self::GetInputMode => "GET_INPUT_MODE",
+            Self::SetInputMode => "SET_INPUT_MODE",
             Self::GetUltrawide => "GET_ULTRAWIDE",
             Self::SetUltrawide => "SET_ULTRAWIDE",
             Self::Recenter => "RECENTER",
@@ -194,8 +214,15 @@ impl XrealDisplayMode {
     }
 }
 
+/// Default color temperature level (`0..=8`).
+pub const DEFAULT_COLOR_TEMP: u8 = 5;
+/// EDID selector reported in Normal 2D mode on Xreal One Pro.
+pub const EDID_NORMAL_2D: u64 = 9;
+/// EDID selector reported in Full-SBS 3D (`3840x1080`) mode on Xreal One Pro.
+pub const EDID_FULL_SBS_3D: u64 = 5;
+
 /// Snapshot of host-side Xreal One Pro control state surfaced to Desktop Mode.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XrealHostState {
     /// `true` when Xreal glasses are currently connected (in either 2D or 3D mode).
     pub available: bool,
@@ -203,10 +230,42 @@ pub struct XrealHostState {
     pub keep_awake: bool,
     /// Target brightness level clamped to `0..=100`.
     pub brightness: u8,
+    /// Electrochromic dimmer level (`0` = clear, `1` = shade, `2` = theatre).
+    #[serde(default)]
+    pub dimmer: u8,
+    /// Display color temperature level (`0` warmest .. `8` coolest).
+    #[serde(default)]
+    pub color_temp: u8,
+    /// Whether the glasses OLED panels are enabled (`true` = on, `false` = blanked).
+    #[serde(default)]
+    pub screen_enabled: bool,
+    /// Proximity sensor wearing state (`Some(true)` = worn, `Some(false)` = on desk).
+    #[serde(default)]
+    pub wearing: Option<bool>,
+    /// Live glasses temperature in degrees Celsius, when available.
+    #[serde(default)]
+    pub temperature_c: Option<i32>,
     /// Detected display mode mapped from [`GlassesState`].
     pub display_mode: XrealDisplayMode,
     /// Human-readable explanation of current host vs. on-glasses controls.
     pub detail: String,
+}
+
+impl Default for XrealHostState {
+    fn default() -> Self {
+        Self {
+            available: false,
+            keep_awake: false,
+            brightness: DEFAULT_BRIGHTNESS,
+            dimmer: 0,
+            color_temp: DEFAULT_COLOR_TEMP,
+            screen_enabled: true,
+            wearing: None,
+            temperature_c: None,
+            display_mode: XrealDisplayMode::Unknown,
+            detail: String::new(),
+        }
+    }
 }
 
 /// User-initiated command sent from the Desktop Mode UI to update [`XrealHostState`].
@@ -216,6 +275,14 @@ pub enum XrealHostCommand {
     SetKeepAwake(bool),
     /// Set target brightness percentage (clamped to `0..=100`).
     SetBrightness(u8),
+    /// Set electrochromic dimmer level (`0..=2`).
+    SetDimmer(u8),
+    /// Set display color temperature level (`0..=8`).
+    SetColorTemp(u8),
+    /// Enable or blank the glasses OLED panels.
+    SetScreenEnabled(bool),
+    /// Recenter the glasses virtual screen.
+    Recenter,
     /// Request switching between 2D and Full-SBS 3D display modes.
     RequestMode(XrealDisplayMode),
 }
@@ -232,30 +299,27 @@ pub fn probe_host_state(glasses: GlassesState, sysfs_hint: Option<&str>) -> Xrea
     match glasses {
         GlassesState::NotConnected => XrealHostState {
             available: false,
-            keep_awake: false,
-            brightness: DEFAULT_BRIGHTNESS,
             display_mode: XrealDisplayMode::Unknown,
             detail: format!(
                 "Glasses not connected{hint}. Connect Xreal One Pro to use host keep-awake and brightness controls; hardware 2D/3D switching uses the on-glasses button."
             ),
+            ..XrealHostState::default()
         },
         GlassesState::Normal => XrealHostState {
             available: true,
-            keep_awake: false,
-            brightness: DEFAULT_BRIGHTNESS,
             display_mode: XrealDisplayMode::Normal2d,
             detail: format!(
                 "Connected in Normal 2D mode{hint}. Keep-awake and brightness can be adjusted from the host; use the on-glasses button to switch to Full-SBS 3D."
             ),
+            ..XrealHostState::default()
         },
         GlassesState::ThreeD => XrealHostState {
             available: true,
-            keep_awake: false,
-            brightness: DEFAULT_BRIGHTNESS,
             display_mode: XrealDisplayMode::Stereo3d,
             detail: format!(
                 "Connected in Full-SBS 3D mode{hint}. Keep-awake and brightness can be adjusted from the host; use the on-glasses button to return to Normal 2D."
             ),
+            ..XrealHostState::default()
         },
     }
 }
@@ -285,6 +349,36 @@ pub fn apply_host_command(state: &XrealHostState, cmd: XrealHostCommand) -> Xrea
                 format!(
                     "Host brightness set to {clamped}% (will apply once Xreal One Pro is connected)."
                 )
+            };
+        }
+        XrealHostCommand::SetDimmer(level) => {
+            let clamped = level.min(2);
+            next.dimmer = clamped;
+            let label = match clamped {
+                0 => "Clear",
+                1 => "Shade",
+                _ => "Theatre",
+            };
+            next.detail = format!("Electrochromic dimmer set to {label}.");
+        }
+        XrealHostCommand::SetColorTemp(level) => {
+            let clamped = level.min(8);
+            next.color_temp = clamped;
+            next.detail = format!("Color temperature set to {clamped}/8.");
+        }
+        XrealHostCommand::SetScreenEnabled(on) => {
+            next.screen_enabled = on;
+            next.detail = if on {
+                "Glasses display enabled.".to_string()
+            } else {
+                "Glasses display blanked.".to_string()
+            };
+        }
+        XrealHostCommand::Recenter => {
+            next.detail = if next.available {
+                "Recentered glasses virtual screen.".to_string()
+            } else {
+                "Connect Xreal One Pro before recentering.".to_string()
             };
         }
         XrealHostCommand::RequestMode(mode) => {
@@ -591,6 +685,7 @@ fn extract_field_bytes(buf: &[u8], target: u64) -> Result<Option<&[u8]>, String>
 enum FieldValue<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
+    Fixed32(f32),
 }
 
 fn parse_response_field2(
@@ -629,6 +724,22 @@ fn parse_response_field2(
                 value = Some(FieldValue::Bytes(&nested[idx..idx + len]));
                 idx += len;
             }
+            (2, 5) => {
+                if idx + 4 > nested.len() {
+                    return Err(XrealControlError::Protocol(format!(
+                        "{}: truncated float response value",
+                        op.name()
+                    )));
+                }
+                let raw = [
+                    nested[idx],
+                    nested[idx + 1],
+                    nested[idx + 2],
+                    nested[idx + 3],
+                ];
+                value = Some(FieldValue::Fixed32(f32::from_le_bytes(raw)));
+                idx += 4;
+            }
             _ => skip_field(nested, &mut idx, wire).map_err(XrealControlError::Protocol)?,
         }
     }
@@ -649,10 +760,20 @@ pub fn decode_int_response(op: XrealOp, payload: &[u8]) -> Result<u64, XrealCont
     match parse_response_field2(op, payload)? {
         None => Ok(0),
         Some(FieldValue::Varint(v)) => Ok(v),
-        Some(FieldValue::Bytes(_)) => Err(XrealControlError::Protocol(format!(
-            "{}: expected varint in field 2, got bytes",
-            op.name()
-        ))),
+        Some(FieldValue::Bytes(_)) | Some(FieldValue::Fixed32(_)) => Err(
+            XrealControlError::Protocol(format!("{}: expected varint in field 2", op.name())),
+        ),
+    }
+}
+
+/// Decodes an IEEE-754 little-endian `f32` response (e.g. `GET_TEMPERATURE`).
+pub fn decode_f32_response(op: XrealOp, payload: &[u8]) -> Result<f32, XrealControlError> {
+    match parse_response_field2(op, payload)? {
+        None => Ok(0.0),
+        Some(FieldValue::Fixed32(v)) => Ok(v),
+        Some(FieldValue::Varint(_)) | Some(FieldValue::Bytes(_)) => Err(
+            XrealControlError::Protocol(format!("{}: expected float in field 2", op.name())),
+        ),
     }
 }
 
@@ -674,10 +795,9 @@ pub fn decode_string_response(op: XrealOp, payload: &[u8]) -> Result<String, Xre
             }
             Ok(text)
         }
-        Some(FieldValue::Varint(_)) => Err(XrealControlError::Protocol(format!(
-            "{}: expected string bytes in field 2, got varint",
-            op.name()
-        ))),
+        Some(FieldValue::Varint(_)) | Some(FieldValue::Fixed32(_)) => Err(
+            XrealControlError::Protocol(format!("{}: expected string bytes in field 2", op.name())),
+        ),
         None => Err(XrealControlError::Protocol(format!(
             "{}: missing string in response",
             op.name()
@@ -1097,6 +1217,64 @@ impl<S: Read + Write> XrealControlClient<S> {
         let payload = self.request_raw(XrealOp::Recenter, &ACTION_BODY)?;
         decode_status_response(XrealOp::Recenter, &payload)
     }
+
+    /// Queries color temperature level (`GET_COLOR_TEMP`, `0x281F`, `0..=8`).
+    pub fn get_color_temp(&mut self) -> Result<u8, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetColorTemp, &GET_BODY)?;
+        let raw = decode_int_response(XrealOp::GetColorTemp, &payload)?;
+        u8::try_from(raw)
+            .map_err(|_| XrealControlError::Protocol(format!("color temp out of range: {raw}")))
+    }
+
+    /// Sets color temperature level (`SET_COLOR_TEMP`, `0x2820`, `0..=8`).
+    pub fn set_color_temp(&mut self, level: u8) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetColorTemp, u64::from(level.min(8)))
+    }
+
+    /// Queries OLED screen enable state (`GET_SCREEN_ENABLE`, `0x2754`).
+    pub fn get_screen_enable(&mut self) -> Result<bool, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetScreenEnable, &GET_BODY)?;
+        Ok(decode_int_response(XrealOp::GetScreenEnable, &payload)? != 0)
+    }
+
+    /// Enables or blanks the OLED panels (`SET_SCREEN_ENABLE`, `0x2753`).
+    pub fn set_screen_enable(&mut self, on: bool) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetScreenEnable, u64::from(on))
+    }
+
+    /// Queries active EDID selector (`GET_EDID`, `0x275E`).
+    pub fn get_edid(&mut self) -> Result<u64, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetEdid, &GET_BODY)?;
+        decode_int_response(XrealOp::GetEdid, &payload)
+    }
+
+    /// Sets active EDID selector (`SET_EDID`, `0x275F`).
+    pub fn set_edid(&mut self, edid: u64) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetEdid, edid)
+    }
+
+    /// Queries display input mode (`GET_INPUT_MODE`, `0x2821`).
+    pub fn get_input_mode(&mut self) -> Result<bool, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetInputMode, &GET_BODY)?;
+        Ok(decode_int_response(XrealOp::GetInputMode, &payload)? != 0)
+    }
+
+    /// Sets display input mode (`SET_INPUT_MODE`, `0x2822`, `0` = 2D, `1` = SBS).
+    pub fn set_input_mode(&mut self, sbs: bool) -> Result<(), XrealControlError> {
+        self.set_int_with_busy_retry(XrealOp::SetInputMode, u64::from(sbs))
+    }
+
+    /// Queries proximity wearing state (`GET_WEARING_STATE`, `0x273C`).
+    pub fn get_wearing_state(&mut self) -> Result<bool, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetWearingState, &GET_BODY)?;
+        Ok(decode_int_response(XrealOp::GetWearingState, &payload)? != 0)
+    }
+
+    /// Queries glasses temperature in degrees Celsius (`GET_TEMPERATURE`, `0x2789`).
+    pub fn get_temperature_c(&mut self) -> Result<f32, XrealControlError> {
+        let payload = self.request_raw(XrealOp::GetTemperature, &GET_BODY)?;
+        decode_f32_response(XrealOp::GetTemperature, &payload)
+    }
 }
 
 /// Queries the connected Xreal One Pro glasses at `addr` (e.g. `169.254.2.1:52999`) for their
@@ -1170,6 +1348,99 @@ pub fn apply_brightness_live(
     let level = percent_to_brightness_level(percent);
     client.set_brightness(level)?;
     Ok(level)
+}
+
+/// Applies electrochromic dimmer level (`0..=2`) live to the glasses at `addr`.
+pub fn apply_dimmer_live(
+    addr: &str,
+    timeout: Duration,
+    level: u8,
+) -> Result<(), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    let dimmer = match level.min(2) {
+        0 => XrealDimmer::Clear,
+        1 => XrealDimmer::Shade,
+        _ => XrealDimmer::Theatre,
+    };
+    client.set_dimmer(dimmer)
+}
+
+/// Applies color temperature level (`0..=8`) live to the glasses at `addr`.
+pub fn apply_color_temp_live(
+    addr: &str,
+    timeout: Duration,
+    level: u8,
+) -> Result<(), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    client.set_color_temp(level.min(8))
+}
+
+/// Enables or blanks the glasses OLED panels live at `addr`.
+pub fn apply_screen_enabled_live(
+    addr: &str,
+    timeout: Duration,
+    on: bool,
+) -> Result<(), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    client.set_screen_enable(on)
+}
+
+/// Recenters the virtual screen live on the glasses at `addr`.
+pub fn apply_recenter_live(addr: &str, timeout: Duration) -> Result<(), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    client.recenter()
+}
+
+/// Switches between Normal 2D and Full-SBS 3D mode live at `addr` via `SET_EDID` +
+/// `SET_INPUT_MODE`.
+pub fn apply_display_mode_live(
+    addr: &str,
+    timeout: Duration,
+    mode: XrealDisplayMode,
+) -> Result<(), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    match mode {
+        XrealDisplayMode::Stereo3d => {
+            client.set_edid(EDID_FULL_SBS_3D)?;
+            client.set_input_mode(true)
+        }
+        XrealDisplayMode::Normal2d => {
+            client.set_edid(EDID_NORMAL_2D)?;
+            client.set_input_mode(false)
+        }
+        XrealDisplayMode::Unknown => Ok(()),
+    }
+}
+
+/// Snapshot of live host telemetry read from the glasses over `169.254.2.1:52999`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveHostTelemetry {
+    pub brightness_pct: Option<u8>,
+    pub dimmer: Option<u8>,
+    pub color_temp: Option<u8>,
+    pub screen_enabled: Option<bool>,
+    pub wearing: Option<bool>,
+    pub temperature_c: Option<i32>,
+}
+
+/// Probes live brightness, dimmer, color temp, screen power, wearing state, and temperature.
+pub fn probe_live_host_telemetry(addr: &str, timeout: Duration) -> Option<LiveHostTelemetry> {
+    let mut client = XrealControlClient::connect(addr, timeout).ok()?;
+    Some(LiveHostTelemetry {
+        brightness_pct: client
+            .get_brightness()
+            .ok()
+            .map(brightness_level_to_percent),
+        dimmer: client.get_dimmer().ok().map(|d| d as u8),
+        color_temp: client.get_color_temp().ok(),
+        screen_enabled: client.get_screen_enable().ok(),
+        wearing: client.get_wearing_state().ok(),
+        temperature_c: client
+            .get_temperature_c()
+            .ok()
+            .filter(|t| t.is_finite())
+            .map(|t| t.round() as i32),
+    })
 }
 
 fn display_kv_value<'a>(text: &'a str, target_key: &str) -> Option<&'a str> {
@@ -1845,5 +2116,34 @@ enp198s0f3u1i3\t0001FEA9\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0
             find_link_local_iface(route_table, Ipv4Addr::new(192, 168, 1, 1)),
             None
         );
+    }
+
+    #[test]
+    fn decode_f32_and_extended_host_commands_behave_cleanly() {
+        // Nested field 2 wire type 5 (tag 0x15) = 50.0f32 LE
+        let mut nested = vec![0x15];
+        nested.extend_from_slice(&50.0_f32.to_le_bytes());
+        let mut payload = vec![0x22, nested.len() as u8];
+        payload.extend_from_slice(&nested);
+        assert_eq!(
+            decode_f32_response(XrealOp::GetTemperature, &payload).unwrap(),
+            50.0
+        );
+
+        let base = probe_host_state(GlassesState::ThreeD, None);
+        let d = apply_host_command(&base, XrealHostCommand::SetDimmer(9));
+        assert_eq!(d.dimmer, 2);
+        assert!(d.detail.contains("Theatre"));
+
+        let c = apply_host_command(&d, XrealHostCommand::SetColorTemp(12));
+        assert_eq!(c.color_temp, 8);
+        assert!(c.detail.contains("8/8"));
+
+        let s = apply_host_command(&c, XrealHostCommand::SetScreenEnabled(false));
+        assert!(!s.screen_enabled);
+        assert!(s.detail.contains("blanked"));
+
+        let r = apply_host_command(&s, XrealHostCommand::Recenter);
+        assert!(r.detail.contains("Recentered"));
     }
 }

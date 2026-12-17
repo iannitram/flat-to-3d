@@ -317,7 +317,9 @@ fn stereo_xray_flow_applies_depth_saves_preset_exports_diagnostics_and_renders()
 fn glasses_firmware_check_opens_download_when_behind_and_renders_all_states() {
     use flat3d_app::view_glasses_page;
     use flat3d_inject::api::GlassesState;
-    use flat3d_inject::xreal_host::{FirmwareInfo, FirmwareStatus, XREAL_OTA_URL};
+    use flat3d_inject::xreal_host::{
+        FirmwareInfo, FirmwareStatus, XrealHostCommand, XREAL_OTA_URL,
+    };
 
     let mut state = GlassesPageState::default();
     assert_eq!(
@@ -356,6 +358,35 @@ fn glasses_firmware_check_opens_download_when_behind_and_renders_all_states() {
         glasses_page::update(&mut state, GlassesMessage::FirmwareLoaded(up_to_date)).is_empty()
     );
     let _ = view_glasses_page::view_cards(&state, Some(GlassesState::ThreeD), "card0-DP-1");
+
+    assert_eq!(
+        glasses_page::update(&mut state, GlassesMessage::SetDimmer(2)),
+        vec![GlassesEffect::ApplyHostCommand(
+            XrealHostCommand::SetDimmer(2)
+        )]
+    );
+    assert_eq!(state.host.dimmer, 2);
+
+    assert_eq!(
+        glasses_page::update(&mut state, GlassesMessage::SetColorTemp(7)),
+        vec![GlassesEffect::ApplyHostCommand(
+            XrealHostCommand::SetColorTemp(7)
+        )]
+    );
+    assert_eq!(state.host.color_temp, 7);
+
+    assert_eq!(
+        glasses_page::update(&mut state, GlassesMessage::SetScreenEnabled(false)),
+        vec![GlassesEffect::ApplyHostCommand(
+            XrealHostCommand::SetScreenEnabled(false)
+        )]
+    );
+    assert!(!state.host.screen_enabled);
+
+    assert_eq!(
+        glasses_page::update(&mut state, GlassesMessage::Recenter),
+        vec![GlassesEffect::ApplyHostCommand(XrealHostCommand::Recenter)]
+    );
 
     let unknown = FirmwareInfo::default();
     assert!(glasses_page::update(&mut state, GlassesMessage::FirmwareLoaded(unknown)).is_empty());

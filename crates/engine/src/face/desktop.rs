@@ -186,6 +186,24 @@ pub const FIRMWARE_UPDATE_ACTION: &str = "Update available — Open download";
 pub const FIRMWARE_CHECK_BUTTON: &str = "Check";
 /// Suffix shown next to the latest firmware version when using the cached display profile.
 pub const FIRMWARE_CACHED_SUFFIX: &str = "(cached)";
+/// Label for the electrochromic dimmer selector on the **Glasses** tab.
+pub const HOST_DIMMER_LABEL: &str = "Electrochromic Dimmer";
+/// Clear electrochromic dimmer level (`0`).
+pub const HOST_DIMMER_CLEAR: &str = "Clear";
+/// Shade electrochromic dimmer level (`1`).
+pub const HOST_DIMMER_SHADE: &str = "Shade";
+/// Theatre electrochromic dimmer level (`2`).
+pub const HOST_DIMMER_THEATRE: &str = "Theatre";
+/// Label for the color temperature slider (`0..=8`).
+pub const HOST_COLOR_TEMP_LABEL: &str = "Color Temp";
+/// Label for the glasses OLED display enable toggler.
+pub const HOST_SCREEN_ENABLE_LABEL: &str = "Glasses Display On";
+/// Button label to recenter the glasses virtual screen.
+pub const HOST_RECENTER_BUTTON: &str = "Recenter";
+/// Telemetry pill shown when proximity sensor reports the glasses are being worn.
+pub const HOST_TELEMETRY_WEARING: &str = "Worn";
+/// Telemetry pill shown when proximity sensor reports the glasses are on the desk.
+pub const HOST_TELEMETRY_DESK: &str = "On desk";
 
 /// Single step in the **Setup** tab's guided Quick Start Checklist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -704,6 +722,16 @@ pub fn format_firmware_latest(version: &str, online: bool) -> String {
     } else {
         format!("{version} {FIRMWARE_CACHED_SUFFIX}")
     }
+}
+
+/// Formats the color temperature level (`0..=8`) for display next to the slider.
+pub fn format_color_temp(level: u8) -> String {
+    format!("{}/8", level.min(8))
+}
+
+/// Formats the live glasses temperature in degrees Celsius.
+pub fn format_temperature_c(temp_c: i32) -> String {
+    format!("{temp_c}°C")
 }
 
 /// Opens an external `https://` URL in the user's default browser via `xdg-open`.

@@ -12,9 +12,11 @@ use flat3d_inject::recipes::StoreKey;
 use flat3d_inject::rows::GameRow;
 use flat3d_inject::stereo_xray::{self, ComfortVerdict, XrayReport};
 use flat3d_inject::xreal_host::{
-    apply_brightness_live, apply_keep_awake_live, brightness_level_to_percent, check_firmware,
-    control_addr_for_paths, load_host_prefs, save_host_prefs, FirmwareInfo, XrealControlClient,
-    XrealHostCommand, XrealHostPrefs, DEFAULT_CONTROL_TIMEOUT,
+    apply_brightness_live, apply_color_temp_live, apply_dimmer_live, apply_display_mode_live,
+    apply_keep_awake_live, apply_recenter_live, apply_screen_enabled_live,
+    brightness_level_to_percent, check_firmware, control_addr_for_paths, load_host_prefs,
+    save_host_prefs, FirmwareInfo, XrealControlClient, XrealHostCommand, XrealHostPrefs,
+    DEFAULT_CONTROL_TIMEOUT,
 };
 use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, steam, switches, sys, undo};
 use std::future::Future;
@@ -222,7 +224,21 @@ fn apply_and_save_host_command(p: &EnginePaths, cmd: XrealHostCommand) -> Messag
             let _ = apply_brightness_live(&addr, DEFAULT_CONTROL_TIMEOUT, clamped);
             let _ = save_host_prefs(&p.config, &prefs);
         }
-        XrealHostCommand::RequestMode(_) => {}
+        XrealHostCommand::SetDimmer(level) => {
+            let _ = apply_dimmer_live(&addr, DEFAULT_CONTROL_TIMEOUT, level);
+        }
+        XrealHostCommand::SetColorTemp(level) => {
+            let _ = apply_color_temp_live(&addr, DEFAULT_CONTROL_TIMEOUT, level);
+        }
+        XrealHostCommand::SetScreenEnabled(on) => {
+            let _ = apply_screen_enabled_live(&addr, DEFAULT_CONTROL_TIMEOUT, on);
+        }
+        XrealHostCommand::Recenter => {
+            let _ = apply_recenter_live(&addr, DEFAULT_CONTROL_TIMEOUT);
+        }
+        XrealHostCommand::RequestMode(mode) => {
+            let _ = apply_display_mode_live(&addr, DEFAULT_CONTROL_TIMEOUT, mode);
+        }
     }
     Message::Noop
 }

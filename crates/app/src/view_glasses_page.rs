@@ -350,13 +350,62 @@ fn view_eye_pane<'a>(
 }
 
 fn view_host_card(state: &GlassesPageState) -> Element<'_, GlassesMessage> {
-    let heading = text(desktop::XREAL_HOST_HEADING)
+    let mut header = row![text(desktop::XREAL_HOST_HEADING)
         .size(18)
-        .color(theme::TEXT_PRIMARY);
+        .color(theme::TEXT_PRIMARY)]
+    .align_y(Alignment::Center)
+    .spacing(10);
+
+    if state.host.wearing.is_some() || state.host.temperature_c.is_some() {
+        header = header.push(Space::new().width(Length::Fill));
+        if let Some(worn) = state.host.wearing {
+            let label = if worn {
+                desktop::HOST_TELEMETRY_WEARING
+            } else {
+                desktop::HOST_TELEMETRY_DESK
+            };
+            let color = if worn {
+                theme::STATUS_READY
+            } else {
+                theme::TEXT_MUTED
+            };
+            header = header.push(
+                container(text(label).size(12))
+                    .padding([3, 8])
+                    .style(theme::pill_style(color)),
+            );
+        }
+        if let Some(temp_c) = state.host.temperature_c {
+            header = header.push(
+                container(text(desktop::format_temperature_c(temp_c)).size(12))
+                    .padding([3, 8])
+                    .style(theme::pill_style(theme::ACCENT_BLUE)),
+            );
+        }
+    }
 
     let keep_awake = toggler(state.host.keep_awake)
         .label(desktop::XREAL_KEEP_AWAKE_LABEL)
         .on_toggle(GlassesMessage::SetKeepAwake);
+
+    let screen_toggle = toggler(state.host.screen_enabled)
+        .label(desktop::HOST_SCREEN_ENABLE_LABEL)
+        .on_toggle(GlassesMessage::SetScreenEnabled);
+
+    let recenter_btn = button(text(desktop::HOST_RECENTER_BUTTON).size(13))
+        .padding([6, 12])
+        .style(theme::secondary_button_style())
+        .on_press(GlassesMessage::Recenter);
+
+    let toggles_row = row![
+        keep_awake,
+        Space::new().width(12),
+        screen_toggle,
+        Space::new().width(Length::Fill),
+        recenter_btn
+    ]
+    .align_y(Alignment::Center)
+    .spacing(10);
 
     let brightness_row = row![
         text(desktop::XREAL_BRIGHTNESS_LABEL)
@@ -375,6 +424,43 @@ fn view_host_card(state: &GlassesPageState) -> Element<'_, GlassesMessage> {
     .align_y(Alignment::Center)
     .spacing(12);
 
+    let color_temp_row = row![
+        text(desktop::HOST_COLOR_TEMP_LABEL)
+            .size(14)
+            .color(theme::TEXT_PRIMARY),
+        slider(
+            0u8..=8u8,
+            state.host.color_temp,
+            GlassesMessage::SetColorTemp
+        )
+        .width(CONTROL_SLIDER_WIDTH),
+        text(desktop::format_color_temp(state.host.color_temp))
+            .size(13)
+            .color(theme::TEXT_MUTED),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(12);
+
+    let dimmer_row = row![
+        text(desktop::HOST_DIMMER_LABEL)
+            .size(14)
+            .color(theme::TEXT_PRIMARY),
+        button(text(desktop::HOST_DIMMER_CLEAR).size(13))
+            .padding([6, 12])
+            .style(theme::chip_button_style(state.host.dimmer == 0))
+            .on_press(GlassesMessage::SetDimmer(0)),
+        button(text(desktop::HOST_DIMMER_SHADE).size(13))
+            .padding([6, 12])
+            .style(theme::chip_button_style(state.host.dimmer == 1))
+            .on_press(GlassesMessage::SetDimmer(1)),
+        button(text(desktop::HOST_DIMMER_THEATRE).size(13))
+            .padding([6, 12])
+            .style(theme::chip_button_style(state.host.dimmer == 2))
+            .on_press(GlassesMessage::SetDimmer(2)),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8);
+
     let is_2d = state.host.display_mode == XrealDisplayMode::Normal2d;
     let is_3d = state.host.display_mode == XrealDisplayMode::Stereo3d;
 
@@ -391,7 +477,15 @@ fn view_host_card(state: &GlassesPageState) -> Element<'_, GlassesMessage> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let mut content = column![heading, keep_awake, brightness_row, mode_buttons].spacing(14);
+    let mut content = column![
+        header,
+        toggles_row,
+        brightness_row,
+        color_temp_row,
+        dimmer_row,
+        mode_buttons
+    ]
+    .spacing(14);
 
     let host_detail = state.host.detail.trim();
     if !host_detail.is_empty() {
