@@ -24,7 +24,45 @@ pub use crate::epic_user_settings::{EpicStore, EPIC_STORE};
 pub use crate::steam::{SteamStore, STEAM_STORE};
 
 /// Built-in digital store adapters queried by [`crate::catalog::catalog`].
-pub const STORES: &[&dyn Store] = &[&STEAM_STORE, &EPIC_STORE];
+pub const STORES: &[&dyn Store] = &[&STEAM_STORE, &EPIC_STORE, &NATIVE_STORE];
+
+/// Store adapter for standalone native/emulator titles installed under `$HOME/Applications/`.
+pub struct NativeStore;
+
+/// Singleton [`NativeStore`] adapter registered in [`STORES`].
+pub const NATIVE_STORE: NativeStore = NativeStore;
+
+impl Store for NativeStore {
+    fn id(&self) -> &'static str {
+        "native"
+    }
+
+    fn installed_games(&self, paths: &EnginePaths) -> Result<Vec<InstalledGame>, ApiError> {
+        let dir = paths.home.join("Applications").join("ACNH-Universal");
+        if dir.join("acnh").is_file() {
+            return Ok(vec![InstalledGame {
+                key: StoreKey::Native("acnh-universal".to_string()),
+                name: "Animal Crossing: New Horizons".to_string(),
+                install_dir: dir,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+
+    fn add_wrapper(&self, _paths: &EnginePaths, _key: &StoreKey) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            "not-built",
+            "native apps launch through their own launcher",
+        ))
+    }
+
+    fn remove_wrapper(&self, _paths: &EnginePaths, _key: &StoreKey) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            "not-built",
+            "native apps launch through their own launcher",
+        ))
+    }
+}
 
 /// Store-neutral installed game discovered on disk by a [`Store`] adapter (`#437`).
 ///

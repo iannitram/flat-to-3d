@@ -105,6 +105,7 @@ pub fn record_name(key: &StoreKey) -> String {
     match key {
         StoreKey::Steam(appid) => format!("steam-{appid}.txt"),
         StoreKey::Epic(name) => format!("epic-{}.txt", sanitize(name)),
+        StoreKey::Native(id) => format!("native-{}.txt", sanitize(id)),
     }
 }
 

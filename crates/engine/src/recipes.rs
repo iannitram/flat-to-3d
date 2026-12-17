@@ -251,7 +251,7 @@ pub const SAFES: [&str; 2] = ["yes", "no"];
 
 /// Known digital store prefixes accepted in `<store>-<slug>.recipe` filenames and `store-key:`
 /// identifiers.
-pub const STORES: [&str; 2] = ["steam", "epic"];
+pub const STORES: [&str; 3] = ["steam", "epic", "native"];
 
 /// Mandatory core keys every `.recipe` file must provide, ordered in the deterministic sequence
 /// [`parse_recipe_keyed`] reports missing keys.
@@ -276,14 +276,18 @@ pub enum StoreKey {
     /// Epic Games Store title identified by its non-empty trimmed application ID/slug
     /// (`epic:AlanWake2`).
     Epic(String),
+    /// Native Linux/emulator port identified by its non-empty trimmed slug (`native:acnh-universal`).
+    Native(String),
 }
 
 impl std::fmt::Display for StoreKey {
-    /// Formats the key in canonical `<store>:<id>` wire syntax (`steam:<appid>` or `epic:<name>`).
+    /// Formats the key in canonical `<store>:<id>` wire syntax (`steam:<appid>`, `epic:<name>`,
+    /// or `native:<id>`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreKey::Steam(appid) => write!(f, "steam:{appid}"),
             StoreKey::Epic(name) => write!(f, "epic:{name}"),
+            StoreKey::Native(id) => write!(f, "native:{id}"),
         }
     }
 }
@@ -320,6 +324,13 @@ impl std::str::FromStr for StoreKey {
                     return Err(RecipeError::BadStoreKey(s.to_string()));
                 }
                 Ok(StoreKey::Epic(id.to_string()))
+            }
+            "native" => {
+                let id = id.trim();
+                if id.is_empty() || id.contains('\n') || id.contains('\r') {
+                    return Err(RecipeError::BadStoreKey(s.to_string()));
+                }
+                Ok(StoreKey::Native(id.to_string()))
             }
             _ => Err(RecipeError::UnknownStore(s.to_string())),
         }
@@ -774,6 +785,7 @@ pub fn load_recipes_keyed(folder: &Path) -> Result<BTreeMap<StoreKey, Recipe>, R
             let store_name = match &parsed {
                 StoreKey::Steam(_) => "steam",
                 StoreKey::Epic(_) => "epic",
+                StoreKey::Native(_) => "native",
             };
             if store_name != prefix {
                 return Err(in_file(RecipeError::BadValue {

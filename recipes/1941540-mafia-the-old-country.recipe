@@ -1,0 +1,17 @@
+# Mafia: The Old Country (Steam appid 1941540, store key steam:1941540)
+#
+# Outside 1.0 (ruling 79, #500, #506): two real views per frame via UE5 stereo emulation in a
+# dxgi.dll proxy; full-width 3840x1080 SBS for Xreal One Pro glasses.
+
+name: Mafia: The Old Country
+stereo-status: build
+stereo-route: build: dxgi proxy for UE5 stereo emulation, full sbs 3840x1080
+stereo-engine: unreal
+stereo-api: dx12
+stereo-mod: none
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-16
+depth-min: 0
+depth-max: 100
+depth-default: 64
