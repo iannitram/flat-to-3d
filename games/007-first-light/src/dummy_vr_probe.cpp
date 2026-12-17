@@ -292,7 +292,7 @@ bool __fastcall HookedGetApplicationOptionBool(const GlacierZString* option_name
 // ---------------------------------------------------------------------------
 
 void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
-    const float ipd_m = ActiveConfig().ipd_metres();
+    const float ipd_m = LiveSeparationMetres();
     WriteField<float>(dummy, hooks::kOffsetDummyIpdPrimaryM, ipd_m);
     WriteField<float>(dummy, hooks::kOffsetDummyIpdSecondaryM, ipd_m);
 
@@ -490,7 +490,7 @@ void InspectAndDriveDummyDevice(void* render_device) {
 
     // Keep IPD and HMD-present gate pinned while stereo3d is active (`#294`, `#296`).
     if (g_desired_stereo3d.load(std::memory_order_relaxed)) {
-        const float ipd_m = ActiveConfig().ipd_metres();
+        const float ipd_m = LiveSeparationMetres();
         WriteField<float>(dummy, hooks::kOffsetDummyIpdPrimaryM, ipd_m);
         WriteField<float>(dummy, hooks::kOffsetDummyIpdSecondaryM, ipd_m);
         if (ReadField<std::uint8_t>(dummy, hooks::kOffsetDummyHmdPresentByte) == 0U) {

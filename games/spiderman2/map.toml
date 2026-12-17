@@ -454,6 +454,33 @@ status = "pending"
 date = "2026-11-16"
 
 [[item]]
+name = "setup models (drawn-instance marks)"
+rem_rva = "0x1796d20"
+kind = "hook"
+prio = 3
+sm2 = "0x2b555e0"
+sig = "48895c24084889742410574883ec30488b02488bf9488901"
+conf = "peer"
+how = "SM2VR f5f99d10 stereo_probe.cpp setupModels() (entry bytes 48895c240848897424105748 83ec30488b02488bf9488901488b4a08c5) and SpidyVR stereo_probe.cpp setupModels at Remastered 0x1796d20: a view's model job setup; job context +8 is the view, +0x340 the list the job marks drawn instances into (copied from view +0x19e0 by this function); 24-byte signature unique in 2.810.0.0 (2026-12-15)"
+status = "verified"
+date = "2026-12-15"
+unique = true
+spidy = "agrees"
+
+[[item]]
+name = "rest compute pass guard"
+rem_rva = "0x1"
+kind = "hook"
+prio = 3
+sm2 = "0x2dd8d20"
+sig = "48895c24085556574154415541564157488dac2410e9ffff"
+conf = "own analysis"
+how = "Disassembly of 0x142dd8d20 (crash stack RVA from VEH): loads global 0xc2c6af0; passes literal 0x98 into BindShaderResources (0x2cceb70) when [rbx+0x1170]==0 or [[rbx+0x18e0]+0x3800]==0 while main view is rested; 24-byte signature unique in 2.810.0.0 (2026-12-16)"
+status = "verified"
+date = "2026-12-16"
+unique = true
+
+[[item]]
 name = "CopyFinal (diag)"
 rem_rva = "0x186cc00"
 kind = "hook"

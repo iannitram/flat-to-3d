@@ -32,6 +32,7 @@ fn recipe(route_id: Option<&str>) -> Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-11-11".into(),
+        depth: Default::default(),
     }
 }
 

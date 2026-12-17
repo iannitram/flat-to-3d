@@ -317,6 +317,15 @@ Each map in `docs/hooks/` or `docs/spiderman2/` records:
 2. **Parallel host engineering (no device blocking):** Once X1 lands, run **X2 (`#431`)**, **A2a (`#433`)**, **A4a (`#436`)**, and **A5 (`#440`)** in parallel, followed immediately by **A1/X3 (`#432`)** -> **A2b (`#434`)** -> **A3 (`#435`)**, **A4b (`#437`)**, **X4 (`#438`, `#439`)**, and **X5 (`#315`, `#129`, `#134`)**.
 3. **Parallel Phase 2 game engineering:** Start **Spider-Man 2 `S2` (`#441`)** (SM2VR fork build & Proton load) and **Death Stranding 2 `D1` (`#443`) + `DR` (`#444`)** immediately, plus **Epic SteamOS launcher research `ER` (`#450`)** in the background for Phase 3.
 
+## Post-1.0 Roadmap
+
+Features deferred until after the 1.0 six-game milestone:
+
+- **SBS-friendly 2D desktop mirror + `3D` menu-bar indicator (`#510`, `after-1.0`):** Keep the Xreal One Pro glasses in `3840x1080` Full-SBS 3D mode (avoiding hardware mode-switch disconnects), while presenting a comfortable fused 2D desktop in the glasses (mirroring a `1920x1080` desktop into both eye halves when no 3D game is fullscreen) instead of cross-eyed split-screen, plus a menu-bar indicator image that reads flat in 2D / superwide modes and pops into 3D via horizontal disparity when in SBS 3D mode.
+  - **Step 1 (`#510`):** Research Xreal community peers and Linux Wayland / KDE Plasma 6 / `gamescope` / PipeWire options.
+- **Xreal One Pro host control (`#512`, `after-1.0`):** Use the imported `169.254.2.1:52999` USB/TCP client (`third_party/xreal/xreal_one_protocol.py` from `btolfa/xreal-deck`) in the app and automated test harness for keep-awake (`SET_WEAR_DETECTION`, `SET_SLEEP_LEVEL`), display/spatial settings, and (pending peer verification) 2D/3D Full-SBS mode switching alongside the Xreal Eye camera without the Android/Unity Xreal SDK.
+- **Additional `after-1.0` backlog:** Planet of Lana (`#45`, `#48`), Forza Horizon 6 (ruling 45), generic DX12 stereo outside the six (`#11`, unless needed as 007 First Light's fallback), Steam Frame OpenXR compatibility (`#12`), Uncharted 3 (`#13`), convergence/pop-out controls (`#4`), big-bucket survey (`#8`), and additional game stores (`#357`–`#359`).
+
 ## Archive: Quest 2 & Zero Company history (to 2026-11-18)
 
 Prior Quest 2 / WiVRn / `flat3d-viewer` work is preserved in git at tag `quest-wivrn-last` (ruling 61) and in `docs/plans/roadmap-v2/progress.md` (Waves 0–6, `WP-00`..`WP-38`). Where any historical note below differs from Phases 1–3 above, Phases 1–3 above govern.

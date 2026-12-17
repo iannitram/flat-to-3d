@@ -343,7 +343,9 @@ mod tests {
 
     #[test]
     fn add_and_remove_wrapper_round_trip_existing_launch_options() {
-        let original = sample_vdf("\t\t\t\t\t\"100\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"MANGOHUD=1 %command% -dx12\"\n\t\t\t\t\t}\n");
+        let original = sample_vdf(
+            "\t\t\t\t\t\"100\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"MANGOHUD=1 %command% -dx12\"\n\t\t\t\t\t}\n",
+        );
         let (updated, record) =
             add_wrapper_to_localconfig(&original, 100, "/opt/bin/flat3d-run").unwrap();
         let updated = updated.unwrap();

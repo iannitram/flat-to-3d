@@ -9,6 +9,9 @@
 //! - Toggle each game's per-game **3D switch** on or off (persisted in `~/.config/flat3d/settings`;
 //!   note there is intentionally *no* manual `Inject` button in the UI because `flat3d-run` applies
 //!   routes automatically when Play is pressed with the glasses in 3D mode).
+//! - Move each 3D-ready game's **depth slider** (3DS style, `0` is flat) and flip its live **3D**
+//!   and **SBS** switches (`SPEC.md` M41, ruling 79), written to the game's per-game live control
+//!   record so its running stereo route applies the change without a restart.
 //! - Press **Undo** on a game to restore any modified game or Proton prefix files back to flat.
 //!
 //! # Purity Invariant
@@ -62,6 +65,27 @@ pub enum Msg {
     UndoPressed(u32),
     /// Result of an asynchronous `undo_game` execution carrying its `UndoResult::summary`.
     UndoDone(Result<String, String>),
+    /// User moved `appid`'s depth slider to `depth` (`SPEC.md` M41, ruling 79).
+    Depth {
+        /// Target Steam application ID.
+        appid: u32,
+        /// New depth value (`0` is flat), clamped by the engine to the recipe's range.
+        depth: u32,
+    },
+    /// User flipped `appid`'s live in-game 3D switch to `on`.
+    Stereo3d {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired in-game 3D switch state.
+        on: bool,
+    },
+    /// User flipped `appid`'s live side-by-side (SBS) switch to `on`.
+    Sbs {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Desired SBS switch state.
+        on: bool,
+    },
 }
 
 /// Engine work requested by [`update`] in response to a [`Msg`].
@@ -81,6 +105,18 @@ pub enum Action {
     },
     /// Revert all recorded Flat to 3D changes for `appid`.
     Undo(u32),
+    /// Write `appid`'s live 3D control change (depth, in-game 3D switch, and/or SBS switch) into
+    /// its per-game control record (`SPEC.md` M41, ruling 79).
+    SetLiveControl {
+        /// Target Steam application ID.
+        appid: u32,
+        /// New depth slider value (`None` leaves the current depth unchanged).
+        depth: Option<u32>,
+        /// New in-game 3D switch state (`None` leaves it unchanged).
+        stereo_3d: Option<bool>,
+        /// New SBS switch state (`None` leaves it unchanged).
+        sbs: Option<bool>,
+    },
 }
 
 /// Applies one [`Msg`] to [`GamesState`] without performing I/O.
@@ -96,6 +132,11 @@ pub enum Action {
 /// - **Post-undo refresh**: `Msg::UndoPressed` clears stale `note` and `error` banners immediately;
 ///   `Msg::UndoDone(Ok(summary))` stores `summary` in `state.note` and triggers `Action::LoadRows`
 ///   under the active `state.filter`.
+/// - **Live control feedback (`SPEC.md` M41)**: `Msg::Depth`, `Msg::Stereo3d`, and `Msg::Sbs` each
+///   update the matching row in memory so the slider and switches respond without lag, then return
+///   one `Action::SetLiveControl`. The engine clamps the depth to the recipe's `depth-min`/
+///   `depth-max` and bumps the record's change counter; `App` reloads rows once the write succeeds
+///   so `depth`, `stereo_3d`, `sbs`, and `control_seq` stay engine-computed.
 pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
     match msg {
         Msg::Rows(Ok(rows)) => {
@@ -131,6 +172,39 @@ pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
         Msg::UndoDone(Err(error)) => {
             state.error = Some(error);
             None
+        }
+        Msg::Depth { appid, depth } => {
+            if let Some(row) = state.rows.iter_mut().find(|row| row.appid == appid) {
+                row.depth = depth;
+            }
+            Some(Action::SetLiveControl {
+                appid,
+                depth: Some(depth),
+                stereo_3d: None,
+                sbs: None,
+            })
+        }
+        Msg::Stereo3d { appid, on } => {
+            if let Some(row) = state.rows.iter_mut().find(|row| row.appid == appid) {
+                row.stereo_3d = on;
+            }
+            Some(Action::SetLiveControl {
+                appid,
+                depth: None,
+                stereo_3d: Some(on),
+                sbs: None,
+            })
+        }
+        Msg::Sbs { appid, on } => {
+            if let Some(row) = state.rows.iter_mut().find(|row| row.appid == appid) {
+                row.sbs = on;
+            }
+            Some(Action::SetLiveControl {
+                appid,
+                depth: None,
+                stereo_3d: None,
+                sbs: Some(on),
+            })
         }
     }
 }

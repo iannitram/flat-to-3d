@@ -1610,6 +1610,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
     NoteDepthFrame();
     LogPresentStack(swap_chain);
     PollGlacierHotkeys();
+    PollLiveControl();
     CompositeEyesIntoBackbuffer(swap_chain);
     CompositeExtraPass(swap_chain);
     CompositeStereoPair(swap_chain);

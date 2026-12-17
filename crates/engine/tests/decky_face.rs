@@ -33,6 +33,21 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
             vec!["switch", "set", "on"],
         ),
         (
+            "setControl",
+            vec![
+                "control",
+                "set",
+                "5",
+                "--depth",
+                "40",
+                "--stereo-3d",
+                "on",
+                "--sbs",
+                "off",
+            ],
+            vec!["control", "set", "--depth", "--stereo-3d", "--sbs"],
+        ),
+        (
             "launch",
             vec![
                 "launch",
@@ -101,6 +116,7 @@ fn every_decky_wrapper_is_listed_and_dispatches_with_main_json() {
             parsed.command,
             AnyCommand::View(_)
                 | AnyCommand::Switch(_)
+                | AnyCommand::Control(_)
                 | AnyCommand::System(_)
                 | AnyCommand::Engine(_)
                 | AnyCommand::Doctor(_)
@@ -209,9 +225,27 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
                 status: "works-now".into(),
                 status_label: "Works now".into(),
                 status_colour: "#2e9e5b".into(),
+                has_recipe: true,
                 switch_on: true,
                 plays_3d: true,
                 flat_reason: None,
+                depth: 40,
+                depth_min: 0,
+                depth_max: 100,
+                depth_default: 40,
+                stereo_3d: true,
+                sbs: true,
+                control_seq: 1,
+            }),
+        ),
+        (
+            "LiveControlState",
+            json!(api::LiveControlState {
+                store_key: "steam:1".into(),
+                depth: 40,
+                stereo_3d: true,
+                sbs: true,
+                seq: 1,
             }),
         ),
         (

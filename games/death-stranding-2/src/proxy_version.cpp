@@ -127,6 +127,12 @@ void LoadIniConfig() {
             params.disable_chromatic_aberration = (val == "0" || val == "false");
         } else if (key == "vsync") {
             params.disable_vsync = (val == "0" || val == "false");
+        } else if (key == "render_scale") {
+            char* end_ptr = nullptr;
+            const float parsed = std::strtof(val.c_str(), &end_ptr);
+            if (end_ptr != val.c_str() && parsed > 0.0f) {
+                params.render_scale = std::clamp(parsed, 0.50f, 1.00f);
+            }
         }
     }
     std::fclose(f);
@@ -136,12 +142,13 @@ void LoadIniConfig() {
         params.aa_off = true;
     }
     g_rig.SetParams(params);
-    Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s ds2_aa_off=%d sbs=%ux%u "
-        "eye=%ux%u",
+    Log("config: loaded ipd_mm=%.2f convergence_m=%.2f stereo_mode=%s ds2_aa_off=%d "
+        "render_scale=%.2f sbs=%ux%u eye=%ux%u",
         params.ipd_mm,
         params.convergence_m,
         params.two_views ? "dual" : "flat",
         params.aa_off ? 1 : 0,
+        params.render_scale,
         params.sbs_width,
         params.sbs_height,
         params.eye_width,

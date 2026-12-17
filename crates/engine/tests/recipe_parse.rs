@@ -1,7 +1,7 @@
 //! Tests for E1a + `#433`: `recipes::parse_recipe`, one recipe file's text to a `Recipe`.
 //! Pure: no files. Value checks (allowed status, api, route id, ...) live in `recipe_check.rs`.
 
-use flat3d_inject::recipes::{parse_recipe, Recipe, RecipeError};
+use flat3d_inject::recipes::{parse_recipe, DepthRange, Recipe, RecipeError};
 
 const GOOD: &str = "\
 # Marvel's Spider-Man 2: port of SpidyVR's stereo screen
@@ -30,6 +30,7 @@ fn good_recipe() -> Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-10-31".into(),
+        depth: Default::default(),
     }
 }
 
@@ -51,6 +52,34 @@ fn optional_route_key_parses_trims_unquotes_and_rejects_duplicates() {
         Err(RecipeError::DuplicateKey {
             key: "route".into(),
             line: 13,
+        })
+    );
+}
+
+#[test]
+fn optional_depth_keys_parse_into_a_range() {
+    let text = format!("{GOOD}depth-min: 10\ndepth-max: 60\ndepth-default: 30\n");
+    let r = parse_recipe(1, &text).unwrap();
+    assert_eq!(
+        r.depth,
+        DepthRange {
+            min: 10,
+            max: 60,
+            default: 30
+        }
+    );
+    // A recipe without depth keys keeps the flat 0..=100 default.
+    assert_eq!(parse_recipe(1, GOOD).unwrap().depth, DepthRange::default());
+}
+
+#[test]
+fn a_non_numeric_depth_value_is_a_bad_value() {
+    let text = format!("{GOOD}depth-max: lots\n");
+    assert_eq!(
+        parse_recipe(1, &text),
+        Err(RecipeError::BadValue {
+            key: "depth-max".into(),
+            value: "lots".into()
         })
     );
 }

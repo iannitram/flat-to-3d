@@ -49,6 +49,9 @@ public:
     /** @brief Switches between automatic 2D pass-through (videos/menus) and 3D SBS gameplay. */
     void set_auto_2d(bool enabled) noexcept;
 
+    /** @brief True when the compositor shows the game's own (mono) frame: force-2D, or auto-2D without force-3D. */
+    bool showing_2d() const noexcept;
+
     /** @brief Restores subclassed `WNDPROC` and drains GPU fence work before shutdown. */
     void stop() noexcept;
 

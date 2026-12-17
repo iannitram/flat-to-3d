@@ -45,6 +45,7 @@ fn recipe() -> Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-11-17".into(),
+        depth: Default::default(),
     }
 }
 

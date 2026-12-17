@@ -212,6 +212,31 @@ void PollGlacierHotkeys() noexcept;
  */
 void RequestStereoModeToggle() noexcept;
 
+/**
+ * @brief Reads `FLAT3D_LIVE_CONTROL` / `FLAT3D_LIVE_DEPTH` once at plugin start, applies the saved
+ *        launch depth, and takes the first control-record sample (`SPEC.md` M41, ruling 79).
+ *
+ * Call once, before `ApplyDummyMode` first runs, so the game's last depth survives a relaunch.
+ */
+void InitLiveControlFromEnvironment() noexcept;
+
+/**
+ * @brief Reads the per-game `flat3d-live 1` control record at most once every
+ *        [`live::kPollIntervalMs`] and applies any newer depth, 3D switch or SBS switch
+ *        (`SPEC.md` M41).
+ *
+ * Called from the present loop; uses a fixed stack buffer so it never allocates on the draw path.
+ * `sbs=0` cannot be honoured live on the fixed `3840x1080` Glacier swapchain, so it logs once that
+ * SBS off requires a restart and keeps SBS (`M40`).
+ */
+void PollLiveControl() noexcept;
+
+/**
+ * @brief Returns the eye separation in metres the route should write to `ZRenderVRDeviceDummy`
+ *        (`+0x10` / `+0x14`), from the live control record's depth (or the saved launch depth).
+ */
+[[nodiscard]] float LiveSeparationMetres() noexcept;
+
 #ifdef _WIN32
 /** @brief The game's D3D12 device, once its direct queue was seen (nullptr before). */
 /** @brief Two-pass debug: the engine texture (ZRenderTexture2D*) the extra scene pass rendered into, or nullptr. */

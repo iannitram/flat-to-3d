@@ -431,6 +431,25 @@ pub struct SwitchState {
     pub on: bool,
 }
 
+/// Per-game live 3D control state (`SPEC.md` M41, ruling 79) returned by `flat3d-inject control
+/// get` / `control set` and embedded in every [`GameRow`].
+///
+/// Mirrors [`crate::live_control::LiveControl`] plus the game's [`crate::recipes::StoreKey`] so the
+/// faces and the CLI share one depth / `stereo_3d` / `sbs` / change-counter schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveControlState {
+    /// Canonical store-qualified game key (`"steam:<appid>"` or `"epic:<name>"`).
+    pub store_key: String,
+    /// Current depth slider value (`0` is flat), clamped to the recipe's depth range.
+    pub depth: u32,
+    /// `true` while the in-game 3D switch is on.
+    pub stereo_3d: bool,
+    /// `true` while the in-game SBS switch is on.
+    pub sbs: bool,
+    /// Monotonic change counter, bumped by every control change.
+    pub seq: u64,
+}
+
 /// Summary of files written/removed and commands executed by `flat3d-inject install` or
 /// `flat3d-inject uninstall`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

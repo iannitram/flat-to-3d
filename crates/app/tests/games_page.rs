@@ -10,9 +10,17 @@ fn row(appid: u32, on: bool) -> GameRow {
         status: "works-now".into(),
         status_label: "Works now".into(),
         status_colour: "#2e9e5b".into(),
+        has_recipe: true,
         switch_on: on,
         plays_3d: on,
         flat_reason: None,
+        depth: 0,
+        depth_min: 0,
+        depth_max: 100,
+        depth_default: 0,
+        stereo_3d: true,
+        sbs: true,
+        control_seq: 0,
     }
 }
 
@@ -124,4 +132,103 @@ fn undo_failed_shows_the_error() {
     let mut s = GamesState::default();
     assert_eq!(update(&mut s, Msg::UndoDone(Err("no record".into()))), None);
     assert_eq!(s.error.as_deref(), Some("no record"));
+}
+
+#[test]
+fn the_depth_slider_shows_at_once_and_is_asked_for() {
+    let mut s = GamesState {
+        rows: vec![row(1, true), row(2, true)],
+        ..GamesState::default()
+    };
+    assert_eq!(
+        update(
+            &mut s,
+            Msg::Depth {
+                appid: 2,
+                depth: 55
+            }
+        ),
+        Some(Action::SetLiveControl {
+            appid: 2,
+            depth: Some(55),
+            stereo_3d: None,
+            sbs: None
+        })
+    );
+    assert_eq!(s.rows[0].depth, 0);
+    assert_eq!(s.rows[1].depth, 55);
+}
+
+#[test]
+fn the_3d_switch_shows_at_once_and_is_asked_for() {
+    let mut s = GamesState {
+        rows: vec![row(1, true), row(2, true)],
+        ..GamesState::default()
+    };
+    assert_eq!(
+        update(
+            &mut s,
+            Msg::Stereo3d {
+                appid: 1,
+                on: false
+            }
+        ),
+        Some(Action::SetLiveControl {
+            appid: 1,
+            depth: None,
+            stereo_3d: Some(false),
+            sbs: None
+        })
+    );
+    assert!(!s.rows[0].stereo_3d);
+    assert!(s.rows[1].stereo_3d);
+}
+
+#[test]
+fn the_sbs_switch_shows_at_once_and_is_asked_for() {
+    let mut s = GamesState {
+        rows: vec![row(1, true)],
+        ..GamesState::default()
+    };
+    assert_eq!(
+        update(
+            &mut s,
+            Msg::Sbs {
+                appid: 1,
+                on: false
+            }
+        ),
+        Some(Action::SetLiveControl {
+            appid: 1,
+            depth: None,
+            stereo_3d: None,
+            sbs: Some(false)
+        })
+    );
+    assert!(!s.rows[0].sbs);
+}
+
+#[test]
+fn a_live_control_for_an_unknown_game_is_still_asked_for() {
+    let mut s = GamesState {
+        rows: vec![row(1, true)],
+        ..GamesState::default()
+    };
+    assert_eq!(
+        update(
+            &mut s,
+            Msg::Depth {
+                appid: 9,
+                depth: 12
+            }
+        ),
+        Some(Action::SetLiveControl {
+            appid: 9,
+            depth: Some(12),
+            stereo_3d: None,
+            sbs: None
+        })
+    );
+    assert_eq!(s.rows.len(), 1);
+    assert_eq!(s.rows[0].depth, 0);
 }

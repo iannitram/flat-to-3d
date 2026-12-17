@@ -224,7 +224,7 @@ impl Journal {
     pub fn appid(&self) -> u32 {
         match &self.key {
             StoreKey::Steam(appid) => *appid,
-            StoreKey::Epic(_) => 0,
+            StoreKey::Epic(_) | StoreKey::Native(_) => 0,
         }
     }
 
@@ -873,6 +873,7 @@ pub fn record_path_keyed(data_dir: &Path, key: &StoreKey) -> PathBuf {
     match key {
         StoreKey::Steam(appid) => data_dir.join("undo").join(format!("{appid}.txt")),
         StoreKey::Epic(app_name) => data_dir.join("undo").join(format!("epic-{app_name}.txt")),
+        StoreKey::Native(id) => data_dir.join("undo").join(format!("native-{id}.txt")),
     }
 }
 
