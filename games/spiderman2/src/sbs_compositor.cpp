@@ -1275,6 +1275,7 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                             g_ui_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                             g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
                             g_ui_touch_a.store(g_ui_last_touch_frame, std::memory_order_relaxed);
+                            g_reacquire_ui = false;
                         } else if (g_mono_tex && t.pResource == g_mono_tex.Get()) {
                             g_mono_state = t.StateAfter;
                             g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
@@ -1472,17 +1473,13 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
         const uint64_t last_touch = g_all_tracked.load(std::memory_order_relaxed)
             ? g_ui_touch_a.load(std::memory_order_relaxed)
             : g_ui_last_touch_frame;
-        if (g_ui_tex && cur_frame > last_touch + 30) {
-            g_ui_tex.Reset();
-            g_ui_last_touch_frame = 0;
-            g_ui_ptr.store(nullptr, std::memory_order_relaxed);
-            g_ui_touch_a.store(0, std::memory_order_relaxed);
+        if (!g_reacquire_ui && g_ui_tex && cur_frame > last_touch + 120) {
             g_reacquire_ui = true;
             g_reacquire_start_frame = cur_frame;
             g_reacquire_count = 0;
             for (auto& c : g_reacquire_cands) c.res.Reset();
             refresh_all_tracked();
-            Logger::instance().write("[flat3d-sm2] stale Coherent UI overlay reset; re-acquiring");
+            Logger::instance().write("[flat3d-sm2] stale Coherent UI overlay check; non-destructive re-scan");
         }
         bool do_reacquire_scan = false;
         ReacquireCand snap_cands[8]{};
@@ -1620,6 +1617,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                             "[flat3d-sm2] re-acquired Coherent UI overlay res=%p (a0=%u nonblack=%u)",
                             winner, win_a0, win_nb);
                     } else {
+                        g_reacquire_ui = false;
                         g_reacquire_start_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                         g_reacquire_count = 0;
                         for (auto& c : g_reacquire_cands) c.res.Reset();
@@ -1900,6 +1898,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                 cl->RSSetScissorRects(1, &sc_r);
                                 D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_r = srv_gpu;
                                 srv_gpu_r.ptr += static_cast<UINT64>(2) * g_ui_blend.srv_inc;
+                                cl->SetDescriptorHeaps(1, heaps);
                                 cl->SetGraphicsRootDescriptorTable(0, srv_gpu_r);
                                 cl->DrawInstanced(3, 1, 0, 0);
 
