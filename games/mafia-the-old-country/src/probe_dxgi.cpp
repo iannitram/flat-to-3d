@@ -132,6 +132,8 @@ double ReadIniDouble(const char* key, double fallback) {
 std::atomic<float*> g_eye_offset_m{nullptr};  // settings +0x100: eye offset per eye, metres (read live by slot 11)
 double g_convergence_m = 0.0;
 bool g_fov_from_game = true;
+std::atomic<bool> g_swap_eyes{false};
+std::atomic<bool> g_bypass{false};
 using CalcOffsetFn = void (*)(void* self, int view_index, double* view_rotation, float world_to_meters, double* view_location);
 using ProjFn = double* (*)(void* self, double* out, int view_index);
 CalcOffsetFn g_orig_calc = nullptr;
@@ -144,7 +146,12 @@ std::uintptr_t g_device_vtable_copy[1 + 128]{};
 // Slot 11 CalculateStereoViewOffset: keeps the engine's eye offset (via settings +0x100) and probes the caller's
 // FMinimalViewInfo for the live game camera FOV (in UE5, FMinimalViewInfo.FOV follows Rotation at +0x18).
 void HookedCalcOffset(void* self, int view_index, double* view_rotation, float world_to_meters, double* view_location) {
-    g_orig_calc(self, view_index, view_rotation, world_to_meters, view_location);
+    if (g_bypass.load(std::memory_order_relaxed)) {
+        g_orig_calc(self, view_index, view_rotation, world_to_meters, view_location);
+        return;
+    }
+    const int eff_view = g_swap_eyes.load(std::memory_order_relaxed) ? (view_index ^ 1) : view_index;
+    g_orig_calc(self, eff_view, view_rotation, world_to_meters, view_location);
     if ((view_index == 0 || view_index == 1) && view_rotation != nullptr) {
         const auto ret_rva = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_base;
         float fov18 = std::numeric_limits<float>::quiet_NaN();
@@ -173,6 +180,7 @@ void HookedCalcOffset(void* self, int view_index, double* view_rotation, float w
 // in both eyes: M[2][0] = sign * M[0][0] * eye_offset / convergence (left eye = view 0 = -1, as slot 11 shifts it left).
 double* HookedProjection(void* self, double* out, int view_index) {
     double* m = g_orig_proj(self, out, view_index);
+    if (g_bypass.load(std::memory_order_relaxed)) return m;
     if (m != nullptr && (view_index == 0 || view_index == 1)) {
         const double orig_m00 = m[0];
         const double orig_m11 = m[5];
@@ -187,7 +195,8 @@ double* HookedProjection(void* self, double* out, int view_index) {
             m[5] = m[0] * aspect;
         }
         const float* eo = g_eye_offset_m.load(std::memory_order_acquire);
-        const int sign = view_index == 0 ? -1 : 1;
+        int sign = view_index == 0 ? -1 : 1;
+        if (g_swap_eyes.load(std::memory_order_relaxed)) sign = -sign;
         if (eo != nullptr && g_convergence_m > 0.0) {
             m[8] = sign * m[0] * static_cast<double>(*eo) / g_convergence_m;
         }
@@ -342,15 +351,20 @@ int SwapEngineVtable(std::uintptr_t engine) {
 
 DWORD WINAPI Worker(LPVOID) {
     g_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    const bool init = GetFileAttributesW((g_dir + L"mafia_init_hmd.flag").c_str()) != INVALID_FILE_ATTRIBUTES;
-    DWORD delay_ms = 20000;
+    const bool enabled = ReadIniDouble("enabled", 1.0) != 0.0;
+    const double cfg_delay = ReadIniDouble("init_delay_ms", 20000.0);
+    g_swap_eyes.store(ReadIniDouble("swap_eyes", 0.0) != 0.0, std::memory_order_relaxed);
+    DWORD delay_ms = (cfg_delay >= 1000.0 && cfg_delay <= 120000.0) ? static_cast<DWORD>(cfg_delay) : 20000;
     if (FILE* f = _wfopen((g_dir + L"mafia_init_hmd.flag").c_str(), L"rb")) {
         char buf[32]{};
         if (std::fgets(buf, sizeof(buf), f) != nullptr && std::atoi(buf) > 1000) delay_ms = static_cast<DWORD>(std::atoi(buf));
         std::fclose(f);
     }
+    const bool init = enabled && delay_ms > 0;
     g_delay_ms = delay_ms;
-    Log("probe: base=%p init_hmd=%d delay_ms=%lu cmdline=%ls", reinterpret_cast<void*>(g_base), init ? 1 : 0, delay_ms, GetCommandLineW());
+    Log("mafia: base=%p enabled=%d init_hmd=%d delay_ms=%lu swap_eyes=%d",
+        reinterpret_cast<void*>(g_base), enabled ? 1 : 0, init ? 1 : 0, delay_ms,
+        g_swap_eyes.load(std::memory_order_relaxed) ? 1 : 0);
     std::uintptr_t engine = 0;
     const DWORD t0 = GetTickCount();
     for (int i = 0; i < 1200 && engine == 0; ++i) {
@@ -367,35 +381,55 @@ DWORD WINAPI Worker(LPVOID) {
         Log("probe: engine vtable swapped (%d slots); main tid %lu", n, g_main_tid);
         called = true;  // the game-thread hook makes the call
     }
-    for (int s = 0; s < 600; ++s) {
+    bool f8_down = false, f9_down = false;
+    int tick = 0;
+    for (;;) {
         const std::uintptr_t dev = LoadPtr(engine + kStereoDeviceOffset);
-        if (init && !called && GetTickCount() - t0 >= delay_ms) {
-            called = true;
-            if (dev != 0) {
-                Log("probe: device already present (%p); not calling InitializeHMDDevice", reinterpret_cast<void*>(dev));
-            } else if (!Readable(g_base + kInitHmdRva, sizeof(kInitHmdPrologue)) ||
-                       std::memcmp(reinterpret_cast<const void*>(g_base + kInitHmdRva), kInitHmdPrologue, sizeof(kInitHmdPrologue)) != 0) {
-                Log("probe: InitializeHMDDevice prologue does not match this build; not calling it");
-            } else {
-                Log("probe: worker-thread call is off; the game-thread hook makes the call");
+        const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (f8 && !f8_down) {
+            const bool swap = !g_swap_eyes.load(std::memory_order_relaxed);
+            g_swap_eyes.store(swap, std::memory_order_relaxed);
+            Log("hotkey F8: swap_eyes=%d", swap ? 1 : 0);
+        }
+        if (f9 && !f9_down) {
+            const bool bypass = !g_bypass.load(std::memory_order_relaxed);
+            g_bypass.store(bypass, std::memory_order_relaxed);
+            SetStereoActive(!bypass && dev != 0);
+            Log("hotkey F9: %s", bypass ? "bypass (flat)" : "stereo active");
+        }
+        f8_down = f8;
+        f9_down = f9;
+
+        if ((tick % 10) == 0) {
+            const int s = tick / 10;
+            if (init && !called && GetTickCount() - t0 >= delay_ms) {
+                called = true;
+                if (dev != 0) {
+                    Log("probe: device already present (%p); not calling InitializeHMDDevice", reinterpret_cast<void*>(dev));
+                } else if (!Readable(g_base + kInitHmdRva, sizeof(kInitHmdPrologue)) ||
+                           std::memcmp(reinterpret_cast<const void*>(g_base + kInitHmdRva), kInitHmdPrologue, sizeof(kInitHmdPrologue)) != 0) {
+                    Log("probe: InitializeHMDDevice prologue does not match this build; not calling it");
+                } else {
+                    Log("probe: worker-thread call is off; the game-thread hook makes the call");
+                }
+            }
+            if (s == 20) {
+                for (int i = 0; i < kMaxSlots; ++i) {
+                    const std::uint32_t m = g_main_counts[i].load(), o = g_other_counts[i].load();
+                    if (m || o) Log("probe: slot %d main=%u other=%u", i, m, o);
+                }
+            }
+            static std::uintptr_t last = 1;
+            if (dev != last) {
+                Log("probe: t=%lu ms device=%p vtable_rva=0x%llx", GetTickCount() - t0, reinterpret_cast<void*>(dev),
+                    static_cast<unsigned long long>(dev ? LoadPtr(dev) - g_base : 0));
+                last = dev;
             }
         }
-        if (s == 20) {
-            for (int i = 0; i < kMaxSlots; ++i) {
-                const std::uint32_t m = g_main_counts[i].load(), o = g_other_counts[i].load();
-                if (m || o) Log("probe: slot %d main=%u other=%u", i, m, o);
-            }
-        }
-        static std::uintptr_t last = 1;
-        if (dev != last) {
-            Log("probe: t=%lu ms device=%p vtable_rva=0x%llx", GetTickCount() - t0, reinterpret_cast<void*>(dev),
-                static_cast<unsigned long long>(dev ? LoadPtr(dev) - g_base : 0));
-            last = dev;
-        }
-        Sleep(500);
+        ++tick;
+        Sleep(50);
     }
-    Log("probe: done");
-    return 0;
 }
 
 }  // namespace
