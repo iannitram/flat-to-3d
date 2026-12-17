@@ -1,6 +1,6 @@
 # 007 First Light — Glacier `stereo3d` & `3840x1080` Full-SBS Plugin (`Retail/dinput8.dll`)
 
-Standalone C++20 Windows x64 `dinput8.dll` proxy plugin for **007 First Light** (`steam:3768760`, IO Interactive Glacier Engine, Direct3D 12 under Proton / `vkd3d-proton`), built for the Xreal One Pro `3840x1080` Full-SBS display (`1920x1080` per eye; [SPEC.md](../../SPEC.md) M31 and M40; issues `#291`, `#294`, `#295`, `#296`, `#298`; rulings 7, 21, 44, 52, 56, 57, 64, 66, 67, 70, 74, 75, 77).
+Standalone C++20 Windows x64 `dinput8.dll` proxy plugin for **007 First Light** (`steam:3768760`, IO Interactive Glacier Engine, Direct3D 12 under Proton / `vkd3d-proton`), built for the Xreal One Pro `3840x1080` Full-SBS display (`1920x1080` per eye; [SPEC.md](../../SPEC.md) M31 and M40; issues `#291`, `#294`, `#295`, `#296`, `#298`, `#505`; rulings 7, 21, 44, 52, 56, 57, 64, 66, 67, 70, 74, 75, 77).
 
 ## Licence & Open-Source Provenance
 
@@ -24,6 +24,11 @@ Standalone C++20 Windows x64 `dinput8.dll` proxy plugin for **007 First Light** 
 4. **Loader-Side DXGI Swapchain & `3840x1080` Full-SBS Compositor (`src/sbs_present.cpp`, `#295` F4):**
    - Hooks `dxgi.dll` `CreateDXGIFactory` and `CreateDXGIFactory1` (both PE64 IAT and `IDXGIFactory2` COM vtable slots `CreateSwapChain` [10] and `CreateSwapChainForHwnd` [15] — zero executable RVA, matching Row 15).
    - Intercepts `IDXGISwapChain::Present`, composites `1920x1080` left/right eye surfaces into `x = [0..1920)` and `x = [1920..3840)` of the `3840x1080` D3D12 backbuffer when Glacier's mirror draws a single eye, and subclasses the game `HWND` for `1920x1080` client-rect aspect spoofing.
+5. **Per-game `flat3d-live 1` Control Record (`src/live_control.cpp`, `#505`, SPEC M41, ruling 79):**
+   - At plugin start, reads the record's Wine `Z:` path from `FLAT3D_LIVE_CONTROL` and the game's saved depth from `FLAT3D_LIVE_DEPTH` (both passed by `flat3d-run`, `crates/engine/src/wrapper.rs`) and applies the saved depth, so the game's last depth survives a relaunch.
+   - The present loop polls the record at most once every 750 ms with a fixed stack buffer (no allocation on the draw path). A newer `seq` applies the depth slider to eye separation (`ipd_mm * depth / 100`, `0` is flat), the `stereo-3d` switch (`0` gives zero separation so both halves show the centre view), and the `sbs` switch.
+   - `sbs=0` cannot be honoured live on the fixed `3840x1080` Glacier swapchain, so it keeps SBS and logs once that SBS off requires a restart (`M40`); the faces show that notice.
+   - The parser (`include/glaciersbs/live_control.hpp`) is pure C++20 and host-tested in `tools/re/test_007_live_control.py`.
 
 ## Verified Hook Summary (`docs/hooks/3768760-007-first-light.md`)
 

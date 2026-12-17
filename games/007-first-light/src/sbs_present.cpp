@@ -384,6 +384,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain,
                                         UINT sync_interval,
                                         UINT flags) {
     PollGlacierHotkeys();
+    PollLiveControl();
     CompositeEyesIntoBackbuffer(swap_chain);
 
     const std::uint64_t n = g_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
