@@ -12,7 +12,7 @@ use crate::glasses_page::{GlassesMessage, GlassesPageState};
 use crate::theme;
 use flat3d_inject::api::GlassesState;
 use flat3d_inject::face::desktop;
-use flat3d_inject::xreal_host::XrealDisplayMode;
+use flat3d_inject::xreal_host::{FirmwareStatus, XrealDisplayMode};
 use iced::border::Radius;
 use iced::widget::{button, column, container, row, scrollable, slider, text, toggler, Space};
 use iced::{Alignment, Background, Border, Color, Element, Length};
@@ -35,10 +35,11 @@ pub fn view_cards<'a>(
     glasses_detail: &'a str,
 ) -> Element<'a, GlassesMessage> {
     let profile_card = view_profile_card(glasses, glasses_detail);
+    let firmware_card = view_firmware_card(state);
     let calibration_card = view_calibration_card(state);
     let host_card = view_host_card(state);
 
-    column![profile_card, calibration_card, host_card]
+    column![profile_card, firmware_card, calibration_card, host_card]
         .spacing(16)
         .width(Length::Fill)
         .into()
@@ -93,6 +94,109 @@ fn view_profile_card<'a>(
     let mut content = column![header].spacing(10);
     if !detail_line.is_empty() {
         content = content.push(text(detail_line).size(14).color(theme::TEXT_MUTED));
+    }
+
+    container(content)
+        .padding(16)
+        .width(Length::Fill)
+        .style(theme::card_style(false))
+        .into()
+}
+
+fn view_firmware_card(state: &GlassesPageState) -> Element<'_, GlassesMessage> {
+    let check_btn = if state.firmware_loading {
+        button(text(desktop::FIRMWARE_CHECKING).size(13))
+            .padding([6, 12])
+            .style(theme::secondary_button_style())
+    } else {
+        button(text(desktop::FIRMWARE_CHECK_BUTTON).size(13))
+            .padding([6, 12])
+            .style(theme::secondary_button_style())
+            .on_press(GlassesMessage::CheckFirmware)
+    };
+
+    let header = row![
+        text(desktop::FIRMWARE_HEADING)
+            .size(18)
+            .color(theme::TEXT_PRIMARY),
+        Space::new().width(Length::Fill),
+        check_btn,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(12);
+
+    let installed_widget: Element<'_, GlassesMessage> =
+        if state.firmware_loading && state.firmware.installed.is_none() {
+            container(text(desktop::FIRMWARE_CHECKING).size(13))
+                .padding([4, 10])
+                .style(theme::pill_style(theme::TEXT_MUTED))
+                .into()
+        } else if state.firmware.status == FirmwareStatus::UpdateAvailable {
+            if let Some(ver) = state.firmware.installed.as_deref() {
+                button(text(desktop::format_firmware_installed_update(ver)).size(13))
+                    .padding([6, 12])
+                    .style(theme::danger_button_style())
+                    .on_press(GlassesMessage::OpenFirmwareDownload)
+                    .into()
+            } else {
+                container(text(desktop::FIRMWARE_NOT_DETECTED).size(13))
+                    .padding([4, 10])
+                    .style(theme::pill_style(theme::TEXT_MUTED))
+                    .into()
+            }
+        } else if state.firmware.status == FirmwareStatus::UpToDate {
+            if let Some(ver) = state.firmware.installed.as_deref() {
+                row![
+                    container(text(ver).size(13))
+                        .padding([4, 10])
+                        .style(theme::pill_style(theme::STATUS_READY)),
+                    container(text(desktop::FIRMWARE_UP_TO_DATE).size(13))
+                        .padding([4, 10])
+                        .style(theme::pill_style(theme::STATUS_READY)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                container(text(desktop::FIRMWARE_NOT_DETECTED).size(13))
+                    .padding([4, 10])
+                    .style(theme::pill_style(theme::TEXT_MUTED))
+                    .into()
+            }
+        } else {
+            let label = state
+                .firmware
+                .installed
+                .as_deref()
+                .unwrap_or(desktop::FIRMWARE_NOT_DETECTED);
+            container(text(label).size(13))
+                .padding([4, 10])
+                .style(theme::pill_style(theme::TEXT_MUTED))
+                .into()
+        };
+
+    let installed_row = row![
+        text(desktop::FIRMWARE_INSTALLED_LABEL)
+            .size(14)
+            .color(theme::TEXT_PRIMARY),
+        installed_widget,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(10);
+
+    let mut content = column![header, installed_row].spacing(10);
+
+    if let Some(latest) = state.firmware.latest.as_deref() {
+        let latest_text = desktop::format_firmware_latest(latest, state.firmware.source_online);
+        let latest_row = row![
+            text(desktop::FIRMWARE_LATEST_LABEL)
+                .size(14)
+                .color(theme::TEXT_PRIMARY),
+            text(latest_text).size(14).color(theme::TEXT_MUTED),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(10);
+        content = content.push(latest_row);
     }
 
     container(content)

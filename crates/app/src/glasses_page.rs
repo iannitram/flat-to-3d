@@ -6,7 +6,8 @@
 //! while emitting declarative [`GlassesEffect`] values. Zero I/O happens here.
 
 use flat3d_inject::xreal_host::{
-    apply_host_command, XrealDisplayMode, XrealHostCommand, XrealHostState,
+    apply_host_command, FirmwareInfo, XrealDisplayMode, XrealHostCommand, XrealHostState,
+    XREAL_OTA_URL,
 };
 
 /// Maximum brightness percentage accepted by Xreal host controls.
@@ -25,6 +26,10 @@ pub struct GlassesPageState {
     pub swap_eyes: bool,
     /// Whether the interactive SBS calibration preview viewport is active.
     pub sbs_preview_active: bool,
+    /// Latest installed vs. online Xreal One Pro firmware check result.
+    pub firmware: FirmwareInfo,
+    /// `true` while an asynchronous firmware probe is in flight.
+    pub firmware_loading: bool,
 }
 
 impl Default for GlassesPageState {
@@ -41,6 +46,11 @@ impl Default for GlassesPageState {
             show_crosshair: true,
             swap_eyes: false,
             sbs_preview_active: true,
+            firmware: FirmwareInfo {
+                download_url: XREAL_OTA_URL.to_string(),
+                ..FirmwareInfo::default()
+            },
+            firmware_loading: false,
         }
     }
 }
@@ -64,6 +74,12 @@ pub enum GlassesMessage {
     ToggleSwapEyes(bool),
     /// User toggled the interactive SBS calibration preview on or off.
     ToggleCalibrationPreview(bool),
+    /// User requested a fresh installed + online firmware check.
+    CheckFirmware,
+    /// Engine returned the latest installed + online firmware check result.
+    FirmwareLoaded(FirmwareInfo),
+    /// User clicked the red outdated-firmware alert to open the official download page.
+    OpenFirmwareDownload,
 }
 
 /// Declarative side-effect emitted by [`update`] when a host command must be sent to the engine.
@@ -71,6 +87,10 @@ pub enum GlassesMessage {
 pub enum GlassesEffect {
     /// Forward an [`XrealHostCommand`] to the engine's Xreal host bridge.
     ApplyHostCommand(XrealHostCommand),
+    /// Probe the glasses' installed firmware and check the latest online release.
+    CheckFirmware,
+    /// Open an external `https://` URL in the user's browser.
+    OpenUrl(String),
 }
 
 /// Pure reducer applying one [`GlassesMessage`] to [`GlassesPageState`].
@@ -124,6 +144,23 @@ pub fn update(state: &mut GlassesPageState, msg: GlassesMessage) -> Vec<GlassesE
         GlassesMessage::ToggleCalibrationPreview(active) => {
             state.sbs_preview_active = active;
             vec![]
+        }
+        GlassesMessage::CheckFirmware => {
+            state.firmware_loading = true;
+            vec![GlassesEffect::CheckFirmware]
+        }
+        GlassesMessage::FirmwareLoaded(info) => {
+            state.firmware_loading = false;
+            state.firmware = info;
+            vec![]
+        }
+        GlassesMessage::OpenFirmwareDownload => {
+            let url = if state.firmware.download_url.is_empty() {
+                XREAL_OTA_URL.to_string()
+            } else {
+                state.firmware.download_url.clone()
+            };
+            vec![GlassesEffect::OpenUrl(url)]
         }
     }
 }

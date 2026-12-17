@@ -312,3 +312,52 @@ fn stereo_xray_flow_applies_depth_saves_preset_exports_diagnostics_and_renders()
         other => panic!("expected ExportDiagnostics, got {other:?}"),
     }
 }
+
+#[test]
+fn glasses_firmware_check_opens_download_when_behind_and_renders_all_states() {
+    use flat3d_app::view_glasses_page;
+    use flat3d_inject::api::GlassesState;
+    use flat3d_inject::xreal_host::{FirmwareInfo, FirmwareStatus, XREAL_OTA_URL};
+
+    let mut state = GlassesPageState::default();
+    assert_eq!(
+        glasses_page::update(&mut state, GlassesMessage::CheckFirmware),
+        vec![GlassesEffect::CheckFirmware]
+    );
+    assert!(state.firmware_loading);
+
+    let behind = FirmwareInfo {
+        installed: Some("1.7.0.20250925155123".into()),
+        latest: Some("1.9.2".into()),
+        status: FirmwareStatus::UpdateAvailable,
+        download_url: XREAL_OTA_URL.into(),
+        source_online: false,
+        detail: "Installed firmware 1.7.0.20250925155123".into(),
+    };
+    assert!(glasses_page::update(&mut state, GlassesMessage::FirmwareLoaded(behind)).is_empty());
+    assert!(!state.firmware_loading);
+    assert_eq!(state.firmware.status, FirmwareStatus::UpdateAvailable);
+
+    assert_eq!(
+        glasses_page::update(&mut state, GlassesMessage::OpenFirmwareDownload),
+        vec![GlassesEffect::OpenUrl(XREAL_OTA_URL.to_string())]
+    );
+    let _ = view_glasses_page::view_cards(&state, Some(GlassesState::Normal), "card0-DP-1");
+
+    let up_to_date = FirmwareInfo {
+        installed: Some("1.9.2".into()),
+        latest: Some("1.9.2".into()),
+        status: FirmwareStatus::UpToDate,
+        download_url: XREAL_OTA_URL.into(),
+        source_online: true,
+        detail: "Installed firmware 1.9.2".into(),
+    };
+    assert!(
+        glasses_page::update(&mut state, GlassesMessage::FirmwareLoaded(up_to_date)).is_empty()
+    );
+    let _ = view_glasses_page::view_cards(&state, Some(GlassesState::ThreeD), "card0-DP-1");
+
+    let unknown = FirmwareInfo::default();
+    assert!(glasses_page::update(&mut state, GlassesMessage::FirmwareLoaded(unknown)).is_empty());
+    let _ = view_glasses_page::view_cards(&state, None, "");
+}

@@ -11,7 +11,9 @@ use flat3d_inject::presets::PresetStore;
 use flat3d_inject::recipes::StoreKey;
 use flat3d_inject::rows::GameRow;
 use flat3d_inject::stereo_xray::{self, ComfortVerdict, XrayReport};
-use flat3d_inject::xreal_host::{load_host_prefs, save_host_prefs, XrealHostCommand};
+use flat3d_inject::xreal_host::{
+    check_firmware, load_host_prefs, save_host_prefs, FirmwareInfo, XrealHostCommand,
+};
 use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, steam, switches, sys, undo};
 use std::future::Future;
 use std::io::Read;
@@ -274,6 +276,16 @@ pub fn perform_at(p: &EnginePaths, effect: Effect) -> Message {
             ceiling_deg,
             current_depth,
         ))),
+        Effect::CheckFirmware => {
+            let mut runner = exec::SystemRunner;
+            let info = check_firmware(p, &mut runner);
+            Message::Glasses(crate::glasses_page::GlassesMessage::FirmwareLoaded(info))
+        }
+        Effect::OpenUrl(url) => {
+            let mut runner = exec::SystemRunner;
+            desktop::open_external_url(&mut runner, &url);
+            Message::Noop
+        }
         Effect::Copy(_) => Message::Noop,
     }
 }
@@ -300,7 +312,12 @@ fn error_message(effect: &Effect, text: String) -> Message {
         Effect::LoadLogs => Message::Logs(logs_page::Msg::Failed(text)),
         Effect::ExportDiagnostics(_) => Message::Logs(logs_page::Msg::ExportDone(Err(text))),
         Effect::AnalyzeScreenshot { .. } => Message::Xray(xray_page::XrayMsg::Analyzed(Err(text))),
-        Effect::ApplyHostCommand(_) | Effect::Notify(_) | Effect::Copy(_) => Message::Noop,
+        Effect::CheckFirmware => Message::Glasses(
+            crate::glasses_page::GlassesMessage::FirmwareLoaded(FirmwareInfo::default()),
+        ),
+        Effect::ApplyHostCommand(_) | Effect::OpenUrl(_) | Effect::Notify(_) | Effect::Copy(_) => {
+            Message::Noop
+        }
     }
 }
 

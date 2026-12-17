@@ -168,6 +168,25 @@ pub const ONBOARDING_HEADING: &str = "Quick Start Checklist";
 pub const GAMEPAD_HINT: &str =
     "D-Pad / Arrows: navigate • A / Enter: activate • LB/RB: switch tabs";
 
+/// Section heading for Xreal One Pro firmware detection on the **Glasses** tab.
+pub const FIRMWARE_HEADING: &str = "Glasses Firmware";
+/// Label for the installed firmware version readout.
+pub const FIRMWARE_INSTALLED_LABEL: &str = "Installed:";
+/// Label for the latest known firmware version readout.
+pub const FIRMWARE_LATEST_LABEL: &str = "Latest:";
+/// Status text shown while probing the glasses firmware over USB.
+pub const FIRMWARE_CHECKING: &str = "Checking…";
+/// Status text shown when the glasses USB control channel is unreachable.
+pub const FIRMWARE_NOT_DETECTED: &str = "Not detected";
+/// Suffix shown when installed firmware matches or exceeds the latest release.
+pub const FIRMWARE_UP_TO_DATE: &str = "Up to date";
+/// Suffix on the clickable red alert when a newer firmware release is available.
+pub const FIRMWARE_UPDATE_ACTION: &str = "Update available — Open download";
+/// Button label to re-probe installed and online firmware versions.
+pub const FIRMWARE_CHECK_BUTTON: &str = "Check";
+/// Suffix shown next to the latest firmware version when using the cached display profile.
+pub const FIRMWARE_CACHED_SUFFIX: &str = "(cached)";
+
 /// Single step in the **Setup** tab's guided Quick Start Checklist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnboardingStep {
@@ -671,6 +690,30 @@ pub fn send_desktop_notification(
         notif.body.clone(),
     ];
     let _ = runner.run(&cmd);
+}
+
+/// Formats the clickable red installed-firmware alert when an update is available.
+pub fn format_firmware_installed_update(version: &str) -> String {
+    format!("{version} — {FIRMWARE_UPDATE_ACTION}")
+}
+
+/// Formats the latest firmware version readout with a cached indicator when offline.
+pub fn format_firmware_latest(version: &str, online: bool) -> String {
+    if online {
+        version.to_string()
+    } else {
+        format!("{version} {FIRMWARE_CACHED_SUFFIX}")
+    }
+}
+
+/// Opens an external `https://` URL in the user's default browser via `xdg-open`.
+pub fn open_external_url(runner: &mut dyn crate::exec::CommandRunner, url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return false;
+    }
+    let cmd = vec!["xdg-open".to_string(), trimmed.to_string()];
+    runner.run(&cmd).success
 }
 
 /// Atomically writes a formatted diagnostics bundle into `<state_dir>/flat3d-diagnostics.txt`

@@ -254,6 +254,10 @@ pub enum Effect {
         /// Optional `(current, min, max)` M41 depth tuple for Auto-Depth recommendation.
         current_depth: Option<(u32, u32, u32)>,
     },
+    /// Probe connected Xreal One Pro glasses for installed firmware and check the latest online.
+    CheckFirmware,
+    /// Open an external `https://` URL in the user's default browser.
+    OpenUrl(String),
 }
 
 fn select_tab_effects(app: &mut App, tab: Tab) -> Vec<Effect> {
@@ -268,7 +272,11 @@ fn select_tab_effects(app: &mut App, tab: Tab) -> Vec<Effect> {
             Effect::LoadPresets,
         ],
         Tab::Logs => vec![Effect::LoadGlasses, Effect::LoadLogs],
-        Tab::Setup | Tab::Glasses => vec![Effect::LoadGlasses],
+        Tab::Glasses => {
+            app.glasses_page.firmware_loading = true;
+            vec![Effect::LoadGlasses, Effect::CheckFirmware]
+        }
+        Tab::Setup => vec![Effect::LoadGlasses],
     }
 }
 
@@ -437,6 +445,8 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             .into_iter()
             .map(|e| match e {
                 glasses_page::GlassesEffect::ApplyHostCommand(cmd) => E::ApplyHostCommand(cmd),
+                glasses_page::GlassesEffect::CheckFirmware => E::CheckFirmware,
+                glasses_page::GlassesEffect::OpenUrl(url) => E::OpenUrl(url),
             })
             .collect(),
         Message::Xray(message) => match xray_page::update(&mut app.xray, message) {
