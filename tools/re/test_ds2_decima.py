@@ -446,11 +446,12 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_two_view_site_table_is_well_formed(self):
         sites = two_view_sites()
-        self.assertEqual(len(sites), 44)
+        self.assertEqual(len(sites), 45)
         names = [s[0] for s in sites]
         self.assertEqual(len(names), len(set(names)))
         kinds = {s[0]: s[1] for s in sites}
         self.assertEqual(kinds["SourceSetConsumer"], "Hook")
+        self.assertEqual(kinds["UiComposite"], "Hook")
         self.assertEqual(kinds["CameraStateSetFromFrustum"], "Function")
         self.assertEqual(kinds["RecordFromCamera"], "Function")
         self.assertEqual(kinds["ViewModeArrayRead"], "RipRead")
