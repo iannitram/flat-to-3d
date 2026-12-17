@@ -243,6 +243,7 @@ void LoadIniConfig() {
         }
     }
     std::fclose(f);
+    if (g_config.own_sbs) g_config.spoof_eye_size = true;
 
     Log("config: loaded ipd_mm=%.2f (%.4f m) checked_build=%s offline=%d sbs=%ux%u eye=%ux%u "
         "gate_stage=%u smoke_shift_m=%.3f",
