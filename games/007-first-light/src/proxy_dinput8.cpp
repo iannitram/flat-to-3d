@@ -156,6 +156,7 @@ BOOL CALLBACK InitializeGlacierPluginCallback(PINIT_ONCE /*once*/,
                                               PVOID /*param*/,
                                               PVOID* /*ctx*/) {
     LoadIniConfig();
+    InitLiveControlFromEnvironment();
     if (!detour::Initialize()) {
         Log("detour: failed to allocate executable trampoline slab; staying flat");
         return TRUE;
