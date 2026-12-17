@@ -38,6 +38,7 @@ fn r(
             free: "yes".into(),
             safe: safe.into(),
             checked: "2026-12-11".into(),
+            depth: Default::default(),
         },
     )
 }
@@ -81,6 +82,10 @@ fn rows_are_sorted_with_label_and_colour() {
             .map(|r| r.status_label.as_str())
             .collect::<Vec<_>>(),
         vec!["Works now", "Likely", "Untested"]
+    );
+    assert_eq!(
+        got.iter().map(|r| r.has_recipe).collect::<Vec<_>>(),
+        vec![true, true, false]
     );
 }
 

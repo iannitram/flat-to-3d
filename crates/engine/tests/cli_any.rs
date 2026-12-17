@@ -3,10 +3,11 @@ mod scenes;
 
 use flat3d_inject::cli::system::SystemCommand;
 use flat3d_inject::cli::{
-    dispatch, execute_with, parse_any, AnyCommand, Command, Ctx, DoctorCommand, SetupCommand,
-    SideEffect, SwitchCommand, ViewCommand, COMMANDS,
+    dispatch, execute_with, parse_any, AnyCommand, Command, ControlCommand, Ctx, DoctorCommand,
+    SetupCommand, SideEffect, SwitchCommand, ViewCommand, COMMANDS,
 };
 use flat3d_inject::injectors::fetch;
+use flat3d_inject::recipes::StoreKey;
 use flat3d_inject::testing::FakeRunner;
 use serde_json::json;
 use std::fs;
@@ -64,6 +65,12 @@ fn sample(id: &str) -> Vec<String> {
     }
     if id == "switch set" {
         words.push("on".into());
+    }
+    if id == "control get" || id == "control set" {
+        words.push("5".into());
+    }
+    if id == "control set" {
+        words.extend(["--depth".into(), "50".into()]);
     }
     if id == "run" {
         words.extend([
@@ -225,6 +232,15 @@ fn every_any_command_variant_has_exactly_one_registry_row() {
         AnyCommand::System(SystemCommand::Uninstall),
         AnyCommand::Switch(SwitchCommand::Get { appid: 1 }),
         AnyCommand::Switch(SwitchCommand::Set { appid: 1, on: true }),
+        AnyCommand::Control(ControlCommand::Get {
+            key: StoreKey::Steam(1),
+        }),
+        AnyCommand::Control(ControlCommand::Set {
+            key: StoreKey::Steam(1),
+            depth: Some(50),
+            stereo_3d: None,
+            sbs: None,
+        }),
         AnyCommand::System(SystemCommand::Run {
             appid: 1,
             argv: vec![],

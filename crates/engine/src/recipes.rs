@@ -65,6 +65,38 @@ pub const GEO11_KEYS: [&str; 7] = [
     "geo11-remove-first",
 ];
 
+/// Optional core recipe keys describing the per-game live depth slider range (`SPEC.md` M41,
+/// ruling 79): the slider's lowest value, its highest value, and the depth used before the owner
+/// moves the slider. A depth of `0` is flat.
+pub const DEPTH_KEYS: [&str; 3] = ["depth-min", "depth-max", "depth-default"];
+
+/// Per-game live depth slider bounds parsed from the optional `depth-min` / `depth-max` /
+/// `depth-default` core keys.
+///
+/// `depth` values are plain integers; `0` renders the centre view in both halves (flat). The
+/// shipped recipes set explicit bounds, while a recipe that omits them falls back to
+/// [`DepthRange::default`] so older recipes keep loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthRange {
+    /// Lowest slider value (`depth-min`); `0` by default.
+    pub min: u32,
+    /// Highest slider value (`depth-max`); `100` by default.
+    pub max: u32,
+    /// Depth used before the owner moves the slider (`depth-default`); `depth-min` by default.
+    pub default: u32,
+}
+
+impl Default for DepthRange {
+    /// A `0..=100` range with a flat (`0`) default, matching the shipped `0`-is-flat slider.
+    fn default() -> Self {
+        Self {
+            min: 0,
+            max: 100,
+            default: 0,
+        }
+    }
+}
+
 /// Synthetic [`RouteSettings`] key under which a recipe's plain `exe:` line is stored.
 ///
 /// Store recipes (especially Epic Games titles) declare their target Windows executable with
@@ -93,7 +125,8 @@ pub fn route_settings(text: &str) -> RouteSettings {
             continue;
         };
         let key = key.trim();
-        if KEYS.contains(&key) || key == "route" || key == "store-key" {
+        if KEYS.contains(&key) || DEPTH_KEYS.contains(&key) || key == "route" || key == "store-key"
+        {
             continue;
         }
         // A store recipe names its game's exe in a plain `exe:` line (the Epic hook reads it).
@@ -218,7 +251,7 @@ pub const SAFES: [&str; 2] = ["yes", "no"];
 
 /// Known digital store prefixes accepted in `<store>-<slug>.recipe` filenames and `store-key:`
 /// identifiers.
-pub const STORES: [&str; 2] = ["steam", "epic"];
+pub const STORES: [&str; 3] = ["steam", "epic", "native"];
 
 /// Mandatory core keys every `.recipe` file must provide, ordered in the deterministic sequence
 /// [`parse_recipe_keyed`] reports missing keys.
@@ -243,14 +276,18 @@ pub enum StoreKey {
     /// Epic Games Store title identified by its non-empty trimmed application ID/slug
     /// (`epic:AlanWake2`).
     Epic(String),
+    /// Native Linux/emulator port identified by its non-empty trimmed slug (`native:acnh-universal`).
+    Native(String),
 }
 
 impl std::fmt::Display for StoreKey {
-    /// Formats the key in canonical `<store>:<id>` wire syntax (`steam:<appid>` or `epic:<name>`).
+    /// Formats the key in canonical `<store>:<id>` wire syntax (`steam:<appid>`, `epic:<name>`,
+    /// or `native:<id>`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreKey::Steam(appid) => write!(f, "steam:{appid}"),
             StoreKey::Epic(name) => write!(f, "epic:{name}"),
+            StoreKey::Native(id) => write!(f, "native:{id}"),
         }
     }
 }
@@ -287,6 +324,13 @@ impl std::str::FromStr for StoreKey {
                     return Err(RecipeError::BadStoreKey(s.to_string()));
                 }
                 Ok(StoreKey::Epic(id.to_string()))
+            }
+            "native" => {
+                let id = id.trim();
+                if id.is_empty() || id.contains('\n') || id.contains('\r') {
+                    return Err(RecipeError::BadStoreKey(s.to_string()));
+                }
+                Ok(StoreKey::Native(id.to_string()))
             }
             _ => Err(RecipeError::UnknownStore(s.to_string())),
         }
@@ -325,6 +369,9 @@ pub struct Recipe {
     pub safe: String,
     /// Last verification date in `YYYY-MM-DD` format (`stereo-checked:`).
     pub checked: String,
+    /// Live depth slider bounds from the optional `depth-min` / `depth-max` / `depth-default`
+    /// core keys (`SPEC.md` M41, ruling 79); [`DepthRange::default`] when omitted.
+    pub depth: DepthRange,
 }
 
 /// Structured syntax, schema, filename, or filesystem error raised while parsing or loading
@@ -449,7 +496,7 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
             route_id = Some(unquote(raw_value));
             continue;
         }
-        if !KEYS.contains(&key_name) {
+        if !KEYS.contains(&key_name) && !DEPTH_KEYS.contains(&key_name) {
             continue;
         }
         if values.contains_key(key_name) {
@@ -460,6 +507,10 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
         }
         values.insert(key_name, unquote(raw_value));
     }
+    let min = take_depth(&mut values, "depth-min", 0)?;
+    let max = take_depth(&mut values, "depth-max", 100)?;
+    let default = take_depth(&mut values, "depth-default", min)?;
+    let depth = DepthRange { min, max, default };
     let mut take = |k: &'static str| {
         values
             .remove(k)
@@ -481,7 +532,27 @@ pub fn parse_recipe_keyed(key: StoreKey, text: &str) -> Result<Recipe, RecipeErr
         free: take("stereo-free")?,
         safe: take("stereo-safe")?,
         checked: take("stereo-checked")?,
+        depth,
     })
+}
+
+/// Removes and parses one optional depth key from `values`, returning `fallback` when absent and
+/// [`RecipeError::BadValue`] when present but not a whole number.
+fn take_depth(
+    values: &mut BTreeMap<&str, String>,
+    key: &'static str,
+    fallback: u32,
+) -> Result<u32, RecipeError> {
+    match values.remove(key) {
+        None => Ok(fallback),
+        Some(value) => value
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| RecipeError::BadValue {
+                key: key.to_string(),
+                value,
+            }),
+    }
 }
 
 /// Validates the constrained fields of a parsed [`Recipe`] (`stereo-status`, `stereo-api`,
@@ -516,6 +587,12 @@ pub fn check_recipe_with_routes(
     }
     if !is_date_shape(&recipe.checked) {
         return Err(bad("stereo-checked", &recipe.checked));
+    }
+    if recipe.depth.min > recipe.depth.max {
+        return Err(bad("depth-max", &recipe.depth.max.to_string()));
+    }
+    if recipe.depth.default < recipe.depth.min || recipe.depth.default > recipe.depth.max {
+        return Err(bad("depth-default", &recipe.depth.default.to_string()));
     }
     if let Some(id) = &recipe.route_id {
         if crate::injectors::find_route_in(routes, id).is_none() {
@@ -708,6 +785,7 @@ pub fn load_recipes_keyed(folder: &Path) -> Result<BTreeMap<StoreKey, Recipe>, R
             let store_name = match &parsed {
                 StoreKey::Steam(_) => "steam",
                 StoreKey::Epic(_) => "epic",
+                StoreKey::Native(_) => "native",
             };
             if store_name != prefix {
                 return Err(in_file(RecipeError::BadValue {

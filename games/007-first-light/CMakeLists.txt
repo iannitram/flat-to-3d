@@ -19,6 +19,7 @@ add_library(glacier_dinput8_proxy SHARED
     src/proxy_dinput8.cpp
     src/detour.cpp
     src/dummy_vr_probe.cpp
+    src/live_control.cpp
     src/sbs_present.cpp
     dinput8.def
 )

@@ -102,6 +102,16 @@ const SWITCH_USAGE: &str = "usage: flat3d-inject switch get <appid> | switch set
 /// Usage synopsis returned when `setup` is given an unknown sub-verb or missing `<key>`.
 const SETUP_FETCH_USAGE: &str = "usage: flat3d-inject setup fetch <key>";
 
+/// Usage synopsis returned when `control get` is given missing, extra, or unparseable arguments.
+const CONTROL_GET_USAGE: &str = "usage: flat3d-inject control get <game>";
+
+/// Usage synopsis returned when `control set` is given missing or invalid arguments.
+const CONTROL_SET_USAGE: &str =
+    "usage: flat3d-inject control set <game> [--depth <n>] [--stereo-3d on|off] [--sbs on|off]";
+
+/// Usage synopsis returned when `control` is given an unknown or missing sub-verb.
+const CONTROL_USAGE: &str = "usage: flat3d-inject control get <game> | control set <game> [--depth <n>] [--stereo-3d on|off] [--sbs on|off]";
+
 /// Parses `Engine`-group arguments (`list`, `status`, `inject <appid>`, `undo <appid>`, and
 /// optional `--json` anywhere in `args`) by delegating directly to the `Engine` rows in
 /// [`COMMANDS`].
@@ -228,6 +238,29 @@ pub enum SwitchCommand {
     },
 }
 
+/// Per-game live 3D control commands (`control get` and `control set`) backed by
+/// [`crate::live_control`] (`SPEC.md` M41, ruling 79).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlCommand {
+    /// `control get <game>`: reads `game`'s live control record (depth, `stereo_3d`, `sbs`, counter).
+    Get {
+        /// Store-qualified target game key.
+        key: crate::recipes::StoreKey,
+    },
+    /// `control set <game> [--depth <n>] [--stereo-3d on|off] [--sbs on|off]`: updates `game`'s live
+    /// control record and bumps its change counter.
+    Set {
+        /// Store-qualified target game key.
+        key: crate::recipes::StoreKey,
+        /// New depth slider value (`None` leaves the current depth unchanged).
+        depth: Option<u32>,
+        /// New in-game 3D switch state (`None` leaves it unchanged).
+        stereo_3d: Option<bool>,
+        /// New in-game SBS switch state (`None` leaves it unchanged).
+        sbs: Option<bool>,
+    },
+}
+
 /// Discriminated union of every subcommand family accepted by `flat3d-inject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnyCommand {
@@ -237,6 +270,8 @@ pub enum AnyCommand {
     System(system::SystemCommand),
     /// Per-game 3D opt-out switch commands (`switch get`, `switch set`).
     Switch(SwitchCommand),
+    /// Per-game live 3D control commands (`control get`, `control set`).
+    Control(ControlCommand),
     /// Shared face presentation queries and launch-option transformers (`rows`, `launch`,
     /// `collection`, `logs`).
     View(ViewCommand),
@@ -467,6 +502,24 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_switch_set,
     },
     CommandSpec {
+        id: "control get",
+        group: "Control",
+        args: "<game>",
+        output: "LiveControlState",
+        effects: RO,
+        parse: parse_control_get,
+        run: run_control_get,
+    },
+    CommandSpec {
+        id: "control set",
+        group: "Control",
+        args: "<game> [--depth <n>] [--stereo-3d on|off] [--sbs on|off]",
+        output: "LiveControlState",
+        effects: WRITE,
+        parse: parse_control_set,
+        run: run_control_set,
+    },
+    CommandSpec {
         id: "run",
         group: "System",
         args: "<appid> -- <command...>",
@@ -545,6 +598,10 @@ impl AnyCommand {
             Self::Switch(c) => match c {
                 SwitchCommand::Get { .. } => "switch get",
                 SwitchCommand::Set { .. } => "switch set",
+            },
+            Self::Control(c) => match c {
+                ControlCommand::Get { .. } => "control get",
+                ControlCommand::Set { .. } => "control set",
             },
             Self::View(c) => match c {
                 ViewCommand::Rows { .. } => "rows",
@@ -648,6 +705,87 @@ fn parse_switch_set(args: &[String]) -> Option<Result<AnyCommand, String>> {
     }
 }
 
+/// Parses a `<game>` argument into a [`crate::recipes::StoreKey`]: a bare number is a Steam appid
+/// (`StoreKey::Steam`), while `store:id` (`steam:2651280`, `epic:AlanWake2`) is parsed as-is.
+fn parse_game_key(text: &str) -> Option<crate::recipes::StoreKey> {
+    if text.contains(':') {
+        text.parse::<crate::recipes::StoreKey>().ok()
+    } else {
+        text.parse::<u32>()
+            .ok()
+            .map(crate::recipes::StoreKey::Steam)
+    }
+}
+
+/// Parses an `on` / `off` control flag.
+fn parse_on_off(text: &str) -> Option<bool> {
+    match text {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject control get <game>`.
+fn parse_control_get(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [head, verb, game] if head == "control" && verb == "get" => Some(
+            parse_game_key(game)
+                .map(|key| AnyCommand::Control(ControlCommand::Get { key }))
+                .ok_or_else(|| CONTROL_GET_USAGE.to_string()),
+        ),
+        [head, verb, ..] if head == "control" && verb == "get" => {
+            Some(Err(CONTROL_GET_USAGE.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Row parser for `flat3d-inject control set <game> [--depth <n>] [--stereo-3d on|off]
+/// [--sbs on|off]` (also reporting [`CONTROL_USAGE`] when `"control"` is invoked with an unknown or
+/// missing sub-verb).
+fn parse_control_set(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [head, verb, ..] if head == "control" && verb == "get" => None,
+        [head, verb, game, rest @ ..] if head == "control" && verb == "set" => {
+            let Some(key) = parse_game_key(game) else {
+                return Some(Err(CONTROL_SET_USAGE.to_string()));
+            };
+            let (mut depth, mut stereo_3d, mut sbs) = (None, None, None);
+            let mut index = 0;
+            while index < rest.len() {
+                let (flag, value) = (rest[index].as_str(), rest.get(index + 1));
+                let parsed = match (flag, value) {
+                    ("--depth", Some(value)) => value.parse::<u32>().ok().map(|n| depth = Some(n)),
+                    ("--stereo-3d", Some(value)) => {
+                        parse_on_off(value).map(|on| stereo_3d = Some(on))
+                    }
+                    ("--sbs", Some(value)) => parse_on_off(value).map(|on| sbs = Some(on)),
+                    _ => None,
+                };
+                if parsed.is_none() {
+                    return Some(Err(CONTROL_SET_USAGE.to_string()));
+                }
+                index += 2;
+            }
+            if depth.is_none() && stereo_3d.is_none() && sbs.is_none() {
+                return Some(Err(CONTROL_SET_USAGE.to_string()));
+            }
+            Some(Ok(AnyCommand::Control(ControlCommand::Set {
+                key,
+                depth,
+                stereo_3d,
+                sbs,
+            })))
+        }
+        [head, verb, ..] if head == "control" && verb == "set" => {
+            Some(Err(CONTROL_SET_USAGE.to_string()))
+        }
+        [head, ..] if head == "control" => Some(Err(CONTROL_USAGE.to_string())),
+        _ => None,
+    }
+}
+
 /// Row parser for `flat3d-inject setup fetch <key>`.
 fn parse_setup_fetch(args: &[String]) -> Option<Result<AnyCommand, String>> {
     match args {
@@ -735,6 +873,32 @@ fn run_switch_set(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError
         on: *on,
     })
     .map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject control get <game>`: reads `game`'s live control record
+/// via [`crate::live_control::state`].
+fn run_control_get(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Control(ControlCommand::Get { key }) = cmd else {
+        return Err(ApiError::new("usage", CONTROL_GET_USAGE));
+    };
+    let state = crate::live_control::state(ctx.paths, key)?;
+    serde_json::to_value(state).map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject control set <game> ...`: updates `game`'s live control
+/// record and bumps its change counter via [`crate::live_control::set`].
+fn run_control_set(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Control(ControlCommand::Set {
+        key,
+        depth,
+        stereo_3d,
+        sbs,
+    }) = cmd
+    else {
+        return Err(ApiError::new("usage", CONTROL_SET_USAGE));
+    };
+    let state = crate::live_control::set(ctx.paths, key, *depth, *stereo_3d, *sbs)?;
+    serde_json::to_value(state).map_err(|e| ApiError::new("command-failed", &e.to_string()))
 }
 
 /// Row execution handler for `flat3d-inject setup fetch <key>`: pre-fetches and SHA-256-verifies

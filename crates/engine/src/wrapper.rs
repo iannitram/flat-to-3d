@@ -419,8 +419,16 @@ pub fn run_with_glasses<T>(
         let settings = recipes::route_settings(&recipe_text);
         recipes::check_route_settings(recipe.route_id.as_deref(), &settings)
             .map_err(|e| format!("route: {e}"))?;
-        ensure_applied(&game, recipe, &settings, paths, &mut *runner)
-            .map_err(|e| format!("route: {e}"))
+        let mut env = ensure_applied(&game, recipe, &settings, paths, &mut *runner)
+            .map_err(|e| format!("route: {e}"))?;
+        // Hand the running route the per-game live control record and the game's saved depth so a
+        // slider change applies in-process and the last depth survives a relaunch (`SPEC.md` M41).
+        env.env.extend(crate::live_control::launch_env(
+            paths,
+            &target_key,
+            &recipe.depth,
+        ));
+        Ok(env)
     };
     let mut launch = prepare_with_route(
         argv,

@@ -64,7 +64,7 @@ void LoadIniConfig() {
     const std::wstring ini_path = g_retail_dir + kConfigFileName;
     FILE* f = _wfopen(ini_path.c_str(), L"rb");
     if (f == nullptr) {
-        Log("config: %ls not found; using defaults (ipd_mm=64.0, checked_build=26430236, offline=1)",
+        Log("config: %ls not found; using defaults (ipd_mm=64.0, checked_build=27297822, offline=1)",
             kConfigFileName);
         return;
     }
@@ -156,6 +156,7 @@ BOOL CALLBACK InitializeGlacierPluginCallback(PINIT_ONCE /*once*/,
                                               PVOID /*param*/,
                                               PVOID* /*ctx*/) {
     LoadIniConfig();
+    InitLiveControlFromEnvironment();
     if (!detour::Initialize()) {
         Log("detour: failed to allocate executable trampoline slab; staying flat");
         return TRUE;
@@ -295,6 +296,7 @@ BOOL APIENTRY DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
             "flat3d-glacier: attached to 007FirstLight.exe (zero loader-lock LoadLibraryW; "
             "hooks arm on first dinput8 call)");
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        glaciersbs::RestoreDummyVtableHooks();
         glaciersbs::detour::Shutdown();
     }
     return TRUE;

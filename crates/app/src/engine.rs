@@ -8,8 +8,9 @@
 //! deterministic functions of state. Every [`Effect`] is fulfilled in-process by calling linked
 //! `flat3d_inject` functions ([`glasses::detect_in_paths`], [`desktop::active_game_running`],
 //! [`catalog::catalog`], [`switches::read_settings`], [`switches::write_settings`],
-//! [`rows::game_rows`], [`undo::undo_game`], [`cli::doctor::doctor_report`], and [`read_logs`]) without
-//! spawning external processes or serializing CLI stdout envelopes.
+//! [`live_control::set`], [`rows::game_rows`], [`undo::undo_game`],
+//! [`cli::doctor::doctor_report`], and [`read_logs`]) without spawning external processes or
+//! serializing CLI stdout envelopes.
 
 use crate::{games_page, logs_page, setup_page, Effect, Message};
 use flat3d_inject::api::{ApiError, DoctorReport};
@@ -17,8 +18,9 @@ use flat3d_inject::face::desktop;
 use flat3d_inject::face::logs::{read_logs, DEFAULT_LOG_LINES};
 use flat3d_inject::glasses::GlassesReport;
 use flat3d_inject::paths::EnginePaths;
+use flat3d_inject::recipes::StoreKey;
 use flat3d_inject::rows::GameRow;
-use flat3d_inject::{catalog, cli, exec, glasses, rows, switches, sys, undo};
+use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, switches, sys, undo};
 use std::future::Future;
 
 /// Resolves XDG and `$FLAT3D_SRC_DIR` paths from the live process environment and effective UID.
@@ -59,12 +61,21 @@ fn load_rows(p: &EnginePaths, filter: &str) -> Result<Vec<GameRow>, String> {
     let state = glasses::detect_in_paths(p)
         .map_err(|e| desktop::format_io_error(&e))?
         .state;
-    Ok(rows::game_rows(
+    let live = |key: &flat3d_inject::recipes::StoreKey| {
+        flat3d_inject::live_control::read(&flat3d_inject::live_control::record_path(
+            &p.live_dir(),
+            key,
+        ))
+        .ok()
+        .flatten()
+    };
+    Ok(rows::game_rows_with_live(
         &cat.games,
         &cat.recipes,
         filter,
         &settings,
         state,
+        &live,
     ))
 }
 
@@ -74,6 +85,23 @@ fn set_switch(p: &EnginePaths, appid: u32, on: bool) -> Result<(), String> {
     let mut settings = switches::read_settings(&path).map_err(|e| desktop::format_io_error(&e))?;
     settings.set_game(appid, on);
     switches::write_settings(&path, &settings).map_err(|e| desktop::format_io_error(&e))
+}
+
+/// Writes `appid`'s live 3D control change (depth, in-game 3D switch, and/or SBS switch) into its
+/// per-game record under `<data>/live/` via [`flat3d_inject::live_control::set`] (`SPEC.md` M41).
+///
+/// The record's depth is clamped to the recipe's `depth-min`/`depth-max` and its monotonic change
+/// counter is bumped, so a running stereo route applies the change without a restart (ruling 79).
+fn set_live_control(
+    p: &EnginePaths,
+    appid: u32,
+    depth: Option<u32>,
+    stereo_3d: Option<bool>,
+    sbs: Option<bool>,
+) -> Result<(), String> {
+    live_control::set(p, &StoreKey::Steam(appid), depth, stereo_3d, sbs)
+        .map(|_| ())
+        .map_err(|e| error_text(&e))
 }
 
 /// Runs the in-process `doctor` suite directly against `p` using [`exec::SystemRunner`] and
@@ -93,6 +121,12 @@ pub fn perform_at(p: &EnginePaths, effect: Effect) -> Message {
         Effect::LoadGlasses => Message::GlassesLoaded(load_glasses(p)),
         Effect::LoadRows { filter } => Message::Games(games_page::Msg::Rows(load_rows(p, &filter))),
         Effect::SetSwitch { appid, on } => Message::SwitchSaved(set_switch(p, appid, on)),
+        Effect::SetLiveControl {
+            appid,
+            depth,
+            stereo_3d,
+            sbs,
+        } => Message::LiveControlSaved(set_live_control(p, appid, depth, stereo_3d, sbs)),
         Effect::Undo(appid) => Message::Games(games_page::Msg::UndoDone(
             undo::undo_game(&p.data, appid)
                 .map(|result| result.summary)
@@ -122,6 +156,7 @@ fn error_message(effect: &Effect, text: String) -> Message {
         Effect::LoadGlasses => Message::GlassesLoaded(Err(text)),
         Effect::LoadRows { .. } => Message::Games(games_page::Msg::Rows(Err(text))),
         Effect::SetSwitch { .. } => Message::SwitchSaved(Err(text)),
+        Effect::SetLiveControl { .. } => Message::LiveControlSaved(Err(text)),
         Effect::Undo(_) => Message::Games(games_page::Msg::UndoDone(Err(text))),
         Effect::RunSetup(_) => Message::Setup(setup_page::Msg::Done(Err(text))),
         Effect::LoadLogs => Message::Logs(logs_page::Msg::Failed(text)),

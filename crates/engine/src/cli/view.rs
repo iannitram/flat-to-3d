@@ -229,12 +229,18 @@ fn rows(p: &crate::paths::EnginePaths, filter: &str) -> Result<Vec<face::rows::G
     let glasses = crate::glasses::detect_in_paths(p)
         .map_err(|e| ApiError::new("io", &e.to_string()))?
         .state;
-    Ok(face::rows::game_rows(
+    let live = |key: &crate::recipes::StoreKey| {
+        crate::live_control::read(&crate::live_control::record_path(&p.live_dir(), key))
+            .ok()
+            .flatten()
+    };
+    Ok(face::rows::game_rows_with_live(
         &cat.games,
         &cat.recipes,
         filter,
         &settings,
         glasses,
+        &live,
     ))
 }
 

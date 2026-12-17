@@ -61,6 +61,20 @@ pub const UNDO_BUTTON: &str = "Undo";
 /// enabled, and glasses currently in Full-SBS 3D mode).
 pub const PLAYS_IN_3D_LABEL: &str = "Plays in 3D";
 
+/// Per-row label above the 3DS-style depth slider on the **Games** tab (`SPEC.md` M41).
+pub const DEPTH_LABEL: &str = "Depth";
+
+/// Per-row label beside the in-game 3D switch on the **Games** tab (`SPEC.md` M41).
+pub const STEREO_3D_LABEL: &str = "3D";
+
+/// Per-row label beside the side-by-side (SBS) switch on the **Games** tab (`SPEC.md` M41).
+pub const SBS_LABEL: &str = "SBS";
+
+/// Per-row reminder shown when a game is not on its stereo route: the depth slider and the 3D and
+/// SBS switches only reach a game launched in 3D, so they need a restart (`SPEC.md` M41, M40).
+pub const LIVE_CONTROLS_RESTART_NOTE: &str =
+    "Restart the game in 3D to use the depth slider and the 3D and SBS switches.";
+
 /// Dropdown option label on the **Logs** tab showing all merged log lines.
 pub const LOGS_FILTER_ALL: &str = "All";
 
@@ -177,6 +191,26 @@ pub fn row_outcome_label(row: &GameRow) -> &str {
     }
 }
 
+/// Returns `true` when **Games** shows the live depth slider and the 3D and SBS switches for `row`.
+///
+/// The list comes from the shipped recipes (`SPEC.md` M24, ruling 79): a title with no recipe has
+/// no stereo route, so it gets no live controls.
+pub fn shows_live_controls(row: &GameRow) -> bool {
+    row.has_recipe
+}
+
+/// Formats the depth slider's current value for the **Games** tab (`SPEC.md` M41), where `0` is
+/// flat.
+pub fn format_depth_label(depth: u32) -> String {
+    format!("{DEPTH_LABEL} {depth}")
+}
+
+/// Returns the per-row restart reminder for a game that is not on its stereo route, or `None`
+/// while [`GameRow::plays_3d`] is `true` so the live controls apply immediately (`SPEC.md` M41).
+pub fn live_controls_restart_note(row: &GameRow) -> Option<&'static str> {
+    (!row.plays_3d).then_some(LIVE_CONTROLS_RESTART_NOTE)
+}
+
 /// Formats a structured [`ApiError`] into a compact `"<code>: <message>"` UI error banner line.
 pub fn format_api_error(error: &ApiError) -> String {
     format!("{}: {}", error.code, error.message)
@@ -291,11 +325,28 @@ mod tests {
             status: "works-now".into(),
             status_label: "Works now".into(),
             status_colour: "#2e9e5b".into(),
+            has_recipe: true,
             switch_on: true,
             plays_3d: true,
             flat_reason: None,
+            depth: 40,
+            depth_min: 0,
+            depth_max: 100,
+            depth_default: 40,
+            stereo_3d: true,
+            sbs: true,
+            control_seq: 1,
         };
         assert_eq!(row_outcome_label(&three_d_row), "Plays in 3D");
+        assert!(shows_live_controls(&three_d_row));
+        assert_eq!(format_depth_label(40), "Depth 40");
+        assert_eq!(live_controls_restart_note(&three_d_row), None);
+
+        let recipe_less_row = GameRow {
+            has_recipe: false,
+            ..three_d_row.clone()
+        };
+        assert!(!shows_live_controls(&recipe_less_row));
 
         let flat_row = GameRow {
             plays_3d: false,
@@ -303,6 +354,10 @@ mod tests {
             ..three_d_row
         };
         assert_eq!(row_outcome_label(&flat_row), "3D switch is off");
+        assert_eq!(
+            live_controls_restart_note(&flat_row),
+            Some(LIVE_CONTROLS_RESTART_NOTE)
+        );
     }
 
     #[test]

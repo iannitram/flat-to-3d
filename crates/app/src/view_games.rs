@@ -17,12 +17,20 @@
 //!    - Engine-computed 3D-or-flat launch outcome ([`desktop::row_outcome_label`]): shows
 //!      [`desktop::PLAYS_IN_3D_LABEL`] (`"Plays in 3D"`) when `game.plays_3d` is `true`, or
 //!      `game.flat_reason` from `flat3d_inject::launch_decision` when the game would launch flat.
+//!    - For every game with a shipped recipe ([`desktop::shows_live_controls`], `SPEC.md` M41,
+//!      ruling 79): a 3DS-style depth slider (`game.depth_min..=game.depth_max`, `0` is flat)
+//!      emitting [`Msg::Depth`], an in-game 3D switch emitting [`Msg::Stereo3d`], and an SBS
+//!      switch emitting [`Msg::Sbs`]. When the game is not on its stereo route
+//!      ([`desktop::live_controls_restart_note`]) the engine's restart reminder says so.
 //! 3. **Footer feedback**: Optional last-undo `note` summary and/or `error` banner at the bottom.
 
 use crate::games_page::{GamesState, Msg};
 use flat3d_inject::face::desktop;
-use iced::widget::{button, column, pick_list, row, scrollable, text, toggler};
+use iced::widget::{button, column, pick_list, row, scrollable, slider, text, toggler};
 use iced::{Color, Element};
+
+/// Width of each row's depth slider, long enough for the 3DS-style range without crowding the row.
+const DEPTH_SLIDER_WIDTH: f32 = 160.0;
 
 /// Renders [`GamesState`] into an `iced` [`Element`] parameterized over [`Msg`].
 pub fn view(s: &GamesState) -> Element<'_, Msg> {
@@ -41,6 +49,25 @@ pub fn view(s: &GamesState) -> Element<'_, Msg> {
         let outcome = desktop::row_outcome_label(game);
         if !outcome.is_empty() {
             line = line.push(text(outcome));
+        }
+        if desktop::shows_live_controls(game) {
+            line = line.push(
+                row![
+                    text(desktop::format_depth_label(game.depth)),
+                    slider(game.depth_min..=game.depth_max, game.depth, move |depth| {
+                        Msg::Depth { appid, depth }
+                    })
+                    .width(DEPTH_SLIDER_WIDTH),
+                    toggler(game.stereo_3d).on_toggle(move |on| Msg::Stereo3d { appid, on }),
+                    text(desktop::STEREO_3D_LABEL),
+                    toggler(game.sbs).on_toggle(move |on| Msg::Sbs { appid, on }),
+                    text(desktop::SBS_LABEL),
+                ]
+                .spacing(8),
+            );
+            if let Some(note) = desktop::live_controls_restart_note(game) {
+                line = line.push(text(note));
+            }
         }
         rows = rows.push(line);
     }

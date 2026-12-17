@@ -15,6 +15,8 @@
 #include <windows.h>
 #endif
 
+struct ID3D12Resource;
+
 namespace ds2sbs {
 
 void Log(const char* fmt, ...);
@@ -78,6 +80,9 @@ void LogTwoViewInstall();
 
 /// The ini has been read: the source-set hook may now act on `stereo_mode`.
 void MarkTwoViewConfigReady() noexcept;
+
+/// Publishes the live UI overlay D3D12 resource for `HookedPresent` to blend into both eyes.
+void SetUiOverlayResource(ID3D12Resource* res) noexcept;
 
 /// Records that `.text` could not be found at process start.
 void NoteTwoViewNoTextSection() noexcept;

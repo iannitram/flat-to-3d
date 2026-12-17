@@ -150,6 +150,13 @@ impl EnginePaths {
         self.log_dir.join("run.log")
     }
 
+    /// Directory holding one live 3D control record per game (`<data>/live`, `SPEC.md` M41).
+    ///
+    /// A Proton game reads these records through Wine's `Z:` drive at launch.
+    pub fn live_dir(&self) -> PathBuf {
+        self.data.join(crate::live_control::DIR)
+    }
+
     /// Returns a clone of the root download/unpack cache directory (`~/.cache/flat3d`).
     pub fn cache(&self) -> PathBuf {
         self.cache_dir.clone()

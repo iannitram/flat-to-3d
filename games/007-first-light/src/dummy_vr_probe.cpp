@@ -11,7 +11,7 @@
  * - `OrfeasZ/ZKntSDK` (GPL-3.0-or-later) & `OrfeasZ/ZHMModSDK` (GPL-3.0): Glacier `ZString`,
  *   `GetApplicationOptionBool`, `ZRenderDevice::Present`, and `SRenderCameraData` hook design.
  * - `docs/hooks/3768760-007-first-light.md` (`FR`, `#288`): All 17 independently verified
- *   `007FirstLight.exe` (v1.3.2.0, Steam build `26430236`) RVAs, struct offsets, and unique
+ *   `007FirstLight.exe` (v1.4.0.0, Steam build `27297822`) RVAs, struct offsets, and unique
  *   `.text` masked byte signatures.
  */
 
@@ -28,6 +28,7 @@
 #include "glaciersbs/detour.hpp"
 #include "glaciersbs/glacier_hooks.hpp"
 #include "glaciersbs/runtime.hpp"
+#include "glaciersbs/vtable_patch.hpp"
 
 namespace glaciersbs {
 namespace {
@@ -79,13 +80,21 @@ hooks::ResolvedGlacierHooks g_resolved{};
 RenderDevicePresentFn g_orig_render_present = nullptr;
 CameraDataReceiverFn g_orig_camera_receiver = nullptr;
 GetAppOptionBoolFn g_orig_get_option_bool = nullptr;
+DummyGetModeFn g_orig_dummy_slot13 = nullptr;
+DummyGetViewCountFn g_orig_dummy_slot14 = nullptr;
+DummyIsHmdPresentFn g_orig_dummy_slot61 = nullptr;
+std::atomic<std::uint32_t> g_vr_option_log_count{0};
 
 WinsockConnectFn g_orig_connect = nullptr;
 WinsockWsaConnectFn g_orig_wsaconnect = nullptr;
 
+std::atomic<void*> g_captured_dummy{nullptr};
 std::atomic<bool> g_dummy_initialized{false};
 std::atomic<bool> g_toggle_requested{false};
 std::atomic<bool> g_desired_stereo3d{true};
+// Set only after every hook is in. Until then the hooks observe but never write to the device or activate it,
+// so a failed install leaves the game exactly as it was.
+std::atomic<bool> g_install_complete{false};
 std::atomic<std::uint64_t> g_engine_frame{0};
 std::atomic<std::uint32_t> g_blocked_net_calls{0};
 
@@ -112,7 +121,7 @@ void WriteField(void* obj, std::size_t byte_offset, T value) noexcept {
 template <typename FnPtr>
 [[nodiscard]] FnPtr VtableEntry(const void* obj, std::size_t slot_index) noexcept {
     const auto* const* vtable = *reinterpret_cast<const void* const* const*>(obj);
-    return reinterpret_cast<FnPtr>(vtable[slot_index]);
+    return reinterpret_cast<FnPtr>(const_cast<void*>(vtable[slot_index]));
 }
 
 [[nodiscard]] const char* ResolutionKindName(hooks::ResolutionKind kind) noexcept {
@@ -247,6 +256,15 @@ bool __fastcall HookedGetApplicationOptionBool(const GlacierZString* option_name
                                                bool default_value) {
     if (option_name != nullptr) {
         const std::string_view key = option_name->view();
+        if ((key.find("VR") != std::string_view::npos ||
+             key.find("vr") != std::string_view::npos ||
+             key.find("Stereo") != std::string_view::npos) &&
+            g_vr_option_log_count.fetch_add(1, std::memory_order_relaxed) < 5U) {
+            Log("option-bool: key=%.*s default=%d",
+                static_cast<int>(key.size()),
+                key.data(),
+                default_value ? 1 : 0);
+        }
         // Ruling 67 & F5 (#296): keep the virtual HMD pose locked to identity (no mouse-button-4
         // head rotation from `VRDummyInputControl`, and force offline mode if the engine queries
         // `FORCE_OFFLINE_MODE` / `ENABLE_ONLINE_MODE` while `offline = 1`).
@@ -270,7 +288,7 @@ bool __fastcall HookedGetApplicationOptionBool(const GlacierZString* option_name
 // ---------------------------------------------------------------------------
 
 void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
-    const float ipd_m = ActiveConfig().ipd_metres();
+    const float ipd_m = LiveSeparationMetres();
     WriteField<float>(dummy, hooks::kOffsetDummyIpdPrimaryM, ipd_m);
     WriteField<float>(dummy, hooks::kOffsetDummyIpdSecondaryM, ipd_m);
 
@@ -283,9 +301,10 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
     const auto is_hmd = VtableEntry<DummyIsHmdPresentFn>(dummy, hooks::kVtableSlotIsHmdPresent);
 
     if (enable_stereo3d) {
-        // Row 7: set HMD-present gate byte `+0x780 = 1` before calling `Activate` (slot 44) so it
-        // does not abort with `"HMD not found."`.
+        // Row 7: set HMD-present gate byte `+0x780 = 1` and `view_count (+0x1e0) = 2` before
+        // calling `Activate` (slot 44) so it allocates dual 1920x1080 eye surfaces.
         WriteField<std::uint8_t>(dummy, hooks::kOffsetDummyHmdPresentByte, 1U);
+        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, 2U);
         set_mode(dummy, hooks::kGlacierVrModeStereo3D, 0U);
 
         bool act_ret = true;
@@ -315,6 +334,7 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
             static_cast<unsigned>(hmd_present));
     } else {
         set_mode(dummy, hooks::kGlacierVrModeCinema, 0U);
+        WriteField<std::uint32_t>(dummy, hooks::kOffsetDummyViewCount, 1U);
         if (ReadField<std::uint8_t>(dummy, hooks::kOffsetDummyActiveByte) != 0U) {
             deactivate(dummy);
         }
@@ -331,12 +351,70 @@ void ApplyDummyMode(void* dummy, bool enable_stereo3d) {
     }
 }
 
-void InspectAndDriveDummyDevice(void* render_device) {
-    if (render_device == nullptr) {
-        return;
+void CaptureDummyFromSlot(const void* dummy, std::size_t slot) noexcept {
+    if (dummy != nullptr &&
+        g_captured_dummy.exchange(const_cast<void*>(dummy), std::memory_order_acq_rel) == nullptr) {
+        Log("dummy-vr: captured via vtable[%zu] dummy=%p", slot, dummy);
     }
+}
 
-    void* dummy = ReadField<void*>(render_device, hooks::kOffsetRenderDeviceDummyPtr);
+std::uint32_t __fastcall HookedDummySlot13(const void* dummy) {
+    CaptureDummyFromSlot(dummy, 13);
+    return g_orig_dummy_slot13 != nullptr ? g_orig_dummy_slot13(dummy) : 0U;
+}
+
+std::uint32_t __fastcall HookedDummySlot14(const void* dummy) {
+    CaptureDummyFromSlot(dummy, 14);
+    return g_orig_dummy_slot14 != nullptr ? g_orig_dummy_slot14(dummy) : 1U;
+}
+
+std::uint8_t __fastcall HookedDummySlot61(const void* dummy) {
+    CaptureDummyFromSlot(dummy, 61);
+    if (dummy != nullptr && g_install_complete.load(std::memory_order_acquire) &&
+        g_desired_stereo3d.load(std::memory_order_relaxed)) {
+        auto* mut = const_cast<void*>(dummy);
+        WriteField<std::uint8_t>(mut, hooks::kOffsetDummyHmdPresentByte, 1U);
+        WriteField<std::uint32_t>(mut, hooks::kOffsetDummyViewCount, 2U);
+    }
+    return g_orig_dummy_slot61 != nullptr ? g_orig_dummy_slot61(dummy) : 0U;
+}
+
+bool WriteVtableSlot(void** entry, void* value) noexcept {
+    DWORD old_protect = 0;
+    if (VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old_protect) == FALSE) return false;
+    *entry = value;
+    DWORD unused = 0;
+    VirtualProtect(entry, sizeof(void*), old_protect, &unused);
+    return true;
+}
+
+VtablePatchSet<4> g_vtable_patches;
+
+}  // namespace
+
+// Puts back every dummy vtable slot this DLL changed. Called on rollback and on DLL unload.
+// Returns false if a slot could not be written back; that record is kept.
+bool RestoreDummyVtableHooks() noexcept {
+    return g_vtable_patches.RestoreAll(&WriteVtableSlot);
+}
+
+namespace {
+
+void PinThisModule() noexcept {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&WriteVtableSlot), &self);
+}
+
+bool HookDummyVtableSlot(void** vtable,
+                         std::size_t slot,
+                         void* hook_fn,
+                         void** out_orig) noexcept {
+    return g_vtable_patches.Patch(&vtable[slot], hook_fn, out_orig, &WriteVtableSlot);
+}
+
+void InspectAndDriveDummyDevice(void* render_device) {
+    void* dummy = g_captured_dummy.load(std::memory_order_acquire);
     if (dummy == nullptr) {
         return;
     }
@@ -344,7 +422,7 @@ void InspectAndDriveDummyDevice(void* render_device) {
     const auto vtable_addr = *reinterpret_cast<const std::uintptr_t*>(dummy);
     if (g_resolved.dummy_vtable.ok() && vtable_addr != g_resolved.dummy_vtable.address) {
         if (!g_dummy_initialized.exchange(true, std::memory_order_acq_rel)) {
-            Log("ruling-52: REFUSED — object at [ZRenderDevice+0x17cc0] has unexpected vtable "
+            Log("ruling-52: REFUSED — object at [ZRenderDevice+0x17cc8] has unexpected vtable "
                 "0x%llx (expected 0x%llx); leaving game flat",
                 static_cast<unsigned long long>(vtable_addr),
                 static_cast<unsigned long long>(g_resolved.dummy_vtable.address));
@@ -387,7 +465,7 @@ void InspectAndDriveDummyDevice(void* render_device) {
 
     // Keep IPD and HMD-present gate pinned while stereo3d is active (`#294`, `#296`).
     if (g_desired_stereo3d.load(std::memory_order_relaxed)) {
-        const float ipd_m = ActiveConfig().ipd_metres();
+        const float ipd_m = LiveSeparationMetres();
         WriteField<float>(dummy, hooks::kOffsetDummyIpdPrimaryM, ipd_m);
         WriteField<float>(dummy, hooks::kOffsetDummyIpdSecondaryM, ipd_m);
         if (ReadField<std::uint8_t>(dummy, hooks::kOffsetDummyHmdPresentByte) == 0U) {
@@ -397,8 +475,10 @@ void InspectAndDriveDummyDevice(void* render_device) {
 }
 
 void __fastcall HookedRenderDevicePresent(void* render_device) {
-    PollGlacierHotkeys();
-    InspectAndDriveDummyDevice(render_device);
+    if (g_install_complete.load(std::memory_order_acquire)) {
+        PollGlacierHotkeys();
+        InspectAndDriveDummyDevice(render_device);
+    }
 
     const std::uint32_t eye0 = g_cur_eye_calls[0].exchange(0, std::memory_order_acq_rel);
     const std::uint32_t eye1 = g_cur_eye_calls[1].exchange(0, std::memory_order_acq_rel);
@@ -415,6 +495,26 @@ void __fastcall HookedRenderDevicePresent(void* render_device) {
             eye0,
             eye1,
             other);
+        // Read-only gate probe (#294 plan, build 27297822): the renderer gate, the VR device flags and counts.
+        void* const dummy = g_captured_dummy.load(std::memory_order_acquire);
+        __try {
+            const auto* rd = static_cast<const std::uint8_t*>(render_device);
+            const auto* vd = static_cast<const std::uint8_t*>(dummy);
+            if (vd != nullptr) {
+                Log("gates: rd=%p rd+0x4c=%08x | vr=%p +0x1e0 views=%u +0x298 mode=%u +0x2a9=%u +0x2aa=%u +0x2ab=%u +0x2ad=%u "
+                    "+0x2ae=%u +0x2af=%u +0x2cc=%08x +0x468=%u +0x780=%u",
+                    render_device, *reinterpret_cast<const std::uint32_t*>(rd + 0x4c), dummy,
+                    *reinterpret_cast<const std::uint32_t*>(vd + 0x1e0), *reinterpret_cast<const std::uint32_t*>(vd + 0x298),
+                    vd[0x2a9], vd[0x2aa], vd[0x2ab], vd[0x2ad], vd[0x2ae], vd[0x2af],
+                    *reinterpret_cast<const std::uint32_t*>(vd + 0x2cc), *reinterpret_cast<const std::uint32_t*>(vd + 0x468),
+                    vd[0x780]);
+            } else {
+                Log("gates: rd=%p rd+0x4c=%08x | no VR device captured yet", render_device,
+                    *reinterpret_cast<const std::uint32_t*>(rd + 0x4c));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("gates: read faulted");
+        }
     }
 
     g_orig_render_present(render_device);
@@ -448,7 +548,7 @@ void __fastcall HookedCameraDataReceiver(const void* camera_data, std::uint32_t 
             const float dz = eye1_vec70[2] - g_eye0_vec70[2];
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
             g_baseline_logged = true;
-            Log("camera-probe: SRenderCameraData(0xd19580) dual-eye active; |vec70(eye1)-vec70(eye0)|"
+            Log("camera-probe: SRenderCameraData(0xfac130) dual-eye active; |vec70(eye1)-vec70(eye0)|"
                 "=%.4f m vec90=(%.3f,%.3f,%.3f)",
                 dist,
                 eye1_right[0],
@@ -527,6 +627,7 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         ResolveAndLog(img, hooks::kSpecDummyGetMode, g_resolved.dummy_get_mode) &&
         ResolveAndLog(img, hooks::kSpecDummyGetIpd, g_resolved.dummy_get_ipd) &&
         ResolveAndLog(img, hooks::kSpecDummyIsHmdPresent, g_resolved.dummy_is_hmd_present) &&
+        ResolveAndLog(img, hooks::kSpecDummyCtor, g_resolved.dummy_ctor) &&
         ResolveAndLog(img, hooks::kSpecRenderDeviceGetDummy, g_resolved.render_device_get_dummy) &&
         ResolveAndLog(img, hooks::kSpecGetApplicationOptionBool, g_resolved.get_app_option_bool) &&
         ResolveAndLog(img, hooks::kSpecRenderDevicePresent, g_resolved.render_device_present) &&
@@ -560,6 +661,36 @@ bool VerifyAndInstallGlacierHooks() noexcept {
         return false;
     }
 
+    // Vtable capture hooks go in last, after every inline hook succeeded, so no later failure can leave them behind.
+    if (g_resolved.dummy_vtable.ok()) {
+        auto** vtable = reinterpret_cast<void**>(g_resolved.dummy_vtable.address);
+        const bool ok13 = HookDummyVtableSlot(
+            vtable, 13, reinterpret_cast<void*>(&HookedDummySlot13),
+            reinterpret_cast<void**>(&g_orig_dummy_slot13));
+        const bool ok14 = HookDummyVtableSlot(
+            vtable, 14, reinterpret_cast<void*>(&HookedDummySlot14),
+            reinterpret_cast<void**>(&g_orig_dummy_slot14));
+        const bool ok61 = HookDummyVtableSlot(
+            vtable, 61, reinterpret_cast<void*>(&HookedDummySlot61),
+            reinterpret_cast<void**>(&g_orig_dummy_slot61));
+        Log("detour: ZRenderVRDeviceDummy vtable capture hooks [13=%d 14=%d 61=%d]",
+            ok13 ? 1 : 0, ok14 ? 1 : 0, ok61 ? 1 : 0);
+        if (!(ok13 && ok14 && ok61)) {
+            // Roll the whole install back: vtable slots, inline hooks and captured state.
+            const bool restored = RestoreDummyVtableHooks();
+            detour::Shutdown();
+            g_captured_dummy.store(nullptr, std::memory_order_release);
+            g_desired_stereo3d.store(false, std::memory_order_release);
+            Log("detour: a ZRenderVRDeviceDummy vtable slot could not be patched; rolled back to flat (slots restored=%d)",
+                restored ? 1 : 0);
+            if (!restored) PinThisModule();
+            return false;
+        }
+        // A patched vtable points into this DLL: keep the DLL loaded for the life of the process.
+        PinThisModule();
+    }
+
+    g_install_complete.store(true, std::memory_order_release);
     Log("ruling-52: all 11 Glacier hook specs verified and 3 inline hooks installed cleanly");
     return true;
 }

@@ -45,4 +45,8 @@ stereo-mod: none
 stereo-free: yes
 stereo-safe: yes
 stereo-checked: 2026-12-13
+# Live depth slider (3DS style; 0 is flat) for the per-game control record (M41, ruling 79)
+depth-min: 0
+depth-max: 100
+depth-default: 50
 exe: AlanWake2.exe

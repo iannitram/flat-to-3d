@@ -48,6 +48,8 @@ T = [
     ('SubmitScene (shadows)', 0x19206a0, 'hook', 3, '44884c242044894424184889542410555356574154'),
     ('FitCascades', 0x170fbc0, 'hook', 3, '488bc44c8948204c894018488950104889480855535657'),
     ('RenderActor', 0x17991a0, 'hook', 3, '488bc444884018488950104889 4808'),
+    ('setup models (drawn-instance marks)', 0x1796d20, 'hook', 3, '48895c240848896c2410'),
+    ('rest compute pass guard', 0x1, 'hook', 3, '48895c24085556574154415541564157488dac2410e9ffff'),
     ('CopyFinal (diag)', 0x186cc00, 'hook', 3, '40534883ec30f6817c4e010020'),
     ('readback init (diag)', 0x186c670, 'call', 3, '48895c240848897424 10'),
     ('DrawOff', 0x191afb0, 'call', 3, '8b415ca8207529 83c820 89415c'),

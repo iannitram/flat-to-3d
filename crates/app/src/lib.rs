@@ -16,7 +16,8 @@
 //!   renders per-check readiness markers and actionable remediation hints.
 //! - **[`Tab::Games`]** ([`games_page`], [`view_games`]): Displays installed games sorted by
 //!   stereo status (`works-now` first), lets the user filter by status, toggle per-game 3D
-//!   switches, inspect each title's 3D-or-flat launch outcome, and invoke `Undo` to restore
+//!   switches, move each 3D-ready game's depth slider and flip its live 3D and SBS switches
+//!   (`SPEC.md` M41), inspect each title's 3D-or-flat launch outcome, and invoke `Undo` to restore
 //!   untouched game folders and Proton prefixes.
 //! - **[`Tab::Logs`]** ([`logs_page`], [`view_logs`]): Tails recent `flat3d-run` launch-wrapper
 //!   and session lines with an errors-only toggle and clipboard copy.
@@ -129,6 +130,9 @@ pub enum Message {
     /// Completion callback from [`Effect::SetSwitch`] (`Ok(())` triggers a row reload so
     /// `plays_3d` and `flat_reason` reflect the persisted switch).
     SwitchSaved(Result<(), String>),
+    /// Completion callback from [`Effect::SetLiveControl`] (`Ok(())` triggers a row reload so
+    /// `depth`, `stereo_3d`, `sbs`, and `control_seq` stay engine-computed, `SPEC.md` M41).
+    LiveControlSaved(Result<(), String>),
 }
 
 /// Declarative side-effect description returned by [`update`] and executed by `main.rs` via
@@ -151,6 +155,18 @@ pub enum Effect {
         appid: u32,
         /// Desired switch value (`true` enables 3D, `false` records `game-off`).
         on: bool,
+    },
+    /// Write a per-game live 3D control change (depth, in-game 3D switch, and/or SBS switch) into
+    /// that game's control record (`SPEC.md` M41, ruling 79).
+    SetLiveControl {
+        /// Target Steam application ID.
+        appid: u32,
+        /// New depth slider value (`None` leaves the current depth unchanged).
+        depth: Option<u32>,
+        /// New in-game 3D switch state (`None` leaves it unchanged).
+        stereo_3d: Option<bool>,
+        /// New SBS switch state (`None` leaves it unchanged).
+        sbs: Option<bool>,
     },
     /// Reverse all journaled route changes for a Steam application ID.
     Undo(u32),
@@ -184,6 +200,9 @@ pub enum Effect {
 ///     mode immediately.
 /// - When [`Message::SwitchSaved`] succeeds, rows are reloaded so engine-computed `plays_3d` and
 ///   `flat_reason` fields stay authoritative over optimistic UI toggles.
+/// - When [`Message::LiveControlSaved`] succeeds, rows are reloaded the same way so the game's
+///   `depth`, `stereo_3d`, `sbs`, and `control_seq` (clamped and counter-bumped by
+///   [`flat3d_inject::live_control`]) stay engine-computed (`SPEC.md` M41).
 pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
     use Effect as E;
     match message {
@@ -241,6 +260,17 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             .map(|a| match a {
                 games_page::Action::LoadRows { filter } => E::LoadRows { filter },
                 games_page::Action::SetSwitch { appid, on } => E::SetSwitch { appid, on },
+                games_page::Action::SetLiveControl {
+                    appid,
+                    depth,
+                    stereo_3d,
+                    sbs,
+                } => E::SetLiveControl {
+                    appid,
+                    depth,
+                    stereo_3d,
+                    sbs,
+                },
                 games_page::Action::Undo(id) => E::Undo(id),
             })
             .into_iter()
@@ -262,6 +292,13 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             filter: app.games.filter.clone(),
         }],
         Message::SwitchSaved(Err(error)) => {
+            app.games.error = Some(error);
+            vec![]
+        }
+        Message::LiveControlSaved(Ok(())) => vec![E::LoadRows {
+            filter: app.games.filter.clone(),
+        }],
+        Message::LiveControlSaved(Err(error)) => {
             app.games.error = Some(error);
             vec![]
         }

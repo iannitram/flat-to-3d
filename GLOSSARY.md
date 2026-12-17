@@ -7,6 +7,7 @@ The project's words. Rulings are in `docs/notes/DECISIONS.md`; this page only sa
 | **the glasses** | The Xreal One Pro, worn as the display. Not "headset". |
 | **3D mode** | The glasses' Full SBS setting: they take one 3840x1080 picture and show its left half to the left eye and its right half to the right eye. The owner switches it on the glasses. |
 | **flat** | A game played as shipped, one view, on the glasses or the laptop screen. |
+| **depth slider** | The per-game control in the faces that sets how far apart the two eyes are, 3DS style; 0 is flat (ruling 79). |
 | **true stereo** | The game draws two camera views. Depth-buffer tricks do not count. |
 | **two real views** | Both views drawn for every frame. |
 | **alternate-eye** | One view drawn per frame, left and right in turn. Never used (ruling 78). |
