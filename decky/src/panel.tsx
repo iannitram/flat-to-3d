@@ -15,11 +15,13 @@ import {
   Field,
   PanelSection,
   PanelSectionRow,
+  SliderField,
   ToggleField,
 } from "@decky/ui";
 import { useEffect, useRef, useState, type JSX } from "react";
 import {
   rows,
+  setControl,
   setSwitch,
   status,
   type ApiError,
@@ -116,6 +118,21 @@ export function Content(): JSX.Element {
     await refresh(true);
   };
 
+  /** Persists live depth / 3D / SBS controls (`control set <appid> ...`) and reloads rows. */
+  const runControl = async (
+    row: GameRow,
+    depth?: number,
+    stereo3d?: boolean,
+    sbs?: boolean,
+  ) => {
+    const result = await setControl(row.appid, depth, stereo3d, sbs);
+    if (!mounted.current) return;
+    if (!result.ok) {
+      setErrors((current) => [...current, result.error]);
+    }
+    await refresh(true);
+  };
+
   return (
     <PanelSection>
       {glassesStatus ? (
@@ -140,14 +157,42 @@ export function Content(): JSX.Element {
         />
       ) : (
         (games ?? []).map((row) => (
-          <PanelSectionRow key={row.appid}>
-            <ToggleField
-              label={row.name}
-              description={row.flat_reason ?? row.status_label}
-              checked={row.switch_on}
-              onChange={(on) => void runSwitch(row, on)}
-            />
-          </PanelSectionRow>
+          <div key={row.appid}>
+            <PanelSectionRow>
+              <ToggleField
+                label={row.name}
+                description={row.flat_reason ?? row.status_label}
+                checked={row.switch_on}
+                onChange={(on) => void runSwitch(row, on)}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <SliderField
+                label="Depth"
+                description={`Saved: ${row.depth}`}
+                value={row.depth}
+                min={row.depth_min}
+                max={row.depth_max}
+                step={1}
+                showValue
+                onChange={(depth) => void runControl(row, depth)}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="3D"
+                checked={row.stereo_3d}
+                onChange={(on) => void runControl(row, undefined, on)}
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ToggleField
+                label="SBS"
+                checked={row.sbs}
+                onChange={(on) => void runControl(row, undefined, undefined, on)}
+              />
+            </PanelSectionRow>
+          </div>
         ))
       )}
     </PanelSection>

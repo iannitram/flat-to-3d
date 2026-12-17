@@ -370,8 +370,8 @@ mod tests {
     #[test]
     fn wine_path_uses_the_z_drive() {
         assert_eq!(
-            wine_path(Path::new("/home/x/.local/share/flat3d/live/s.txt")),
-            "Z:\\home\\x\\.local\\share\\flat3d\\live\\s.txt"
+            wine_path(Path::new("/tmp/flat3d/live/s.txt")),
+            "Z:\\tmp\\flat3d\\live\\s.txt"
         );
     }
 
