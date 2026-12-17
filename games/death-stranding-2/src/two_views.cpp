@@ -43,6 +43,7 @@ UiCompositeFn g_orig_ui_composite = nullptr;
 SetFromFrustumFn g_set_from_frustum = nullptr;      // the game's own function (not hooked)
 RecordFromCameraFn g_record_from_camera = nullptr;  // the game's own function (not hooked)
 std::uint8_t* const* g_view_mode_array = nullptr;   // global pointer to a per-view mode byte array
+std::uint32_t* g_post_mask = nullptr;              // #511 diagnostic: PostProcessor feature bitmask
 
 std::atomic<bool> g_hook_live{false};      // the jump is in place and the call targets resolved
 std::atomic<bool> g_config_ready{false};   // the ini has been read
@@ -55,6 +56,7 @@ struct SavedRenderState {
     std::int32_t aa_mode = 0;
     std::uint8_t drs_on = 0;
     float drs_scale = 1.0f;
+    std::uint32_t post_mask = 0;
 };
 SavedRenderState g_saved_render{};  // render thread only
 
@@ -196,6 +198,9 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
             std::memcpy(&g_saved_render.aa_mode, rs + two_views::kRenderSystemAaMode, 4);
             g_saved_render.drs_on = rs[two_views::kRenderSystemDrsOn];
             std::memcpy(&g_saved_render.drs_scale, rs + two_views::kRenderSystemDrsScale, 4);
+            if (g_post_mask != nullptr) {
+                g_saved_render.post_mask = *g_post_mask;
+            }
             g_saved_render.saved = true;
         }
         const std::int32_t aa_off = 0;
@@ -203,6 +208,10 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
         std::memcpy(rs + two_views::kRenderSystemAaMode, &aa_off, 4);
         rs[two_views::kRenderSystemDrsOn] = 0;
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &render_scale, 4);
+        if (g_post_mask != nullptr) {
+            // #511: clear bit 0x0004 (right-eye sky blowout) and bit 0x0002 (u=0.5 raindrop clamp).
+            *g_post_mask = g_saved_render.post_mask & ~0x0006U;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -213,6 +222,9 @@ void RestoreAntiAliasing(std::uint8_t* rs) noexcept {
         std::memcpy(rs + two_views::kRenderSystemAaMode, &g_saved_render.aa_mode, 4);
         rs[two_views::kRenderSystemDrsOn] = g_saved_render.drs_on;
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &g_saved_render.drs_scale, 4);
+        if (g_post_mask != nullptr) {
+            *g_post_mask = g_saved_render.post_mask;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     g_saved_render.saved = false;
@@ -431,12 +443,18 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             g_set_from_frustum = reinterpret_cast<SetFromFrustumFn>(f.at);
         } else if (name == "RecordFromCamera") {
             g_record_from_camera = reinterpret_cast<RecordFromCameraFn>(f.at);
-        } else if (site.kind == SiteKind::RipRead) {
+        } else if (name == "ViewModeArrayRead") {
             const std::uintptr_t slot = pattern::ResolveRipRelative(
                 reinterpret_cast<std::uintptr_t>(f.at), two_views::kRipReadDispOffset,
                 two_views::kRipReadNextOffset);
             if (slot >= text.module_base && slot + sizeof(void*) <= module_end) {
                 g_view_mode_array = reinterpret_cast<std::uint8_t* const*>(slot);
+            }
+        } else if (name == "PostProcMaskRead") {
+            const std::uintptr_t slot = pattern::ResolveRipRelative(
+                reinterpret_cast<std::uintptr_t>(f.at), 2, 6);
+            if (slot >= text.module_base && slot + sizeof(std::uint32_t) <= module_end) {
+                g_post_mask = reinterpret_cast<std::uint32_t*>(slot);
             }
         }
     }

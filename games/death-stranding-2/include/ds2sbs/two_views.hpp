@@ -62,6 +62,10 @@ inline constexpr Site kSites[] = {
     {"ViewModeArrayRead", SiteKind::RipRead,
      "48 8B 05 ?? ?? ?? ?? 41 80 3C 06 01 0F 87 ?? ?? ?? ?? C5 FC 10 85 B0 00 00 00", 0,
      "48 8B 05", ""},
+    // #511: PostProcessor::RenderView feature bitmask global pointer.
+    {"PostProcMaskRead", SiteKind::RipRead,
+     "8B 35 ?? ?? ?? ?? 85 F6 74 1A F7 C6 FF DF FF FF 75 08", 0,
+     "8B 35", ""},
     // Lighting: PrioritizeLights loops over the job's view count, not the main-view index.
     {"PrioritizeLightsViewLoop", SiteKind::Patch,
      "48 63 35 ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 33 DB 89 75 9F", 0,
