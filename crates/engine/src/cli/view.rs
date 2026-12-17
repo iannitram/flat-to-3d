@@ -1,4 +1,4 @@
-//! `View`-group CLI parsers and handlers (`rows`, `launch`, `collection`, `logs`) serving
+//! `View`-group CLI parsers and handlers (`rows`, `launch`, `collection`, `logs`, `xray`) serving
 //! pre-computed presentation models primarily to the Game Mode Decky QAM plugin.
 //!
 //! # Architectural Role & Dual-Face Parity
@@ -31,7 +31,7 @@ use crate::{
 
 /// Combined usage line for all four `View`-group subcommands (checked against `docs/code-map.md`
 /// by `tools/docs/check.py`).
-const VIEW_USAGE: &str = "usage: flat3d-inject rows [--filter <status>|all] | launch add|remove [--appid <appid>] --options <string> | collection [--current <appids>] | logs [--limit <n>]";
+const VIEW_USAGE: &str = "usage: flat3d-inject rows [--filter <status>|all] | launch add|remove [--appid <appid>] --options <string> | collection [--current <appids>] | logs [--limit <n>] | xray [path] [--appid <appid>] [--ceiling-deg <deg>]";
 
 /// Returns `VIEW_USAGE` as an owned `String` for `Err` branches in view parsers.
 fn usage() -> String {
@@ -136,11 +136,86 @@ pub fn parse_logs(args: &[String]) -> Option<Result<AnyCommand, String>> {
     Some(parsed.map(AnyCommand::View))
 }
 
+/// Row parser for `flat3d-inject xray [path] [--appid <appid>] [--ceiling-deg <deg>]` in
+/// [`super::COMMANDS`].
+///
+/// Accepts `[path]`, `--appid <u32>`, and `--ceiling-deg <f32>` in any order after `"xray"`.
+/// Rejects duplicate flags or positional paths, unknown flags, missing values, and ceilings
+/// outside `(0.0, 10.0]` (or rounding to `0` millidegrees) with [`VIEW_USAGE`].
+pub fn parse_xray(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    if args.first().map(String::as_str) != Some("xray") {
+        return None;
+    }
+    let mut path: Option<String> = None;
+    let mut appid: Option<u32> = None;
+    let mut ceiling_millideg: Option<u32> = None;
+    let mut idx = 1;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--appid" => {
+                if appid.is_some() {
+                    return Some(Err(usage()));
+                }
+                let Some(val) = args.get(idx + 1) else {
+                    return Some(Err(usage()));
+                };
+                let Ok(parsed) = val.parse::<u32>() else {
+                    return Some(Err(usage()));
+                };
+                appid = Some(parsed);
+                idx += 2;
+            }
+            "--ceiling-deg" => {
+                if ceiling_millideg.is_some() {
+                    return Some(Err(usage()));
+                }
+                let Some(val) = args.get(idx + 1) else {
+                    return Some(Err(usage()));
+                };
+                let Ok(deg) = val.parse::<f32>() else {
+                    return Some(Err(usage()));
+                };
+                if !deg.is_finite() || deg <= 0.0 || deg > 10.0 {
+                    return Some(Err(usage()));
+                }
+                let millideg = (deg * 1000.0).round() as u32;
+                if millideg == 0 {
+                    return Some(Err(usage()));
+                }
+                ceiling_millideg = Some(millideg);
+                idx += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Some(Err(usage()));
+            }
+            positional => {
+                if path.is_some() || positional.is_empty() {
+                    return Some(Err(usage()));
+                }
+                path = Some(positional.to_string());
+                idx += 1;
+            }
+        }
+    }
+    Some(Ok(AnyCommand::View(ViewCommand::Xray {
+        path,
+        appid,
+        ceiling_millideg,
+    })))
+}
+
 /// Attempts to parse `args` (with `--json` already stripped before `--`) into a [`ViewCommand`].
 ///
-/// Returns `None` when `args[0]` is not one of `"rows"`, `"launch"`, `"collection"`, or `"logs"`.
+/// Returns `None` when `args[0]` is not one of `"rows"`, `"launch"`, `"collection"`, `"logs"`,
+/// or `"xray"`.
 pub fn parse(args: &[String]) -> Option<Result<ViewCommand, String>> {
-    for parser in [parse_rows, parse_launch, parse_collection, parse_logs] {
+    for parser in [
+        parse_rows,
+        parse_launch,
+        parse_collection,
+        parse_logs,
+        parse_xray,
+    ] {
         if let Some(result) = parser(args) {
             return Some(result.map(|cmd| match cmd {
                 AnyCommand::View(view) => view,
@@ -183,6 +258,14 @@ pub fn run_logs(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value
     run(view, ctx)
 }
 
+/// Row execution handler for `flat3d-inject xray` in [`super::COMMANDS`].
+pub fn run_xray(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, ApiError> {
+    let AnyCommand::View(view @ ViewCommand::Xray { .. }) = cmd else {
+        return Err(ApiError::new("usage", VIEW_USAGE));
+    };
+    run(view, ctx)
+}
+
 /// Executes a parsed [`ViewCommand`] against `ctx.paths` and serializes its [`crate::api`] DTO into
 /// a `serde_json::Value` for [`super::render`].
 ///
@@ -215,6 +298,12 @@ pub fn run(cmd: &ViewCommand, ctx: &mut Ctx<'_>) -> Result<serde_json::Value, Ap
         ViewCommand::Collection { current } => serde_json::to_value(collection(p, current)?)
             .map_err(|e| ApiError::new("command-failed", &e.to_string())),
         ViewCommand::Logs { limit } => serde_json::to_value(logs(p, *limit))
+            .map_err(|e| ApiError::new("command-failed", &e.to_string())),
+        ViewCommand::Xray {
+            path,
+            appid,
+            ceiling_millideg,
+        } => serde_json::to_value(xray(p, path.as_deref(), *appid, *ceiling_millideg)?)
             .map_err(|e| ApiError::new("command-failed", &e.to_string())),
     }
 }
@@ -272,4 +361,58 @@ fn logs(p: &crate::paths::EnginePaths, limit: usize) -> api::LogLines {
         text: face::logs::log_copy_text(&lines),
         lines,
     }
+}
+
+/// Extracts a numeric Steam `appid` from a discovered screenshot path of the form
+/// `.../760/remote/<appid>/screenshots/<file>`.
+fn appid_from_screenshot_path(path: &std::path::Path) -> Option<u32> {
+    path.parent()?
+        .parent()?
+        .file_name()?
+        .to_str()?
+        .parse::<u32>()
+        .ok()
+}
+
+/// Analyzes either an explicit screenshot `path` or the newest Steam screenshot under `p.home`,
+/// enriching `recommended_depth` from the game's live control record and recipe depth range when
+/// a Steam `appid` (`> 0`) is known.
+fn xray(
+    p: &crate::paths::EnginePaths,
+    path: Option<&str>,
+    appid: Option<u32>,
+    ceiling_millideg: Option<u32>,
+) -> Result<api::XrayReport, ApiError> {
+    let fov_deg = crate::stereo_xray::fov_from_display_dirs(&p.display_dirs);
+    let ceiling_deg = ceiling_millideg
+        .map(|m| m as f32 / 1000.0)
+        .unwrap_or(crate::stereo_xray::DEFAULT_CEILING_DEG);
+    let (target_path, resolved_appid) = if let Some(explicit) = path {
+        (std::path::PathBuf::from(explicit), appid)
+    } else {
+        let steam_root = crate::steam::screenshots::default_steam_root(&p.home);
+        let found = crate::steam::screenshots::find_latest_screenshot(&steam_root, appid)
+            .ok_or_else(|| ApiError::new("not-found", face::xray::NO_SCREENSHOT_FOUND))?;
+        let inferred = appid.or_else(|| appid_from_screenshot_path(&found));
+        (found, inferred)
+    };
+    let mut report = crate::stereo_xray::analyze_file(&target_path, fov_deg, ceiling_deg)?;
+    if !report.eyes_swapped && report.verdict != api::ComfortVerdict::Desynced {
+        if let Some(id) = resolved_appid.filter(|&id| id > 0) {
+            let key = crate::recipes::StoreKey::Steam(id);
+            let range = crate::live_control::recipe_range(p, &key);
+            let record = crate::live_control::read_or(
+                &crate::live_control::record_path(&p.live_dir(), &key),
+                &range,
+            );
+            report.recommended_depth = crate::stereo_xray::recommend_depth(
+                record.depth,
+                range.min,
+                range.max,
+                report.max_far_px,
+                report.ceiling_px,
+            );
+        }
+    }
+    Ok(report)
 }

@@ -11,6 +11,8 @@ The protocol is unofficial; docs/protocol.md holds the wire format, the allow-li
 operations below reach the wire: there is deliberately no public way to send an arbitrary msg_id.
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import logging

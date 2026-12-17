@@ -83,6 +83,12 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
             vec!["logs", "--limit", "500"],
             vec!["logs", "--limit"],
         ),
+        ("xray", vec!["xray"], vec!["xray"]),
+        (
+            "xray",
+            vec!["xray", "--appid", "5", "--ceiling-deg", "1.0"],
+            vec!["xray", "--appid", "--ceiling-deg"],
+        ),
     ]
 }
 
@@ -180,6 +186,40 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
         ]
         .into_iter()
         .map(|state| state.as_str().to_string())
+        .collect()
+    );
+    assert_eq!(
+        union_literals(&type_source, "export type ComfortVerdict"),
+        [
+            api::ComfortVerdict::Comfortable,
+            api::ComfortVerdict::NearLimit,
+            api::ComfortVerdict::Diverged,
+            api::ComfortVerdict::SwappedEyes,
+            api::ComfortVerdict::Desynced,
+        ]
+        .into_iter()
+        .map(|v| serde_json::to_value(v)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string())
+        .collect()
+    );
+    assert_eq!(
+        union_literals(&type_source, "export type TileZone"),
+        [
+            api::TileZone::HudPlane,
+            api::TileZone::SafeDepth,
+            api::TileZone::NearLimit,
+            api::TileZone::Diverged,
+            api::TileZone::Mismatch,
+        ]
+        .into_iter()
+        .map(|z| serde_json::to_value(z)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string())
         .collect()
     );
 
@@ -327,6 +367,29 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
             json!(api::ApiError {
                 code: "io".into(),
                 message: "failed".into(),
+            }),
+        ),
+        (
+            "XrayReport",
+            json!(api::XrayReport {
+                source_path: "/tmp/shot.png".into(),
+                width: 3840,
+                height: 1080,
+                grid_cols: 24,
+                grid_rows: 14,
+                tiles: vec![api::TileZone::SafeDepth],
+                p5_px: 0.0,
+                p50_px: 10.0,
+                p95_px: 20.0,
+                max_far_px: 22.0,
+                hud_disparity_px: 0.2,
+                hud_aligned: true,
+                eyes_swapped: false,
+                lr_sync_score: 0.98,
+                ceiling_deg: 1.0,
+                ceiling_px: 33.7,
+                verdict: api::ComfortVerdict::Comfortable,
+                recommended_depth: Some(40),
             }),
         ),
     ];

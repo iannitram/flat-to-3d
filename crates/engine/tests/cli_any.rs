@@ -91,6 +91,14 @@ fn sample(id: &str) -> Vec<String> {
     if id == "logs" {
         words.extend(["--limit".into(), "10".into()]);
     }
+    if id == "xray" {
+        words.extend([
+            "--appid".into(),
+            "5".into(),
+            "--ceiling-deg".into(),
+            "1.0".into(),
+        ]);
+    }
     if id == "setup fetch" {
         words.push("uevr".into());
     }
@@ -143,7 +151,7 @@ fn every_commands_row_dispatches_through_its_own_row_handler() {
         let direct = (row.run)(&parsed, &mut ctx);
         let via_dispatch = dispatch(&parsed, &mut ctx);
         match row.id {
-            "inject" | "undo" => {
+            "inject" | "undo" | "xray" => {
                 assert_eq!(direct.unwrap_err().code, "not-found", "{}", row.id);
                 assert_eq!(via_dispatch.unwrap_err().code, "not-found", "{}", row.id);
             }
@@ -255,6 +263,11 @@ fn every_any_command_variant_has_exactly_one_registry_row() {
         }),
         AnyCommand::View(ViewCommand::Collection { current: None }),
         AnyCommand::View(ViewCommand::Logs { limit: 1 }),
+        AnyCommand::View(ViewCommand::Xray {
+            path: None,
+            appid: None,
+            ceiling_millideg: None,
+        }),
         AnyCommand::Setup(SetupCommand::Fetch { key: "k".into() }),
         AnyCommand::Doctor(DoctorCommand::Run),
     ];

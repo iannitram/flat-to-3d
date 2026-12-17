@@ -57,7 +57,8 @@ fn selecting_tabs_and_ticks_poll_glasses_and_active_page_data() {
             Effect::LoadGlasses,
             Effect::LoadRows {
                 filter: "all".into()
-            }
+            },
+            Effect::LoadPresets,
         ]
     );
     assert_eq!(app.active, Tab::Games);
@@ -119,12 +120,11 @@ fn glasses_banner_updates_and_auto_reloads_games_rows_on_mode_change() {
         GlassesState::ThreeD,
         "Xreal One Pro connected on card0-DP-1 in 3D mode (3840x1080 @ 60 Hz)",
     );
-    assert_eq!(
-        update(&mut app, Message::GlassesLoaded(Ok((three_d, false)))),
-        vec![Effect::LoadRows {
-            filter: "works-now".into()
-        }]
-    );
+    let effects = update(&mut app, Message::GlassesLoaded(Ok((three_d, false))));
+    assert!(effects.contains(&Effect::LoadRows {
+        filter: "works-now".into()
+    }));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Notify(_))));
     assert_eq!(app.glasses, Some(GlassesState::ThreeD));
     assert!(app.glasses_banner().starts_with("Connected (3D mode)"));
     assert_eq!(app.glasses_notice, None);
@@ -146,7 +146,10 @@ fn mid_game_glasses_transition_shows_m40_restart_notice_until_dismissed_or_stopp
 
     // Glasses switch to normal mode mid-game -> M40 restart notice appears.
     let normal = sample_glasses_report(GlassesState::Normal, "1920x1080");
-    assert!(update(&mut app, Message::GlassesLoaded(Ok((normal, true)))).is_empty());
+    let transition_effects = update(&mut app, Message::GlassesLoaded(Ok((normal, true))));
+    assert!(transition_effects
+        .iter()
+        .all(|e| matches!(e, Effect::Notify(_))));
     assert_eq!(
         app.glasses_notice.as_deref(),
         Some(desktop::mid_game_mode_change_notice(GlassesState::Normal))
@@ -162,7 +165,8 @@ fn mid_game_glasses_transition_shows_m40_restart_notice_until_dismissed_or_stopp
         &mut app,
         Message::GlassesLoaded(Ok((unplugged.clone(), true)))
     )
-    .is_empty());
+    .iter()
+    .all(|e| matches!(e, Effect::Notify(_))));
     assert_eq!(
         app.glasses_notice.as_deref(),
         Some(desktop::mid_game_mode_change_notice(

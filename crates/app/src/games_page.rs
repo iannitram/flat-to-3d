@@ -1,38 +1,28 @@
 //! Pure Elm state, messages, and transitions for the desktop app's **Games** tab.
 //!
-//! # Architectural Role
-//!
-//! Displays the user's installed games joined with Flat to 3D's stereo recipes (computed by
-//! [`flat3d_inject::rows::game_rows`]), allowing the player in SteamOS Desktop Mode to:
-//! - Filter the catalog by recipe status ([`desktop::ALL_GAMES_FILTER`] or a tier from
-//!   [`flat3d_inject::status::STATUSES`]).
-//! - Toggle each game's per-game **3D switch** on or off (persisted in `~/.config/flat3d/settings`;
-//!   note there is intentionally *no* manual `Inject` button in the UI because `flat3d-run` applies
-//!   routes automatically when Play is pressed with the glasses in 3D mode).
-//! - Move each 3D-ready game's **depth slider** (3DS style, `0` is flat) and flip its live **3D**
-//!   and **SBS** switches (`SPEC.md` M41, ruling 79), written to the game's per-game live control
-//!   record so its running stereo route applies the change without a restart.
-//! - Press **Undo** on a game to restore any modified game or Proton prefix files back to flat.
-//!
-//! # Purity Invariant
-//!
-//! Zero I/O happens here: [`update`] mutates [`GamesState`] and returns an optional [`Action`]
-//! translated by [`crate::update`] into an [`crate::Effect`].
+//! Displays installed games joined with Flat to 3D's stereo recipes, supporting status filtering,
+//! per-game 3D switches, M41 live controls (depth slider, 3D switch, SBS switch), per-game stereo
+//! presets (save, apply, reset), and one-click `Undo`.
 
 use flat3d_inject::face::desktop;
+use flat3d_inject::presets::{builtin_presets, PresetStore, StereoPreset};
 use flat3d_inject::rows::GameRow;
+use std::collections::BTreeMap;
 
 /// View-model state owned by the **Games** tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GamesState {
     /// Current sorted, filtered game rows received from the engine.
     pub rows: Vec<GameRow>,
-    /// Active status filter key ([`desktop::ALL_GAMES_FILTER`] by default, or one of
-    /// `flat3d_inject::status::STATUSES`).
+    /// Active status filter key ([`desktop::ALL_GAMES_FILTER`] by default).
     pub filter: String,
-    /// Latest load, switch-save, or undo error banner, cleared on the next successful load or undo press.
+    /// Per-game stereo preset store loaded from `~/.config/flat3d/presets.json`.
+    pub presets: PresetStore,
+    /// Draft preset name inputs keyed by Steam appid.
+    pub preset_drafts: BTreeMap<u32, String>,
+    /// Latest load, switch-save, preset, or undo error banner.
     pub error: Option<String>,
-    /// Human-readable summary from the most recent completed `Undo` operation.
+    /// Human-readable summary from the most recent completed `Undo` or preset action.
     pub note: Option<String>,
 }
 
@@ -41,8 +31,23 @@ impl Default for GamesState {
         Self {
             rows: vec![],
             filter: desktop::ALL_GAMES_FILTER.into(),
+            presets: PresetStore::default(),
+            preset_drafts: BTreeMap::new(),
             error: None,
             note: None,
+        }
+    }
+}
+
+impl GamesState {
+    /// Returns the active preset list for `appid` (custom presets or engine builtins).
+    pub fn presets_for(&self, appid: u32) -> Vec<StereoPreset> {
+        let key = desktop::steam_preset_key(appid);
+        let list = self.presets.for_game(&key);
+        if list.is_empty() {
+            builtin_presets()
+        } else {
+            list
         }
     }
 }
@@ -52,6 +57,8 @@ impl Default for GamesState {
 pub enum Msg {
     /// Result of an asynchronous `game_rows` query for the active filter.
     Rows(Result<Vec<GameRow>, String>),
+    /// Result of loading the persisted [`PresetStore`].
+    PresetsLoaded(Result<PresetStore, String>),
     /// User selected a different status filter in the dropdown pick-list.
     Filter(String),
     /// User toggled the 3D switch for `appid` to `on`.
@@ -86,10 +93,30 @@ pub enum Msg {
         /// Desired SBS switch state.
         on: bool,
     },
+    /// User clicked a stereo preset chip to apply its depth/3D/SBS values live.
+    ApplyPreset {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Preset to apply.
+        preset: StereoPreset,
+    },
+    /// User edited the new-preset name text field for `appid`.
+    PresetDraftChanged {
+        /// Target Steam application ID.
+        appid: u32,
+        /// Current text input value.
+        name: String,
+    },
+    /// User clicked Save Preset for `appid`, storing its current depth/3D/SBS values.
+    SavePreset(u32),
+    /// User clicked Reset Presets for `appid`, restoring builtin defaults.
+    ResetPresets(u32),
+    /// User clicked Stereo X-Ray for `appid` to analyze its latest Steam screenshot.
+    AnalyzeGame(u32),
 }
 
 /// Engine work requested by [`update`] in response to a [`Msg`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Reload the game table using `filter`.
     LoadRows {
@@ -105,8 +132,7 @@ pub enum Action {
     },
     /// Revert all recorded Flat to 3D changes for `appid`.
     Undo(u32),
-    /// Write `appid`'s live 3D control change (depth, in-game 3D switch, and/or SBS switch) into
-    /// its per-game control record (`SPEC.md` M41, ruling 79).
+    /// Write `appid`'s live 3D control change into its per-game control record (`SPEC.md` M41).
     SetLiveControl {
         /// Target Steam application ID.
         appid: u32,
@@ -117,26 +143,36 @@ pub enum Action {
         /// New SBS switch state (`None` leaves it unchanged).
         sbs: Option<bool>,
     },
+    /// Persist the updated [`PresetStore`] to disk.
+    SavePresets(PresetStore),
+    /// Open the Stereo X-Ray panel and analyze the latest Steam screenshot for `appid`.
+    AnalyzeGame(u32),
+}
+
+/// Converts a normalized `0.0..=1.0` preset depth ratio into a row's `[depth_min, depth_max]` range.
+fn preset_depth_for_row(row: &GameRow, ratio: f32) -> u32 {
+    let clamped = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let span = row.depth_max.saturating_sub(row.depth_min) as f32;
+    row.depth_min
+        .saturating_add((span * clamped).round() as u32)
+        .min(row.depth_max)
+}
+
+/// Converts a row's current integer depth into a normalized `0.0..=1.0` ratio.
+fn row_depth_ratio(row: &GameRow) -> f32 {
+    let span = row.depth_max.saturating_sub(row.depth_min);
+    if span == 0 {
+        0.0
+    } else {
+        (row.depth.saturating_sub(row.depth_min) as f32 / span as f32).clamp(0.0, 1.0)
+    }
 }
 
 /// Applies one [`Msg`] to [`GamesState`] without performing I/O.
-///
-/// # State-Transition Invariants & Edge Cases
-///
-/// - **Stale-on-error preservation**: `Msg::Rows(Err(e))` records `state.error = Some(e)` while
-///   keeping the previously loaded `state.rows` visible so a transient failure never blanks the UI.
-/// - **Optimistic switch feedback**: `Msg::Switch` flips `row.switch_on` immediately in memory so
-///   the toggler widget responds without lag, and still emits `Action::SetSwitch` even if `appid`
-///   is not currently in `state.rows`. Once persisted, `App` receives `Message::SwitchSaved(Ok(()))`
-///   and reloads rows so `plays_3d` and `flat_reason` stay consistent with the engine.
-/// - **Post-undo refresh**: `Msg::UndoPressed` clears stale `note` and `error` banners immediately;
-///   `Msg::UndoDone(Ok(summary))` stores `summary` in `state.note` and triggers `Action::LoadRows`
-///   under the active `state.filter`.
-/// - **Live control feedback (`SPEC.md` M41)**: `Msg::Depth`, `Msg::Stereo3d`, and `Msg::Sbs` each
-///   update the matching row in memory so the slider and switches respond without lag, then return
-///   one `Action::SetLiveControl`. The engine clamps the depth to the recipe's `depth-min`/
-///   `depth-max` and bumps the record's change counter; `App` reloads rows once the write succeeds
-///   so `depth`, `stereo_3d`, `sbs`, and `control_seq` stay engine-computed.
 pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
     match msg {
         Msg::Rows(Ok(rows)) => {
@@ -145,6 +181,14 @@ pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
             None
         }
         Msg::Rows(Err(error)) => {
+            state.error = Some(error);
+            None
+        }
+        Msg::PresetsLoaded(Ok(store)) => {
+            state.presets = store;
+            None
+        }
+        Msg::PresetsLoaded(Err(error)) => {
             state.error = Some(error);
             None
         }
@@ -206,5 +250,51 @@ pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
                 sbs: Some(on),
             })
         }
+        Msg::ApplyPreset { appid, preset } => {
+            let depth = if let Some(row) = state.rows.iter_mut().find(|row| row.appid == appid) {
+                let d = preset_depth_for_row(row, preset.depth);
+                row.depth = d;
+                row.stereo_3d = preset.stereo_3d;
+                row.sbs = preset.sbs;
+                d
+            } else {
+                let safe = if preset.depth.is_finite() {
+                    preset.depth.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (safe * 100.0).round() as u32
+            };
+            Some(Action::SetLiveControl {
+                appid,
+                depth: Some(depth),
+                stereo_3d: Some(preset.stereo_3d),
+                sbs: Some(preset.sbs),
+            })
+        }
+        Msg::PresetDraftChanged { appid, name } => {
+            state.preset_drafts.insert(appid, name);
+            None
+        }
+        Msg::SavePreset(appid) => {
+            let row = state.rows.iter().find(|row| row.appid == appid)?;
+            let draft = state.preset_drafts.remove(&appid).unwrap_or_default();
+            let preset = StereoPreset {
+                name: draft,
+                depth: row_depth_ratio(row),
+                stereo_3d: row.stereo_3d,
+                sbs: row.sbs,
+            };
+            let key = desktop::steam_preset_key(appid);
+            state.presets.upsert(&key, preset);
+            Some(Action::SavePresets(state.presets.clone()))
+        }
+        Msg::ResetPresets(appid) => {
+            let key = desktop::steam_preset_key(appid);
+            state.presets.reset_game(&key);
+            state.preset_drafts.remove(&appid);
+            Some(Action::SavePresets(state.presets.clone()))
+        }
+        Msg::AnalyzeGame(appid) => Some(Action::AnalyzeGame(appid)),
     }
 }
