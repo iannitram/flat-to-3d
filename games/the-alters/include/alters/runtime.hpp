@@ -12,6 +12,7 @@ struct Config {
     bool enabled = true;
     bool fov_from_game = true;
     bool swap_eyes = false;
+    bool hud_sbs = true;
 };
 
 // Appends one line to flat3d-alters.log beside the game exe. Thread-safe; silent outside the

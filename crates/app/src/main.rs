@@ -1,43 +1,75 @@
 //! Executable entry point wiring the pure [`flat3d_app`] Elm reducer into an `iced` 0.14 window.
-//!
-//! Keeps window bootstrap, initial glasses probe, 1 Hz timer subscription, clipboard access, and
-//! off-UI-thread [`Effect`] scheduling in a thin shell so all application logic remains
-//! unit-testable through [`flat3d_app::update`] and [`flat3d_app::view_glasses`].
 
-use flat3d_app::{engine, update, view_glasses, App, Effect, Message, Tab};
+use flat3d_app::gamepad::NavAction;
+use flat3d_app::{engine, theme, update, view_shell, App, Effect, Message};
 use flat3d_inject::face::desktop;
-use iced::widget::{button, column, row, text};
-use iced::{Element, Task};
+use iced::event::{self, Event, Status};
+use iced::keyboard::{self, key::Named, Key};
+use iced::{Subscription, Task};
 use std::time::Duration;
 
-/// Launches the native Wayland/X11 `iced` desktop window with an immediate glasses probe and a
-/// 1-second heartbeat subscription.
+/// Launches the native Wayland/X11 `iced` desktop window with custom SteamOS dark theme,
+/// immediate probes, 1 Hz heartbeat, keyboard nav, and Linux gamepad navigation.
 fn main() -> iced::Result {
-    iced::application(boot, step, view)
+    iced::application(boot, step, view_shell)
         .title(desktop::WINDOW_TITLE)
-        .subscription(|_| {
-            iced::time::every(Duration::from_secs(1))
-                .map(|_| Message::Tick(flat3d_inject::sys::unix_now()))
-        })
+        .theme(|_: &App| theme::app_theme())
+        .subscription(subscription)
         .run()
 }
 
-/// Initializes [`App::default`] and kicks off an immediate [`Effect::LoadGlasses`] probe so the
-/// persistent glasses banner populates on launch without waiting for the first 1 Hz tick.
 fn boot() -> (App, Task<Message>) {
-    (App::default(), run_effect(Effect::LoadGlasses))
+    (
+        App::default(),
+        Task::batch([
+            run_effect(Effect::LoadGlasses),
+            run_effect(Effect::LoadHostPrefs),
+            run_effect(Effect::LoadPresets),
+            run_effect(Effect::CheckFirmware),
+            run_effect(Effect::LoadRows {
+                filter: desktop::ALL_GAMES_FILTER.into(),
+            }),
+        ]),
+    )
 }
 
-/// Bridges `iced`'s `Task`-returning update signature to [`flat3d_app::update`].
 fn step(app: &mut App, message: Message) -> Task<Message> {
     Task::batch(update(app, message).into_iter().map(run_effect))
 }
 
-/// Converts a declarative [`Effect`] into an asynchronous `iced` [`Task`].
-///
-/// [`Effect::Copy`] runs directly through `iced::clipboard::write` on the UI thread; all blocking
-/// engine operations run in-process on a background worker via [`engine::off_thread`] and fall back
-/// to [`engine::worker_stopped`] if the worker channel closes unexpectedly.
+fn subscription(_app: &App) -> Subscription<Message> {
+    let tick = iced::time::every(Duration::from_secs(1))
+        .map(|_| Message::Tick(flat3d_inject::sys::unix_now()));
+    let keys = event::listen_with(|evt, status, _window| {
+        if status == Status::Captured {
+            return None;
+        }
+        match evt {
+            Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+                map_key(&key).map(Message::Nav)
+            }
+            _ => None,
+        }
+    });
+    let pad = engine::gamepad_subscription().map(Message::Nav);
+    Subscription::batch([tick, keys, pad])
+}
+
+fn map_key(key: &Key) -> Option<NavAction> {
+    match key {
+        Key::Named(Named::ArrowUp) => Some(NavAction::Up),
+        Key::Named(Named::ArrowDown) => Some(NavAction::Down),
+        Key::Named(Named::ArrowLeft) => Some(NavAction::Left),
+        Key::Named(Named::ArrowRight) => Some(NavAction::Right),
+        Key::Named(Named::Enter) => Some(NavAction::Confirm),
+        Key::Named(Named::Escape) => Some(NavAction::Back),
+        Key::Named(Named::PageUp) => Some(NavAction::PrevTab),
+        Key::Named(Named::PageDown) => Some(NavAction::NextTab),
+        Key::Named(Named::F9) => Some(NavAction::ToggleSbs),
+        _ => None,
+    }
+}
+
 fn run_effect(effect: Effect) -> Task<Message> {
     match effect {
         Effect::Copy(text) => iced::clipboard::write(text),
@@ -49,23 +81,4 @@ fn run_effect(effect: Effect) -> Task<Message> {
             )
         }
     }
-}
-
-/// Renders the persistent glasses status banner and top tab bar above the active page view.
-fn view(app: &App) -> Element<'_, Message> {
-    let tabs = row(Tab::ALL.into_iter().map(|tab| {
-        button(text(tab.title()))
-            .on_press(Message::Select(tab))
-            .into()
-    }))
-    .spacing(8);
-    let page = match app.active {
-        Tab::Setup => flat3d_app::view_setup::view(&app.setup).map(Message::Setup),
-        Tab::Games => flat3d_app::view_games::view(&app.games).map(Message::Games),
-        Tab::Logs => flat3d_app::view_logs::view(&app.logs).map(Message::Logs),
-    };
-    column![view_glasses(app), tabs, page]
-        .spacing(16)
-        .padding(16)
-        .into()
 }

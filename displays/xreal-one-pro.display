@@ -23,6 +23,8 @@ mode-switch-menu: Double-click X -> Spatial Screen -> 3D Mode -> Full SBS
 mode-switch-drop-ms: 1870
 anchor-in-3d: yes
 control-endpoint: 169.254.2.1:52999
+latest-firmware: 1.9.2
+firmware-url: https://www.xreal.com/ota
 
 known-problem: half-sbs-edid-ambiguous
 problem-summary: Half SBS mode exposes a 1920x1080 EDID byte-identical to 2D normal mode; only Full SBS exposes 3840x1080 at 60 Hz.

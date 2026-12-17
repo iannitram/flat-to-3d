@@ -12,8 +12,8 @@
  * - **Independent Binary Verification (`FR`, `#288`, Ruling 52)**: Every RVA, struct byte
  *   offset, vtable slot offset, and masked `.text` byte signature in this header comes
  *   strictly from the 17 `verified` rows in `docs/hooks/3768760-007-first-light.md`
- *   on `007FirstLight.exe` v`1.4.0.0` (Steam build `27297822`, `66,098,568` bytes,
- *   SHA-256 `1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25`).
+ *   on `007FirstLight.exe` v`1.4.1.0` (Steam build `27382578`, `66,101,640` bytes,
+ *   SHA-256 `11825f3ef0821c8d527968caf129c7527c3e6f18c13aabd487df387678860e9e`).
  *   Zero `lead` rows or unverified Hitman 3 peer offsets appear anywhere in active code.
  */
 
@@ -33,75 +33,75 @@ namespace glaciersbs::hooks {
  * @brief Target `007FirstLight.exe` binary metadata from `docs/hooks/3768760-007-first-light.md`.
  */
 inline constexpr std::string_view kCheckedExeName = "007FirstLight.exe";
-inline constexpr std::string_view kCheckedFileVersion = "1.4.0.0";
-inline constexpr std::string_view kCheckedSteamBuildId = "27297822";
-inline constexpr std::uint64_t kCheckedExeSizeBytes = 66098568ULL;
+inline constexpr std::string_view kCheckedFileVersion = "1.4.1.0";
+inline constexpr std::string_view kCheckedSteamBuildId = "27382578";
+inline constexpr std::uint64_t kCheckedExeSizeBytes = 66101640ULL;
 inline constexpr std::string_view kCheckedExeSha256 =
-    "1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25";
+    "11825f3ef0821c8d527968caf129c7527c3e6f18c13aabd487df387678860e9e";
 
-/** @brief Expected `.text` section RVA and virtual size on build `27297822`. */
+/** @brief Expected `.text` section RVA and virtual size on build `27382578`. */
 inline constexpr std::size_t kCheckedTextRva = 0x1000;
-inline constexpr std::size_t kCheckedTextSize = 0x2bc17fc;
+inline constexpr std::size_t kCheckedTextSize = 0x2bc202c;
 
 // ---------------------------------------------------------------------------
 // Verified RVAs (strictly from `verified` rows in docs/hooks/3768760-007-first-light.md)
 // ---------------------------------------------------------------------------
 
 /** @brief Row 1 (verified): `ZRenderVRDeviceDummy` `.rdata` vtable, COL, and RTTI type descriptor. */
-inline constexpr std::size_t kRvaDummyVtable = 0x2e79748;
-inline constexpr std::size_t kRvaDummyCol = 0x316fb40;
-inline constexpr std::size_t kRvaDummyTypeDesc = 0x3b032a8;
+inline constexpr std::size_t kRvaDummyVtable = 0x2e7aa38;
+inline constexpr std::size_t kRvaDummyCol = 0x3170f78;
+inline constexpr std::size_t kRvaDummyTypeDesc = 0x3b05ab0;
 inline constexpr std::string_view kDummyRttiName = ".?AVZRenderVRDeviceDummy@@";
 
 /** @brief Row 1b (verified): `ZRenderVRDeviceBase` `.rdata` vtable and COL. */
-inline constexpr std::size_t kRvaBaseVtable = 0x2e799b8;
-inline constexpr std::size_t kRvaBaseCol = 0x316faa0;
+inline constexpr std::size_t kRvaBaseVtable = 0x2e7ad38;
+inline constexpr std::size_t kRvaBaseCol = 0x3170b90;
 inline constexpr std::string_view kBaseRttiName = ".?AVZRenderVRDeviceBase@@";
 
 /** @brief Row 2 (verified): `ZRenderVRDeviceDummy::Activate` (vtable slot 44, `+0x160`). */
-inline constexpr std::size_t kRvaDummyActivate = 0xf123d0;
+inline constexpr std::size_t kRvaDummyActivate = 0xf12a00;
 
 /** @brief Row 3 (verified): `ZRenderVRDeviceDummy::Deactivate` (vtable slot 45, `+0x168`). */
-inline constexpr std::size_t kRvaDummyDeactivate = 0xf12480;
+inline constexpr std::size_t kRvaDummyDeactivate = 0xf12ab0;
 
 /** @brief Row 4 (verified): `ZRenderVRDeviceDummy::SetMode` (vtable slot 12, `+0x60`). */
-inline constexpr std::size_t kRvaDummySetMode = 0xf11090;
+inline constexpr std::size_t kRvaDummySetMode = 0xf116c0;
 
 /** @brief Row 4 (verified): `ZRenderVRDeviceDummy::GetMode` (vtable slot 13, `+0x68`). */
-inline constexpr std::size_t kRvaDummyGetMode = 0xf111b0;
+inline constexpr std::size_t kRvaDummyGetMode = 0xf117e0;
 
 /** @brief Row 2 & Row 4 (verified): `ZRenderVRDeviceDummy::GetViewCount` (vtable slot 14, `+0x70`). */
-inline constexpr std::size_t kRvaDummyGetViewCount = 0xf111c0;
+inline constexpr std::size_t kRvaDummyGetViewCount = 0xf117f0;
 
 /** @brief Row 6 (verified): `ZRenderVRDeviceBase::GetIpd` (vtable slot 7, `+0x38`). */
-inline constexpr std::size_t kRvaDummyGetIpd = 0xef99f0;
+inline constexpr std::size_t kRvaDummyGetIpd = 0xefa020;
 
 /** @brief Row 7 (verified): `ZRenderVRDeviceDummy::IsHmdPresent` (vtable slot 61, `+0x1e8`). */
-inline constexpr std::size_t kRvaDummyIsHmdPresent = 0xf119d0;
+inline constexpr std::size_t kRvaDummyIsHmdPresent = 0xf12000;
 
 /** @brief Row 9 (verified): `ZRenderDevice::GetVRDeviceDummy` (`mov rax, [rcx + 0x17cc8]; ret`). */
-inline constexpr std::size_t kRvaRenderDeviceGetDummy = 0xe9eca0;
+inline constexpr std::size_t kRvaRenderDeviceGetDummy = 0xe9f2d0;
 
 /** @brief Row 10 (verified): `ZRenderDevice` start-up creator of `ZRenderVRDeviceDummy`. */
-inline constexpr std::size_t kRvaRenderDeviceCreateDummy = 0xe9de6b;
+inline constexpr std::size_t kRvaRenderDeviceCreateDummy = 0xe9e49b;
 
 /** @brief Row 11 (verified): `ZRenderVRDeviceDummy` constructor. */
-inline constexpr std::size_t kRvaDummyCtor = 0xf117d0;
+inline constexpr std::size_t kRvaDummyCtor = 0xf11e00;
 
 /** @brief Row 11b (verified): `ZRenderVRDeviceBase` constructor. */
-inline constexpr std::size_t kRvaBaseCtor = 0xf0d480;
+inline constexpr std::size_t kRvaBaseCtor = 0xf0dab0;
 
 /** @brief Row 12 (verified): VR device debug status formatter (vtable slot 42, `+0x150`). */
-inline constexpr std::size_t kRvaDummyFormatLog = 0xf0e490;
+inline constexpr std::size_t kRvaDummyFormatLog = 0xf0eac0;
 
 /** @brief Row 13 (verified): `GetApplicationOptionBool(const ZString&, bool)`. */
-inline constexpr std::size_t kRvaGetApplicationOptionBool = 0x3ca90;
+inline constexpr std::size_t kRvaGetApplicationOptionBool = 0x3cbb0;
 
 /** @brief Row 14 (verified): `ZRenderDevice::Present` (engine-level D3D12 frame present). */
-inline constexpr std::size_t kRvaRenderDevicePresent = 0xd3d0e0;
+inline constexpr std::size_t kRvaRenderDevicePresent = 0xd3d710;
 
 /** @brief Row 16 (verified): `SRenderCameraData` per-view camera constant receiver. */
-inline constexpr std::size_t kRvaCameraDataReceiver = 0xfac130;
+inline constexpr std::size_t kRvaCameraDataReceiver = 0xfac760;
 
 // ---------------------------------------------------------------------------
 // Verified Object Field & Vtable Offsets (`docs/hooks/3768760-007-first-light.md`)
@@ -166,7 +166,7 @@ static_assert(kVtableSlotActivate * 8 == kVtableOffsetActivate);
 static_assert(kVtableSlotDeactivate * 8 == kVtableOffsetDeactivate);
 static_assert(kVtableSlotIsHmdPresent * 8 == kVtableOffsetIsHmdPresent);
 
-/** @brief Row 16 (verified): Matrix/vector offsets read by `SRenderCameraData` receiver (`0xfac130`). */
+/** @brief Row 16 (verified): Matrix/vector offsets read by `SRenderCameraData` receiver (`0xfac760`). */
 inline constexpr std::size_t kOffsetCameraVec70 = 0x70;
 inline constexpr std::size_t kOffsetCameraVec90 = 0x90;
 inline constexpr std::size_t kOffsetCameraVecA0 = 0xa0;
@@ -180,7 +180,7 @@ inline constexpr std::size_t kOffsetCameraMatF0 = 0xf0;
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Describes one verified executable signature and its expected RVA on build `27297822`.
+ * @brief Describes one verified executable signature and its expected RVA on build `27382578`.
  *
  * When `rva_matches_entry` is `true`, `pattern` describes the bytes directly at `rva` (so runtime
  * resolution checks `base + rva` first and falls back to a unique `.text` scan). When
@@ -312,6 +312,193 @@ inline constexpr HookSpec kSpecCameraDataReceiver{
     "SRenderCameraData_Receiver",
     kRvaCameraDataReceiver,
     "48 8B C4 48 89 70 10 57 48 81 EC ?? ?? ?? ?? 80 3D",
+    true,
+};
+
+// ---------------------------------------------------------------------------
+// Stereo render gates (#294 live gates step; build 27382578 map rows 18 to 37)
+// ---------------------------------------------------------------------------
+
+/** @brief Row 18: `ZRenderManager::RenderViewports` entry (`rcx` = render manager). */
+inline constexpr std::size_t kRvaRenderViewports = 0xea2c00;
+/** @brief Row 19: stereo camera check inside RenderViewports; its first slot 33 call returns to `0xea32bc`. */
+inline constexpr std::size_t kRvaRvStereoCamCheck = 0xea3283;
+inline constexpr std::size_t kRvaRvSlot33FirstCallRet = 0xea32bc;
+/** @brief Row 20: RenderViewports device-type trap (`slot1() != 2` clears the bind flag). */
+inline constexpr std::size_t kRvaRvDeviceTypeTrap = 0xea4379;
+/** @brief Row 20: RenderViewports scene setup call to `0xefa600`, return address `0xea448e`. */
+inline constexpr std::size_t kRvaRvSceneSetupCallRet = 0xea448e;
+/** @brief Row 21: scene view setup (`RenderTraverseRGN` dest/view-count setup) entry; arg 9 is the bind flag. */
+inline constexpr std::size_t kRvaSceneViewSetup = 0xefa600;
+/** @brief Row 22: per-view constant-buffer builder `0xd78f10` (`rcx` = ZRenderView); called from `0xefaa90`, return `0xefb22f`. */
+inline constexpr std::size_t kRvaViewCbBuild = 0xd78f10;
+inline constexpr std::size_t kRvaViewCbBuildRetInViewMatrices = 0xefb22f;
+/** @brief Row 28: view-matrix function `0xefaa90` (`rcx` = ZRenderView, `rdx` = camera node); RenderViewports calls it
+ *         at `0xea3573` (return `0xea3578`) before the scene view setup, so the view count must be 2 already there. */
+inline constexpr std::size_t kRvaViewMatrices = 0xefaa90;
+inline constexpr std::size_t kRvaRvViewMatricesCallRet = 0xea3578;
+/** @brief Row 29: scene traversal entry `0xefa150`, called only from the scene view setup (at `0xefa7da`, return `0xefa7df`)
+ *         after it wrote the view's dest fields; it reaches `RenderTraverseCamera` `0xefba30` (via `0xefa4a0`). Arg 5 = ZRenderView. */
+inline constexpr std::size_t kRvaSceneTraverse = 0xefa150;
+inline constexpr std::size_t kRvaSceneTraverseCallRet = 0xefa7df;
+/** @brief Row 23: read of the reprojection sub-frame count global (`mov ebx, [rip+disp32]`). */
+inline constexpr std::size_t kRvaSubFrameCountRead = 0xea2e76;
+inline constexpr std::size_t kRvaSubFrameCountGlobal = 0x6833c50;
+/** @brief Row 24: Eye-1 view gate (`mov rcx, [rip+disp32]` loads the render device global). */
+inline constexpr std::size_t kRvaEye1ViewGate = 0xefad3c;
+inline constexpr std::size_t kRvaRenderDeviceGlobal = 0x64c5128;
+inline constexpr std::size_t kRvaVrDeviceGlobal = 0x64c5148;
+inline constexpr std::size_t kRvaRenderManagerSingleton = 0x64ad480;
+/** @brief Row 25: `ZRenderVRDeviceBase` slot 33 (`GetRenderCameraNode(eye)`) and slot 1 (`GetDeviceType`). */
+inline constexpr std::size_t kRvaVrSlot33 = 0xefa030;
+inline constexpr std::size_t kVtableSlotRenderCameraNode = 33;
+inline constexpr std::size_t kVtableOffsetRenderCameraNode = 0x108;
+static_assert(kVtableSlotRenderCameraNode * 8 == kVtableOffsetRenderCameraNode);
+
+/** @brief Row 26: field offsets used by the gate steps. */
+inline constexpr std::size_t kOffsetRenderManagerRenderDevice = 0x17ca8;
+inline constexpr std::size_t kOffsetRenderDeviceStereoGate = 0x4c;
+inline constexpr std::size_t kOffsetVrMultiViewQuad = 0x2ab;
+inline constexpr std::size_t kOffsetVrDeviceType = 0x464;
+inline constexpr std::size_t kOffsetVrStateMachine = 0x468;
+inline constexpr std::size_t kOffsetVrSwapChain = 0x200;
+inline constexpr std::size_t kOffsetVrSwapChainIndex = 0x784;
+inline constexpr std::size_t kOffsetVrCameraNodes = 0x1f0;
+inline constexpr std::size_t kOffsetCameraStereoFlags = 0x2cc;
+inline constexpr std::size_t kOffsetCameraKind = 0x2e;
+inline constexpr std::size_t kOffsetSwapChainTextures = 0x10;
+inline constexpr std::size_t kOffsetSwapChainArrayRtvs = 0x20;
+inline constexpr std::size_t kOffsetSwapChainArraySrvs = 0x40;
+inline constexpr std::size_t kOffsetSwapChainSlice1Srvs = 0x50;
+inline constexpr std::size_t kOffsetViewTexture = 0x28;
+inline constexpr std::size_t kOffsetTextureWidth = 0x38;
+inline constexpr std::size_t kOffsetTextureHeight = 0x3c;
+inline constexpr std::size_t kOffsetTextureArraySize = 0x52;
+/** @brief Row 27: ZRenderView fields: dest RTV, size, view count, and the per-eye matrices. */
+inline constexpr std::size_t kOffsetRenderViewDestRtv = 0x70;
+inline constexpr std::size_t kOffsetRenderViewWidth = 0x88;
+inline constexpr std::size_t kOffsetRenderViewHeight = 0x8c;
+inline constexpr std::size_t kOffsetRenderViewViewCount = 0x90;
+inline constexpr std::size_t kOffsetRenderViewWorldEye0 = 0xdf0;
+inline constexpr std::size_t kOffsetRenderViewWorldEye1 = 0xe30;
+inline constexpr std::size_t kOffsetRenderViewMatE70 = 0xe70;
+inline constexpr std::size_t kOffsetRenderViewMatEb0 = 0xeb0;
+inline constexpr std::size_t kOffsetRenderViewViewEye0 = 0xef0;
+inline constexpr std::size_t kOffsetRenderViewViewEye1 = 0xf30;
+inline constexpr std::size_t kOffsetRenderViewMatF70 = 0xf70;
+inline constexpr std::size_t kOffsetRenderViewMatFb0 = 0xfb0;
+inline constexpr std::size_t kOffsetRenderViewProjEye0 = 0xff0;
+inline constexpr std::size_t kOffsetRenderViewProjEye1 = 0x1030;
+
+inline constexpr HookSpec kSpecRenderViewports{
+    "ZRenderManager::RenderViewports",
+    kRvaRenderViewports,
+    "48 89 54 24 10 48 89 4C 24 08 41 54 41 56 41 57 48 81 EC B0 02 00 00 4C 8B E1 4C 8B F2",
+    true,
+};
+inline constexpr HookSpec kSpecRvStereoCamCheck{
+    "RenderViewports stereo camera check",
+    kRvaRvStereoCamCheck,
+    "49 8D 9C 24 C8 7C 01 00 80 78 4C 00 0F 84 ?? ?? ?? ?? 48 8B 0B",
+    true,
+};
+inline constexpr HookSpec kSpecRvDeviceTypeTrap{
+    "RenderViewports device-type trap",
+    kRvaRvDeviceTypeTrap,
+    "48 8B 86 A8 7C 01 00 80 78 4C 00 74 72 48 8B 9E C8 7C 01 00",
+    true,
+};
+inline constexpr HookSpec kSpecSceneViewSetup{
+    "SceneViewSetup (0xefa600)",
+    kRvaSceneViewSetup,
+    "40 53 55 48 83 EC 58 48 8B D9 49 8B 48 58 4D 8B D1",
+    true,
+};
+inline constexpr HookSpec kSpecViewCbBuild{
+    "ViewConstantBufferBuild (0xd78f10)",
+    kRvaViewCbBuild,
+    "40 53 48 81 EC 20 0D 00 00 44 8B 89 8C 00 00 00 48 8D 54 24 20",
+    true,
+};
+inline constexpr HookSpec kSpecViewMatrices{
+    "ViewMatrices (0xefaa90)",
+    kRvaViewMatrices,
+    "48 8B C4 48 89 58 08 57 48 81 EC C0 02 00 00 C5 FC 10 42 30",
+    true,
+};
+inline constexpr HookSpec kSpecSceneTraverse{
+    "SceneTraverse (0xefa150)",
+    kRvaSceneTraverse,
+    "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 41 56 41 57 48 8B EC 48 83 EC 70 48 8B D9 4D 8B F9",
+    true,
+};
+/** @brief Row 30: frame graph execute `0xe1faa0` (called by RenderViewports at `0xea4547`) and
+ *         `ZRenderVRDeviceBase::RenderMirrorTexture` `0xf0f8b0` (called at `0xea4776`); trace hooks only. */
+inline constexpr std::size_t kRvaFrameGraphExecute = 0xe1faa0;
+inline constexpr std::size_t kRvaRenderMirrorTexture = 0xf0f8b0;
+inline constexpr HookSpec kSpecFrameGraphExecute{
+    "FrameGraphExecute (0xe1faa0)",
+    kRvaFrameGraphExecute,
+    "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B B1 00 04 00 00 48 8B D9",
+    true,
+};
+inline constexpr HookSpec kSpecRenderMirrorTexture{
+    "ZRenderVRDeviceBase::RenderMirrorTexture",
+    kRvaRenderMirrorTexture,
+    "48 8B C4 44 88 48 20 4C 89 40 18 41 55",
+    true,
+};
+/** @brief Row 31: frame graph step `0xe1d180` (RenderViewports sets the graph state to 2 and calls it at `0xea4523`,
+ *         then state 3 and `0xe28e40`, then the execute `0xe1faa0`); trace hook only. */
+inline constexpr std::size_t kRvaFrameGraphStep2 = 0xe1d180;
+inline constexpr HookSpec kSpecFrameGraphStep2{
+    "FrameGraphStep2 (0xe1d180)",
+    kRvaFrameGraphStep2,
+    "48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC 78 4C 8B E1 45",
+    true,
+};
+/** @brief Row 32: render-target layout lookup `0xd2e180` (bound RTV formats at state `+0x20..+0x58`, DSV at
+ *         `+0x60`, view word `+0x10` = DXGI format, 7 bits per slot) and its not-found `int3` at `0xd2e305`. */
+inline constexpr std::size_t kRvaRtLayoutLookup = 0xd2e180;
+inline constexpr std::size_t kRvaRtLayoutAssert = 0xd2e305;
+/** @brief Row 33: camera world transform `0xda2530` (`rcx` = camera node): entry `[[0x5e28808] + (cam +0x20)*64]`,
+ *         rotation quaternion at `+0x8`, position at `+0x18`, `+0x1c`, `+0x20`. */
+inline constexpr std::size_t kRvaCameraWorldTransform = 0xda2530;
+inline constexpr std::size_t kRvaSpatialTablePtr = 0x5e28808;
+inline constexpr std::size_t kOffsetCameraSpatialIndex = 0x20;
+inline constexpr std::size_t kOffsetSpatialQuat = 0x8;
+inline constexpr std::size_t kOffsetSpatialPos = 0x18;
+inline constexpr HookSpec kSpecCameraWorldTransform{
+    "CameraWorldTransform (0xda2530)",
+    kRvaCameraWorldTransform,
+    "4C 8B DC 48 81 EC B8 00 00 00 48 8B 05 ?? ?? ?? ?? 4C 8B D1 4C 63 49 20",
+    true,
+};
+/** @brief Row 34: `ZDummySwapChain` vtable (`.?AVZDummySwapChain@@`, COL `0x3170f28`); slot 10 `0xf13630` copies a
+ *         0x30-byte description to `+0x70` (width `+0x0`, height `+0x4`), slot 9 `0xf12f10` creates from it. */
+inline constexpr std::size_t kRvaDummySwapChainVtable = 0x2e7a9d0;
+inline constexpr std::size_t kRvaSwapChainSetDesc = 0xf13630;
+inline constexpr std::size_t kVtableSlotSwapChainSetDesc = 10;
+/** @brief Row 35: camera node projection matrix (row-vector 4x4, read by `0xefaa90` from `rdx + 0x30`). */
+inline constexpr std::size_t kOffsetCameraProjection = 0x30;
+/** @brief Row 36: ZRenderView byte `+0xab`: when set, `0xefaa90` skips camera `+0x210` (prev-world source). */
+inline constexpr std::size_t kOffsetRenderViewAb = 0xab;
+inline constexpr HookSpec kSpecSubFrameCountRead{
+    "RenderViewports sub-frame count read",
+    kRvaSubFrameCountRead,
+    "8B 1D ?? ?? ?? ?? 4C 8B 84 24 A8 00 00 00 49 8B 8C 24 F8 25 02 00",
+    true,
+};
+inline constexpr HookSpec kSpecEye1ViewGate{
+    "Eye-1 view gate",
+    kRvaEye1ViewGate,
+    "48 8B 0D ?? ?? ?? ?? 80 79 4C 00 0F 84 ?? ?? ?? ?? 48 8B 89 10 07 00 00",
+    true,
+};
+inline constexpr HookSpec kSpecVrSlot33{
+    "ZRenderVRDeviceBase::GetRenderCameraNode (slot 33)",
+    kRvaVrSlot33,
+    "48 63 C2 48 8B 84 C1 F0 01 00 00 C3",
     true,
 };
 

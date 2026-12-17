@@ -1,9 +1,9 @@
 # 007 First Light (Steam appid 3768760, store key steam:3768760)
 #
 # Target binary & runtime (`docs/hooks/3768760-007-first-light.md`, FR #288):
-#   - Executable: `Retail/007FirstLight.exe` v1.4.0.0 (Steam build `27297822`,
-#     size `66,098,568` bytes, SHA-256
-#     `1adc050b41b46e4c8ec7d31d1e48876b03d171853d1b52a77d14bede61a23f25`)
+#   - Executable: `Retail/007FirstLight.exe` v1.4.1.0 (Steam build `27382578`,
+#     size `66,101,640` bytes, SHA-256
+#     `11825f3ef0821c8d527968caf129c7527c3e6f18c13aabd487df387678860e9e`)
 #   - Engine / API: IO Interactive Glacier Engine (project code name KNT), Direct3D 12
 #     under Proton (`vkd3d-proton`)
 #   - Safety (ruling 7, #290): single-player only, no anti-cheat, Denuvo removed
@@ -28,20 +28,20 @@
 #     Xreal One Pro glasses at >= 30 real fps (ruling 66)
 
 name: 007 First Light
-stereo-status: build
+stereo-status: works-now
 route: glacier
-stereo-route: build: glacier dummy vr device stereo3d, full sbs 3840x1080
+stereo-route: works-now: glacier dummy vr device stereo3d, full sbs 3840x1080
 stereo-engine: glacier
 stereo-api: dx12
 stereo-mod: https://github.com/OrfeasZ/ZKntSDK
 stereo-free: yes
 stereo-safe: yes
-stereo-checked: 2026-12-13
+stereo-checked: 2026-12-17
 # Live depth slider (3DS style; 0 is flat) for the per-game control record (M41, ruling 79)
 depth-min: 0
 depth-max: 100
 depth-default: 50
 glacier-exe-dir: Retail
 glacier-ipd-mm: 64.0
-glacier-checked-build: 27297822
+glacier-checked-build: 27382578
 glacier-offline: yes
