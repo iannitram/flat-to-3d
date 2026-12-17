@@ -463,3 +463,6 @@ pub struct InstallReport {
 }
 
 pub use crate::face::rows::GameRow;
+pub use crate::stereo_xray::ComfortVerdict;
+pub use crate::stereo_xray::TileZone;
+pub use crate::stereo_xray::XrayReport;

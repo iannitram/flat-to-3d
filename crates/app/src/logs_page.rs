@@ -1,19 +1,4 @@
-//! Pure Elm state, error-line filtering, and clipboard action logic for the **Logs** tab.
-//!
-//! # Architectural Role
-//!
-//! Gives Desktop Mode users a live-updating diagnostic view of merged engine activity (up to 500
-//! newest-first lines gathered by `engine.rs` from `~/.local/state/flat3d/` and active run records
-//! in `$XDG_RUNTIME_DIR/flat3d/runs/`), with a two-mode filter (`All` vs `Errors`) and a one-click
-//! `Copy` button that copies *only* the currently visible filtered lines for bug reports.
-//!
-//! # Purity & Gate Invariant
-//!
-//! This file performs zero filesystem work and never invokes the engine's log loader directly
-//! (`crates/app/tests/logs_page.rs` enforces both `step_app_io` and absence of direct loader calls
-//! on this file's source text). Instead, [`update`] emits [`Action::Load`] or [`Action::Copy`],
-//! and uses the pure predicate [`flat3d_inject::face::logs::is_error_line`] so both faces classify
-//! error lines identically.
+//! Pure Elm state, search/error filtering, clipboard copy, and diagnostics export for **Logs**.
 
 use flat3d_inject::face::logs::is_error_line;
 
@@ -23,8 +8,7 @@ pub enum Filter {
     /// Show every collected log line (newest first).
     #[default]
     All,
-    /// Show only lines matching [`is_error_line`] (case-insensitive `"error"`, `"failed"`,
-    /// `"could not"`, `"refused"`, `"not found"`, or `"exec:"`).
+    /// Show only lines matching [`is_error_line`].
     Errors,
 }
 
@@ -35,10 +19,14 @@ pub struct LogsState {
     pub lines: Vec<String>,
     /// Active line filter (`Filter::All` by default); applied non-destructively by [`visible`].
     pub filter: Filter,
+    /// Optional case-insensitive substring search filter.
+    pub search: String,
     /// `true` while an explicit `Refresh` load request is in flight, preventing stacked loads.
     pub loading: bool,
-    /// Error banner shown if loading failed; preserves previously loaded `lines`.
+    /// Error banner shown if loading or export failed; preserves previously loaded `lines`.
     pub error: Option<String>,
+    /// Confirmation banner after exporting a diagnostics bundle.
+    pub export_note: Option<String>,
 }
 
 /// Messages handled by [`update`] on the **Logs** tab.
@@ -52,8 +40,14 @@ pub enum Msg {
     Failed(String),
     /// User switched between `All` and `Errors` in the filter pick-list.
     SetFilter(Filter),
+    /// User updated the search query text input.
+    SetSearch(String),
     /// User clicked `Copy` to place the currently visible lines onto the clipboard.
     CopyPressed,
+    /// User clicked `Export Diagnostics` to save a diagnostics bundle.
+    ExportPressed,
+    /// Completion callback from exporting a diagnostics bundle.
+    ExportDone(Result<String, String>),
 }
 
 /// Side effect requested by [`update`].
@@ -63,19 +57,11 @@ pub enum Action {
     Load,
     /// Write the newline-joined visible log text to the desktop clipboard.
     Copy(String),
+    /// Ask root `App` to assemble and write the full diagnostics bundle.
+    ExportBundle,
 }
 
 /// Pure state transition for the **Logs** tab.
-///
-/// # Edge Cases & Invariants
-///
-/// - **Debounced manual refresh**: `Msg::Refresh` is a no-op (`None`) while `state.loading` is
-///   already `true`.
-/// - **Non-destructive filtering**: `Msg::SetFilter` updates `state.filter` without reloading from
-///   disk because `state.lines` always holds the full unfiltered tail.
-/// - **Empty copy suppression**: `Msg::CopyPressed` returns `None` when [`visible`] is empty
-///   (for instance, when `Filter::Errors` is active and there are zero error lines) so clicking
-///   `Copy` on an empty view never overwrites the user's clipboard with an empty string.
 pub fn update(state: &mut LogsState, msg: Msg) -> Option<Action> {
     match msg {
         Msg::Refresh if state.loading => None,
@@ -98,19 +84,44 @@ pub fn update(state: &mut LogsState, msg: Msg) -> Option<Action> {
             state.filter = filter;
             None
         }
+        Msg::SetSearch(query) => {
+            state.search = query;
+            None
+        }
         Msg::CopyPressed => {
             let lines = visible(state);
-            (!lines.is_empty()).then(|| Action::Copy(lines.join("\n")))
+            (!lines.is_empty()).then(|| {
+                Action::Copy(lines.join(
+                    "
+",
+                ))
+            })
+        }
+        Msg::ExportPressed => {
+            state.export_note = None;
+            state.error = None;
+            Some(Action::ExportBundle)
+        }
+        Msg::ExportDone(Ok(note)) => {
+            state.export_note = Some(note);
+            state.error = None;
+            None
+        }
+        Msg::ExportDone(Err(error)) => {
+            state.error = Some(error);
+            None
         }
     }
 }
 
-/// Returns borrowed slices of `state.lines` matching `state.filter`, preserving newest-first order.
+/// Returns borrowed slices of `state.lines` matching `state.filter` and `state.search`.
 pub fn visible(state: &LogsState) -> Vec<&str> {
+    let query = state.search.trim().to_lowercase();
     state
         .lines
         .iter()
         .filter(|line| state.filter == Filter::All || is_error_line(line))
+        .filter(|line| query.is_empty() || line.to_lowercase().contains(&query))
         .map(String::as_str)
         .collect()
 }

@@ -2,82 +2,94 @@
 //!
 //! # Architectural Role & Elm-Style Purity
 //!
-//! `flat3d-app` is the SteamOS Desktop Mode (KDE Plasma) companion face for Flat to 3D (`#438`,
-//! `SPEC.md` M24, M40). Every domain rule and user-facing sentence—Steam VDF catalog discovery,
-//! `.recipe` parsing, DRM glasses detection, per-game switch storage, undo journaling, `doctor`
-//! diagnostics, and status/notice wording—lives inside `crates/engine` (`flat3d_inject`). This
-//! crate owns only UI state transitions and widget layout:
+//! `flat3d-app` is the SteamOS Desktop Mode (KDE Plasma) companion face for Flat to 3D (`SPEC.md`
+//! M24, M40, M41). Every domain rule and user-facing sentence lives inside `crates/engine`
+//! (`flat3d_inject`). This crate owns only pure UI state transitions and `iced` widget layout:
 //!
-//! - **Persistent Glasses Banner** ([`view_glasses`]): Displayed across the top of the window above
-//!   all tabs, showing the engine-formatted connection state (`Not connected`,
-//!   `Connected (normal mode)`, or `Connected (3D mode)`) plus an M40 restart reminder whenever the
-//!   glasses change mode or disconnect while a wrapped game session is actively running.
-//! - **[`Tab::Setup`]** ([`setup_page`], [`view_setup`]): Runs in-process `doctor` probes and
-//!   renders per-check readiness markers and actionable remediation hints.
-//! - **[`Tab::Games`]** ([`games_page`], [`view_games`]): Displays installed games sorted by
-//!   stereo status (`works-now` first), lets the user filter by status, toggle per-game 3D
-//!   switches, move each 3D-ready game's depth slider and flip its live 3D and SBS switches
-//!   (`SPEC.md` M41), inspect each title's 3D-or-flat launch outcome, and invoke `Undo` to restore
-//!   untouched game folders and Proton prefixes.
-//! - **[`Tab::Logs`]** ([`logs_page`], [`view_logs`]): Tails recent `flat3d-run` launch-wrapper
-//!   and session lines with an errors-only toggle and clipboard copy.
-//!
-//! # Strict I/O Boundary (`step_app_io` & `tests/app_wiring.rs`)
-//!
-//! All state transitions in [`update`] and the `*_page` modules are **100% pure and synchronous**:
-//! [`update`] mutates [`App`] in place and returns declarative [`Effect`] values. Only
-//! [`crate::engine`] is permitted to perform filesystem or worker-thread calls into
-//! `flat3d_inject`, with zero external CLI subprocesses spawned anywhere in `crates/app`.
+//! - **Persistent Glasses Header & Tray Status**: Live glasses state (`Not connected`,
+//!   `Connected (normal mode)`, `Connected (3D mode)`), optional M40 mid-game restart reminder,
+//!   and an in-app tray status badge (no background daemon).
+//! - **[`Tab::Setup`]**: Guided Quick Start onboarding checklist plus in-process `doctor` probes.
+//! - **[`Tab::Glasses`]**: Connected display profile diagnostics, interactive SBS stereo
+//!   calibration preview, and Xreal One Pro host controls (`#512`).
+//! - **[`Tab::Games`]**: SteamOS-styled game cards with store badges, status pills, per-game 3D
+//!   switches, M41 live depth/3D/SBS controls, stereo presets, and `Undo`.
+//! - **[`Tab::Logs`]**: Live-polled `run.log` viewer with search, errors-only filter, clipboard
+//!   copy, and diagnostics bundle export.
+//! - **Ergonomics**: Keyboard + Linux gamepad navigation ([`gamepad`]) and an SBS-friendly 2D
+//!   view mode (`sbs_view`) that mirrors the UI into left/right halves when wearing the glasses in
+//!   3D mode.
 
 pub mod engine;
+pub mod gamepad;
 pub mod games_page;
+pub mod glasses_page;
 pub mod logs_page;
 pub mod setup_page;
+pub mod theme;
 pub mod view_games;
+pub mod view_glasses_page;
 pub mod view_logs;
 pub mod view_setup;
+pub mod view_xray;
+pub mod xray_page;
 
 use flat3d_inject::api::GlassesState;
-use flat3d_inject::face::desktop;
+use flat3d_inject::face::desktop::{self, DesktopNotification, TrayStatus};
+use flat3d_inject::face::xray;
 use flat3d_inject::glasses::GlassesReport;
-use iced::widget::{button, column, row, text};
-use iced::Element;
+use flat3d_inject::presets::{PresetStore, StereoPreset};
+use flat3d_inject::xreal_host::{probe_host_state, XrealHostCommand};
+use iced::widget::{button, column, container, row, scrollable, text, toggler, Space};
+use iced::{Alignment, Element, Length};
+
+const SIDEBAR_WIDTH: f32 = 228.0;
 
 /// Top-level navigation tab in the Desktop Mode window.
-///
-/// Defaults to [`Tab::Setup`] so first-time users immediately see display readiness instructions
-/// and the `Run doctor` button when opening the AppImage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// Readiness checks and in-process `doctor` diagnostic runner.
+    /// Guided onboarding and in-process `doctor` diagnostic runner.
     #[default]
     Setup,
-    /// Installed game catalog, status filter, per-game 3D switches, and one-click `Undo`.
+    /// Connected display profile, SBS stereo calibration, and Xreal One Pro host controls.
+    Glasses,
+    /// Installed game catalog, status filter, per-game 3D switches, M41 controls, and presets.
     Games,
-    /// Live-polled `run.log` viewer with error filtering and clipboard export.
+    /// Live-polled `run.log` viewer with search, error filter, copy, and diagnostics export.
     Logs,
 }
 
 impl Tab {
-    /// Ordered navigation bar entries rendered across the top of the window.
-    pub const ALL: [Tab; 3] = [Tab::Setup, Tab::Games, Tab::Logs];
+    /// Ordered navigation bar entries rendered in the left sidebar.
+    pub const ALL: [Tab; 4] = [Tab::Setup, Tab::Glasses, Tab::Games, Tab::Logs];
 
-    /// Engine-supplied button label for the navigation bar.
+    /// Engine-supplied button label for the navigation sidebar.
     pub fn title(self) -> &'static str {
         match self {
             Tab::Setup => desktop::TAB_SETUP,
+            Tab::Glasses => desktop::TAB_GLASSES,
             Tab::Games => desktop::TAB_GAMES,
             Tab::Logs => desktop::TAB_LOGS,
         }
     }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+
+    fn prev(self) -> Self {
+        let idx = self.index();
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    fn next(self) -> Self {
+        let idx = self.index();
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
 }
 
 /// Complete, cloneable root model of the Desktop Mode application.
-///
-/// Keeping every field plain value data makes unit and integration tests deterministic: tests
-/// construct `App::default()`, feed [`Message`] sequences into [`update`], and assert both the
-/// mutated state and the returned `Vec<Effect>` without opening a display server.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct App {
     /// Currently visible top-level tab.
     pub active: Tab,
@@ -85,15 +97,24 @@ pub struct App {
     pub now: u64,
     /// Monotonic count of 1 Hz [`Message::Tick`] events processed since launch.
     pub ticks: u64,
-    /// Latest detected stereoscopic glasses connection/mode state (`None` prior to first probe).
+    /// Latest detected stereoscopic glasses connection/mode state.
     pub glasses: Option<GlassesState>,
-    /// Detailed connector/mode description or probe error from [`flat3d_inject::glasses`].
+    /// Detailed connector/mode description or probe error.
     pub glasses_detail: String,
     /// `true` when `<state_dir>/runs/` records at least one live wrapped game process.
     pub game_running: bool,
-    /// Active `SPEC.md` M40 reminder shown when `glasses` changed mode while `game_running` was
-    /// `true`, cleared once no game is running or when dismissed by the user.
+    /// Active `SPEC.md` M40 reminder shown when `glasses` changed mode while `game_running`.
     pub glasses_notice: Option<String>,
+    /// When `true`, renders the UI mirrored side-by-side for reading in 3840x1080 3D mode.
+    pub sbs_view: bool,
+    /// When `true`, emits best-effort desktop alerts on glasses state transitions.
+    pub notifications_enabled: bool,
+    /// Keyboard and gamepad navigation focus state.
+    pub focus: gamepad::FocusState,
+    /// Sub-state for [`Tab::Glasses`].
+    pub glasses_page: glasses_page::GlassesPageState,
+    /// Sub-state for the Stereo Comfort X-Ray card on [`Tab::Glasses`].
+    pub xray: xray_page::XrayState,
     /// Sub-state for [`Tab::Games`].
     pub games: games_page::GamesState,
     /// Sub-state for [`Tab::Setup`].
@@ -102,18 +123,44 @@ pub struct App {
     pub logs: logs_page::LogsState,
 }
 
-impl App {
-    /// Formats the persistent top-of-window glasses status banner via
-    /// [`flat3d_inject::face::desktop::format_glasses_banner`].
-    pub fn glasses_banner(&self) -> String {
-        desktop::format_glasses_banner(self.glasses, &self.glasses_detail)
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            active: Tab::default(),
+            now: 0,
+            ticks: 0,
+            glasses: None,
+            glasses_detail: String::new(),
+            game_running: false,
+            glasses_notice: None,
+            sbs_view: false,
+            notifications_enabled: true,
+            focus: gamepad::FocusState::default(),
+            glasses_page: glasses_page::GlassesPageState::default(),
+            xray: xray_page::XrayState::default(),
+            games: games_page::GamesState::default(),
+            setup: setup_page::SetupState::default(),
+            logs: logs_page::LogsState::default(),
+        }
     }
 }
 
-/// Top-level Elm event union dispatched by widgets, timer subscriptions, and completed effects.
+impl App {
+    /// Formats the persistent top-of-window glasses status banner.
+    pub fn glasses_banner(&self) -> String {
+        desktop::format_glasses_banner(self.glasses, &self.glasses_detail)
+    }
+
+    /// Computes the engine-owned in-app tray/menu-bar status summary.
+    pub fn tray_status(&self) -> TrayStatus {
+        desktop::tray_status(self.glasses, self.game_running)
+    }
+}
+
+/// Top-level Elm event union dispatched by widgets, timer/input subscriptions, and workers.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// User clicked one of the top-level navigation tabs.
+    /// User clicked or navigated to a top-level tab.
     Select(Tab),
     /// Periodic 1 Hz heartbeat carrying the current Unix timestamp in seconds.
     Tick(u64),
@@ -121,108 +168,128 @@ pub enum Message {
     GlassesLoaded(Result<(GlassesReport, bool), String>),
     /// User clicked `Dismiss` on the mid-game glasses mode-change reminder banner.
     DismissGlassesNotice,
+    /// User toggled SBS-friendly 2D view mode.
+    ToggleSbsView(bool),
+    /// User toggled desktop transition notifications.
+    ToggleNotifications(bool),
+    /// Keyboard or gamepad navigation action.
+    Nav(gamepad::NavAction),
+    /// Event scoped to the Glasses tab ([`glasses_page::GlassesMessage`]).
+    Glasses(glasses_page::GlassesMessage),
+    /// Event scoped to the Stereo Comfort X-Ray card ([`xray_page::XrayMsg`]).
+    Xray(xray_page::XrayMsg),
     /// Event scoped to the Games tab ([`games_page::Msg`]).
     Games(games_page::Msg),
     /// Event scoped to the Setup tab ([`setup_page::Msg`]).
     Setup(setup_page::Msg),
     /// Event scoped to the Logs tab ([`logs_page::Msg`]).
     Logs(logs_page::Msg),
-    /// Completion callback from [`Effect::SetSwitch`] (`Ok(())` triggers a row reload so
-    /// `plays_3d` and `flat_reason` reflect the persisted switch).
+    /// Completion callback from [`Effect::SetSwitch`].
     SwitchSaved(Result<(), String>),
-    /// Completion callback from [`Effect::SetLiveControl`] (`Ok(())` triggers a row reload so
-    /// `depth`, `stereo_3d`, `sbs`, and `control_seq` stay engine-computed, `SPEC.md` M41).
+    /// Completion callback from [`Effect::SetLiveControl`].
     LiveControlSaved(Result<(), String>),
+    /// Completion callback from [`Effect::SavePresets`].
+    PresetsSaved(Result<(), String>),
+    /// Completion callback from loading persisted Xreal host preferences.
+    HostPrefsLoaded(Result<flat3d_inject::xreal_host::XrealHostPrefs, String>),
+    /// Completion callback from best-effort desktop notifications or host commands.
+    Noop,
 }
 
 /// Declarative side-effect description returned by [`update`] and executed by `main.rs` via
 /// [`crate::engine`].
-///
-/// Modeling side effects as `Eq`-comparable values allows integration tests (`tests/app_wiring.rs`)
-/// to verify exact engine calls and reload triggers without opening a display server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     /// Probe live DRM glasses state and active run-record liveness via `flat3d_inject`.
     LoadGlasses,
     /// Fetch sorted, filtered [`flat3d_inject::face::rows::GameRow`] entries for `filter`.
     LoadRows {
-        /// Status filter key (`"all"` or a tier from `flat3d_inject::status::STATUSES`).
+        /// Status filter key.
         filter: String,
     },
+    /// Load persisted per-game stereo presets from `~/.config/flat3d/presets.json`.
+    LoadPresets,
+    /// Persist per-game stereo presets atomically.
+    SavePresets(PresetStore),
     /// Persist a per-game 3D switch change in `~/.config/flat3d/settings`.
     SetSwitch {
         /// Target Steam application ID.
         appid: u32,
-        /// Desired switch value (`true` enables 3D, `false` records `game-off`).
+        /// Desired switch value.
         on: bool,
     },
-    /// Write a per-game live 3D control change (depth, in-game 3D switch, and/or SBS switch) into
-    /// that game's control record (`SPEC.md` M41, ruling 79).
+    /// Write a per-game live 3D control change (`SPEC.md` M41, ruling 79).
     SetLiveControl {
         /// Target Steam application ID.
         appid: u32,
-        /// New depth slider value (`None` leaves the current depth unchanged).
+        /// New depth slider value.
         depth: Option<u32>,
-        /// New in-game 3D switch state (`None` leaves it unchanged).
+        /// New in-game 3D switch state.
         stereo_3d: Option<bool>,
-        /// New SBS switch state (`None` leaves it unchanged).
+        /// New SBS switch state.
         sbs: Option<bool>,
     },
     /// Reverse all journaled route changes for a Steam application ID.
     Undo(u32),
     /// Run an in-process Setup diagnostic suite (`doctor`).
     RunSetup(setup_page::SetupKind),
+    /// Load persisted Xreal One Pro host preferences (`keep_awake`, `brightness`).
+    LoadHostPrefs,
+    /// Apply and persist an Xreal One Pro host-control command (`#512`).
+    ApplyHostCommand(XrealHostCommand),
     /// Read recent log lines from `~/.local/state/flat3d/run.log` and active run records.
     LoadLogs,
     /// Write `String` to the desktop system clipboard on the UI thread.
     Copy(String),
+    /// Atomically export a diagnostics bundle to `<state_dir>/flat3d-diagnostics.txt`.
+    ExportDiagnostics(String),
+    /// Send a best-effort desktop notification via `flat3d_inject`.
+    Notify(DesktopNotification),
+    /// Analyze the latest Steam Full-SBS screenshot for stereo comfort and safe max depth.
+    AnalyzeScreenshot {
+        /// Optional Steam application ID to scope screenshot discovery.
+        appid: Option<u32>,
+        /// Far-plane divergence comfort ceiling in degrees.
+        ceiling_deg: f32,
+        /// Optional `(current, min, max)` M41 depth tuple for Auto-Depth recommendation.
+        current_depth: Option<(u32, u32, u32)>,
+    },
+    /// Probe connected Xreal One Pro glasses for installed firmware and check the latest online.
+    CheckFirmware,
+    /// Open an external `https://` URL in the user's default browser.
+    OpenUrl(String),
+}
+
+fn select_tab_effects(app: &mut App, tab: Tab) -> Vec<Effect> {
+    app.active = tab;
+    app.focus.reset();
+    match tab {
+        Tab::Games => vec![
+            Effect::LoadGlasses,
+            Effect::LoadRows {
+                filter: app.games.filter.clone(),
+            },
+            Effect::LoadPresets,
+        ],
+        Tab::Logs => vec![Effect::LoadGlasses, Effect::LoadLogs],
+        Tab::Glasses => {
+            app.glasses_page.firmware_loading = true;
+            vec![Effect::LoadGlasses, Effect::CheckFirmware]
+        }
+        Tab::Setup => vec![Effect::LoadGlasses],
+    }
 }
 
 /// Pure root reducer: applies one [`Message`] to [`App`] and returns any follow-up [`Effect`]s.
-///
-/// # Transition Rules
-///
-/// - Switching tabs via [`Message::Select`] refreshes [`Effect::LoadGlasses`] and immediately loads
-///   the target page's data ([`Effect::LoadRows`] on [`Tab::Games`], [`Effect::LoadLogs`] on
-///   [`Tab::Logs`]), while preserving any prior [`flat3d_inject::api::DoctorReport`] on
-///   [`Tab::Setup`].
-/// - The 1 Hz [`Message::Tick`] updates `now`/`ticks`, polls [`Effect::LoadGlasses`] so the
-///   persistent glasses banner updates within ~1 second of an OSD mode switch (`SPEC.md` M35), and
-///   also refreshes logs when [`Tab::Logs`] is active.
-/// - [`Message::GlassesLoaded`] updates `glasses`, `glasses_detail`, and `game_running`:
-///   - When `game_running` is `true` and `glasses` transitioned from a previous state to a
-///     different [`GlassesState`], sets `glasses_notice` to the engine's `SPEC.md` M40 restart
-///     reminder.
-///   - When `game_running` becomes `false` (or [`Message::DismissGlassesNotice`] arrives), clears
-///     `glasses_notice`.
-///   - When [`Tab::Games`] is active and `GlassesState` changed, automatically queues
-///     [`Effect::LoadRows`] so each row's `plays_3d` and `flat_reason` reflect the new display
-///     mode immediately.
-/// - When [`Message::SwitchSaved`] succeeds, rows are reloaded so engine-computed `plays_3d` and
-///   `flat_reason` fields stay authoritative over optimistic UI toggles.
-/// - When [`Message::LiveControlSaved`] succeeds, rows are reloaded the same way so the game's
-///   `depth`, `stereo_3d`, `sbs`, and `control_seq` (clamped and counter-bumped by
-///   [`flat3d_inject::live_control`]) stay engine-computed (`SPEC.md` M41).
 pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
     use Effect as E;
     match message {
-        Message::Select(tab) => {
-            app.active = tab;
-            match tab {
-                Tab::Games => vec![
-                    E::LoadGlasses,
-                    E::LoadRows {
-                        filter: app.games.filter.clone(),
-                    },
-                ],
-                Tab::Logs => vec![E::LoadGlasses, E::LoadLogs],
-                Tab::Setup => vec![E::LoadGlasses],
-            }
-        }
+        Message::Select(tab) => select_tab_effects(app, tab),
         Message::Tick(now) => {
             app.now = now;
             app.ticks += 1;
-            if app.active == Tab::Logs {
+            if app.active == Tab::Logs && !app.logs.loading {
+                app.logs.loading = true;
                 vec![E::LoadGlasses, E::LoadLogs]
             } else {
                 vec![E::LoadGlasses]
@@ -232,23 +299,41 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             let previous = app.glasses;
             let changed = previous != Some(report.state);
             app.glasses = Some(report.state);
-            app.glasses_detail = report.detail;
+            app.glasses_detail = report.detail.clone();
             app.game_running = running;
+
+            let probed_host = probe_host_state(report.state, Some(&report.detail));
+            app.glasses_page.host.available = probed_host.available;
+            app.glasses_page.host.display_mode = probed_host.display_mode;
+            if changed || app.glasses_page.host.detail.is_empty() {
+                app.glasses_page.host.detail = probed_host.detail;
+            }
+
             if !running {
                 app.glasses_notice = None;
             } else if previous.is_some_and(|prev| prev != report.state) {
                 app.glasses_notice =
                     Some(desktop::mid_game_mode_change_notice(report.state).to_string());
             }
+
+            let mut effects = Vec::new();
             if changed && app.active == Tab::Games {
-                vec![E::LoadRows {
+                effects.push(E::LoadRows {
                     filter: app.games.filter.clone(),
-                }]
-            } else {
-                vec![]
+                });
             }
+            if app.notifications_enabled {
+                if let Some(notif) =
+                    desktop::transition_notification(previous, report.state, running)
+                {
+                    effects.push(E::Notify(notif));
+                }
+            }
+            effects
         }
         Message::GlassesLoaded(Err(error)) => {
+            app.glasses = None;
+            app.glasses_page.host.available = false;
             app.glasses_detail = desktop::format_glasses_error(&error);
             vec![]
         }
@@ -256,25 +341,204 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             app.glasses_notice = None;
             vec![]
         }
-        Message::Games(message) => games_page::update(&mut app.games, message)
-            .map(|a| match a {
-                games_page::Action::LoadRows { filter } => E::LoadRows { filter },
-                games_page::Action::SetSwitch { appid, on } => E::SetSwitch { appid, on },
-                games_page::Action::SetLiveControl {
-                    appid,
-                    depth,
-                    stereo_3d,
-                    sbs,
-                } => E::SetLiveControl {
-                    appid,
-                    depth,
-                    stereo_3d,
-                    sbs,
-                },
-                games_page::Action::Undo(id) => E::Undo(id),
-            })
+        Message::ToggleSbsView(on) => {
+            app.sbs_view = on;
+            vec![]
+        }
+        Message::ToggleNotifications(on) => {
+            app.notifications_enabled = on;
+            vec![]
+        }
+        Message::Nav(action) => match action {
+            gamepad::NavAction::PrevTab => select_tab_effects(app, app.active.prev()),
+            gamepad::NavAction::NextTab => select_tab_effects(app, app.active.next()),
+            gamepad::NavAction::ToggleSbs => {
+                app.sbs_view = !app.sbs_view;
+                vec![]
+            }
+            gamepad::NavAction::Up => {
+                if app.active == Tab::Games {
+                    app.focus.move_prev(app.games.rows.len());
+                }
+                vec![]
+            }
+            gamepad::NavAction::Down => {
+                if app.active == Tab::Games {
+                    app.focus.move_next(app.games.rows.len());
+                }
+                vec![]
+            }
+            gamepad::NavAction::Back => {
+                if app.glasses_notice.is_some() {
+                    app.glasses_notice = None;
+                } else {
+                    app.focus.reset();
+                }
+                vec![]
+            }
+            gamepad::NavAction::Confirm => match app.active {
+                Tab::Setup => update(
+                    app,
+                    Message::Setup(setup_page::Msg::RunPressed(setup_page::SetupKind::Doctor)),
+                ),
+                Tab::Games => {
+                    app.focus.clamp(app.games.rows.len());
+                    if let Some(row) = app.games.rows.get(app.focus.item_index) {
+                        let appid = row.appid;
+                        let on = !row.switch_on;
+                        update(app, Message::Games(games_page::Msg::Switch { appid, on }))
+                    } else {
+                        vec![]
+                    }
+                }
+                Tab::Logs => update(app, Message::Logs(logs_page::Msg::Refresh)),
+                Tab::Glasses => vec![E::LoadGlasses],
+            },
+            gamepad::NavAction::Left => match app.active {
+                Tab::Games => {
+                    app.focus.clamp(app.games.rows.len());
+                    if let Some(row) = app.games.rows.get(app.focus.item_index) {
+                        if desktop::shows_live_controls(row) {
+                            let appid = row.appid;
+                            let depth = row.depth.saturating_sub(5).max(row.depth_min);
+                            return update(
+                                app,
+                                Message::Games(games_page::Msg::Depth { appid, depth }),
+                            );
+                        }
+                    }
+                    vec![]
+                }
+                Tab::Glasses => update(
+                    app,
+                    Message::Glasses(glasses_page::GlassesMessage::SetTestDepth(
+                        app.glasses_page.test_depth - 0.05_f32,
+                    )),
+                ),
+                _ => vec![],
+            },
+            gamepad::NavAction::Right => match app.active {
+                Tab::Games => {
+                    app.focus.clamp(app.games.rows.len());
+                    if let Some(row) = app.games.rows.get(app.focus.item_index) {
+                        if desktop::shows_live_controls(row) {
+                            let appid = row.appid;
+                            let depth = row.depth.saturating_add(5).min(row.depth_max);
+                            return update(
+                                app,
+                                Message::Games(games_page::Msg::Depth { appid, depth }),
+                            );
+                        }
+                    }
+                    vec![]
+                }
+                Tab::Glasses => update(
+                    app,
+                    Message::Glasses(glasses_page::GlassesMessage::SetTestDepth(
+                        app.glasses_page.test_depth + 0.05_f32,
+                    )),
+                ),
+                _ => vec![],
+            },
+        },
+        Message::Glasses(message) => glasses_page::update(&mut app.glasses_page, message)
             .into_iter()
+            .map(|e| match e {
+                glasses_page::GlassesEffect::ApplyHostCommand(cmd) => E::ApplyHostCommand(cmd),
+                glasses_page::GlassesEffect::CheckFirmware => E::CheckFirmware,
+                glasses_page::GlassesEffect::OpenUrl(url) => E::OpenUrl(url),
+            })
             .collect(),
+        Message::Xray(message) => match xray_page::update(&mut app.xray, message) {
+            Some(xray_page::XrayAction::AnalyzeLatest { appid, ceiling_deg }) => {
+                let current_depth = appid.and_then(|id| {
+                    app.games
+                        .rows
+                        .iter()
+                        .find(|r| r.appid == id)
+                        .map(|r| (r.depth, r.depth_min, r.depth_max))
+                });
+                vec![E::AnalyzeScreenshot {
+                    appid,
+                    ceiling_deg,
+                    current_depth,
+                }]
+            }
+            Some(xray_page::XrayAction::ApplyDepth { appid, depth }) => {
+                if let Some(row) = app.games.rows.iter_mut().find(|r| r.appid == appid) {
+                    row.depth = depth;
+                }
+                vec![E::SetLiveControl {
+                    appid,
+                    depth: Some(depth),
+                    stereo_3d: None,
+                    sbs: None,
+                }]
+            }
+            Some(xray_page::XrayAction::SaveSafePreset { appid, depth }) => {
+                let (ratio, stereo_3d, sbs) = if let Some(row) =
+                    app.games.rows.iter().find(|r| r.appid == appid)
+                {
+                    let span = row.depth_max.saturating_sub(row.depth_min);
+                    let r = if span == 0 {
+                        0.0
+                    } else {
+                        (depth.saturating_sub(row.depth_min) as f32 / span as f32).clamp(0.0, 1.0)
+                    };
+                    (r, row.stereo_3d, row.sbs)
+                } else {
+                    ((depth as f32 / 100.0).clamp(0.0, 1.0), true, true)
+                };
+                let preset = StereoPreset {
+                    name: xray::PRESET_NAME_AUTO.into(),
+                    depth: ratio,
+                    stereo_3d,
+                    sbs,
+                };
+                let key = desktop::steam_preset_key(appid);
+                app.games.presets.upsert(&key, preset);
+                vec![E::SavePresets(app.games.presets.clone())]
+            }
+            None => vec![],
+        },
+        Message::Games(message) => {
+            let needs_clamp = matches!(
+                message,
+                games_page::Msg::Rows(Ok(_)) | games_page::Msg::Filter(_)
+            );
+            let out = match games_page::update(&mut app.games, message) {
+                Some(games_page::Action::LoadRows { filter }) => vec![E::LoadRows { filter }],
+                Some(games_page::Action::SetSwitch { appid, on }) => {
+                    vec![E::SetSwitch { appid, on }]
+                }
+                Some(games_page::Action::SetLiveControl {
+                    appid,
+                    depth,
+                    stereo_3d,
+                    sbs,
+                }) => vec![E::SetLiveControl {
+                    appid,
+                    depth,
+                    stereo_3d,
+                    sbs,
+                }],
+                Some(games_page::Action::Undo(id)) => vec![E::Undo(id)],
+                Some(games_page::Action::SavePresets(store)) => vec![E::SavePresets(store)],
+                Some(games_page::Action::AnalyzeGame(appid)) => {
+                    let mut effects = select_tab_effects(app, Tab::Glasses);
+                    effects.extend(update(
+                        app,
+                        Message::Xray(xray_page::XrayMsg::AnalyzePressed(Some(appid))),
+                    ));
+                    effects
+                }
+                None => vec![],
+            };
+            if needs_clamp {
+                app.focus.clamp(app.games.rows.len());
+            }
+            out
+        }
         Message::Setup(message) => setup_page::update(&mut app.setup, message)
             .map(|a| match a {
                 setup_page::Action::RunSetup(kind) => E::RunSetup(kind),
@@ -285,39 +549,250 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             .map(|a| match a {
                 logs_page::Action::Load => E::LoadLogs,
                 logs_page::Action::Copy(text) => E::Copy(text),
+                logs_page::Action::ExportBundle => {
+                    let doctor_lines: Vec<String> = setup_page::steps(app.setup.report.as_ref())
+                        .into_iter()
+                        .map(|s| desktop::format_step_line(s.done, &s.title, &s.hint))
+                        .collect();
+                    let mut bundle = desktop::format_diagnostics_bundle(
+                        app.glasses,
+                        &app.glasses_detail,
+                        &doctor_lines,
+                        &app.logs.lines,
+                    );
+                    if let Some(report) = &app.xray.report {
+                        bundle.push('\n');
+                        bundle.push_str(&xray::format_diagnostics_section(report));
+                    }
+                    E::ExportDiagnostics(bundle)
+                }
             })
             .into_iter()
             .collect(),
-        Message::SwitchSaved(Ok(())) => vec![E::LoadRows {
+        Message::SwitchSaved(Ok(())) | Message::LiveControlSaved(Ok(())) => vec![E::LoadRows {
             filter: app.games.filter.clone(),
         }],
-        Message::SwitchSaved(Err(error)) => {
+        Message::SwitchSaved(Err(error))
+        | Message::LiveControlSaved(Err(error))
+        | Message::PresetsSaved(Err(error)) => {
             app.games.error = Some(error);
             vec![]
         }
-        Message::LiveControlSaved(Ok(())) => vec![E::LoadRows {
-            filter: app.games.filter.clone(),
-        }],
-        Message::LiveControlSaved(Err(error)) => {
-            app.games.error = Some(error);
+        Message::HostPrefsLoaded(Ok(prefs)) => {
+            app.glasses_page.host.keep_awake = prefs.keep_awake;
+            app.glasses_page.host.brightness = prefs.brightness;
             vec![]
         }
+        Message::HostPrefsLoaded(Err(_)) | Message::PresetsSaved(Ok(())) | Message::Noop => vec![],
     }
 }
 
 /// Pure `iced` widget builder for the persistent top-of-window glasses banner and optional
 /// `SPEC.md` M40 mid-game restart reminder.
 pub fn view_glasses(app: &App) -> Element<'_, Message> {
-    let mut banner = column![text(app.glasses_banner())].spacing(6);
+    let badge_color = match app.glasses {
+        Some(GlassesState::ThreeD) => theme::STATUS_READY,
+        Some(GlassesState::Normal) => theme::ACCENT_BLUE,
+        Some(GlassesState::NotConnected) | None => theme::TEXT_MUTED,
+    };
+    let tray = app.tray_status();
+    let status_pill = container(text(tray.badge).size(12).color(badge_color))
+        .padding([4, 10])
+        .style(theme::pill_style(badge_color));
+
+    let header_line = row![
+        status_pill,
+        text(app.glasses_banner())
+            .size(14)
+            .color(theme::TEXT_PRIMARY),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let mut banner = column![container(header_line)
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::header_bar_style)]
+    .spacing(8);
+
     if let Some(notice) = &app.glasses_notice {
         banner = banner.push(
-            row![
-                text(notice),
-                button(text(desktop::DISMISS_NOTICE_BUTTON))
-                    .on_press(Message::DismissGlassesNotice)
-            ]
-            .spacing(12),
+            container(
+                row![
+                    text(notice).size(13).color(theme::STATUS_WARN),
+                    Space::new().width(Length::Fill),
+                    button(text(desktop::DISMISS_NOTICE_BUTTON).size(12))
+                        .style(theme::secondary_button_style())
+                        .on_press(Message::DismissGlassesNotice),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::notice_banner_style),
         );
     }
     banner.into()
+}
+
+/// Renders one complete copy of the SteamOS-native dark desktop UI shell.
+fn view_workspace(app: &App) -> Element<'_, Message> {
+    let mut nav = column![
+        text(desktop::WINDOW_TITLE)
+            .size(20)
+            .color(theme::TEXT_PRIMARY),
+        text(desktop::SIDEBAR_SUBTITLE)
+            .size(12)
+            .color(theme::TEXT_MUTED),
+        Space::new().height(12),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    for tab in Tab::ALL {
+        let active = app.active == tab;
+        nav = nav.push(
+            button(text(tab.title()).size(14))
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(theme::nav_button_style(active, false))
+                .on_press(Message::Select(tab)),
+        );
+    }
+
+    let tray = app.tray_status();
+    let tray_badge_color = if app.game_running {
+        theme::STATUS_WARN
+    } else if app.glasses == Some(GlassesState::ThreeD) {
+        theme::STATUS_READY
+    } else {
+        theme::ACCENT_BLUE
+    };
+
+    nav = nav
+        .push(Space::new().height(Length::Fill))
+        .push(
+            toggler(app.sbs_view)
+                .label(desktop::SBS_VIEW_LABEL)
+                .on_toggle(Message::ToggleSbsView),
+        )
+        .push(
+            toggler(app.notifications_enabled)
+                .label(desktop::NOTIFICATIONS_LABEL)
+                .on_toggle(Message::ToggleNotifications),
+        )
+        .push(
+            container(
+                column![
+                    text(desktop::TRAY_STATUS_PREFIX)
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                    text(tray.tooltip).size(12).color(tray_badge_color),
+                ]
+                .spacing(2),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::card_style(false)),
+        )
+        .push(
+            text(desktop::GAMEPAD_HINT)
+                .size(11)
+                .color(theme::TEXT_MUTED),
+        );
+
+    let sidebar = container(nav)
+        .width(SIDEBAR_WIDTH)
+        .height(Length::Fill)
+        .padding(14)
+        .style(theme::sidebar_style);
+
+    let ready_games = app.games.rows.iter().filter(|r| r.plays_3d).count();
+    let page: Element<'_, Message> = match app.active {
+        Tab::Setup => {
+            view_setup::view_with_context(&app.setup, app.glasses, ready_games).map(Message::Setup)
+        }
+        Tab::Glasses => scrollable(
+            column![
+                view_glasses_page::view_cards(&app.glasses_page, app.glasses, &app.glasses_detail,)
+                    .map(Message::Glasses),
+                view_xray::view(&app.xray).map(Message::Xray),
+            ]
+            .spacing(16)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .into(),
+        Tab::Games => {
+            view_games::view_with_focus(&app.games, Some(app.focus.item_index)).map(Message::Games)
+        }
+        Tab::Logs => view_logs::view(&app.logs).map(Message::Logs),
+    };
+
+    let main_pane = column![view_glasses(app), page]
+        .spacing(14)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    if app.sbs_view {
+        let mut compact_bar = row![].spacing(6).align_y(Alignment::Center);
+        for tab in Tab::ALL {
+            compact_bar = compact_bar.push(
+                button(text(tab.title()).size(12))
+                    .padding([6, 10])
+                    .style(theme::nav_button_style(app.active == tab, false))
+                    .on_press(Message::Select(tab)),
+            );
+        }
+        compact_bar = compact_bar.push(Space::new().width(Length::Fill)).push(
+            toggler(app.sbs_view)
+                .label(desktop::SBS_BADGE)
+                .on_toggle(Message::ToggleSbsView),
+        );
+        let top_bar = container(compact_bar)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(theme::sidebar_style);
+        container(
+            column![top_bar, main_pane]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::shell_bg)
+        .into()
+    } else {
+        container(
+            row![sidebar, main_pane]
+                .height(Length::Fill)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::shell_bg)
+        .into()
+    }
+}
+
+/// Top-level `iced` view entry point supporting normal 2D and mirrored SBS-friendly 2D mode.
+pub fn view_shell(app: &App) -> Element<'_, Message> {
+    if app.sbs_view {
+        row![
+            container(view_workspace(app))
+                .width(Length::FillPortion(1))
+                .height(Length::Fill),
+            container(view_workspace(app))
+                .width(Length::FillPortion(1))
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        view_workspace(app)
+    }
 }

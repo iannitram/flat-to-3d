@@ -4,8 +4,8 @@
 //! # Architectural Role & Wire Contract
 //! `cli.rs` is the sole entry point used by terminal operators, CI verification harnesses, and the
 //! Game Mode Decky Loader plugin (`decky/main.py`):
-//! - **Single-table command registry ([`COMMANDS`])**: declares all 15 subcommands across six
-//!   groups (`Engine`, `System`, `Switch`, `View`, `Setup`, `Doctor`) in one place. Every
+//! - **Single-table command registry ([`COMMANDS`])**: declares all 18 subcommands across seven
+//!   groups (`Engine`, `System`, `Switch`, `Control`, `View`, `Setup`, `Doctor`) in one place. Every
 //!   [`CommandSpec`] row pairs its documented metadata (`id`, `group`, `args`, `output`, `effects`,
 //!   audited against `docs/code-map.md`) directly with its row parser ([`CommandSpec::parse`]) and
 //!   row execution handler ([`CommandSpec::run`]), eliminating separate hand-written dispatch
@@ -273,7 +273,7 @@ pub enum AnyCommand {
     /// Per-game live 3D control commands (`control get`, `control set`).
     Control(ControlCommand),
     /// Shared face presentation queries and launch-option transformers (`rows`, `launch`,
-    /// `collection`, `logs`).
+    /// `collection`, `logs`, `xray`).
     View(ViewCommand),
     /// Pinned external artifact download commands (`setup fetch`).
     Setup(SetupCommand),
@@ -310,6 +310,16 @@ pub enum ViewCommand {
     Logs {
         /// Maximum number of log lines (`> 0`, defaults to [`crate::face::logs::DEFAULT_LOG_LINES`]).
         limit: usize,
+    },
+    /// `xray [path] [--appid <appid>] [--ceiling-deg <deg>]`: analyzes a Full-SBS screenshot for
+    /// stereo comfort disparity, HUD alignment, eye order, and recommended safe max depth.
+    Xray {
+        /// Optional explicit screenshot path (`None` auto-discovers the newest Steam screenshot).
+        path: Option<String>,
+        /// Optional Steam application ID to filter discovery and enrich `recommended_depth`.
+        appid: Option<u32>,
+        /// Optional comfort ceiling in millidegrees (`(0, 10_000]`; `None` uses `DEFAULT_CEILING_DEG`).
+        ceiling_millideg: Option<u32>,
     },
 }
 
@@ -425,7 +435,7 @@ const WRITE: &[SideEffect] = &[SideEffect::WritesFiles];
 /// Reusable [`SideEffect`] slice for commands that both write files and run external commands.
 const WRUN: &[SideEffect] = &[SideEffect::WritesFiles, SideEffect::RunsCommands];
 
-/// Authoritative table of all 15 `flat3d-inject` commands driving both argument parsing
+/// Authoritative table of all 18 `flat3d-inject` commands driving both argument parsing
 /// ([`parse_any`], [`parse`]) and execution dispatch ([`dispatch`], [`execute_with`]), kept in
 /// lockstep with `docs/code-map.md`.
 pub static COMMANDS: &[CommandSpec] = &[
@@ -565,6 +575,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: view::run_logs,
     },
     CommandSpec {
+        id: "xray",
+        group: "View",
+        args: "[path] [--appid <appid>] [--ceiling-deg <deg>]",
+        output: "XrayReport",
+        effects: RO,
+        parse: view::parse_xray,
+        run: view::run_xray,
+    },
+    CommandSpec {
         id: "setup fetch",
         group: "Setup",
         args: "<key>",
@@ -608,6 +627,7 @@ impl AnyCommand {
                 ViewCommand::Launch { .. } => "launch",
                 ViewCommand::Collection { .. } => "collection",
                 ViewCommand::Logs { .. } => "logs",
+                ViewCommand::Xray { .. } => "xray",
             },
             Self::Setup(c) => match c {
                 SetupCommand::Fetch { .. } => "setup fetch",

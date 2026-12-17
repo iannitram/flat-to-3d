@@ -14,6 +14,7 @@ pub mod collection;
 pub mod desktop;
 pub mod logs;
 pub mod rows;
+pub mod xray;
 
 /// Maps a machine-readable status token from [`crate::status::STATUSES`] to the exact badge label
 /// displayed in Desktop Mode (`iced`), Game Mode (`decky`), and CLI tables.

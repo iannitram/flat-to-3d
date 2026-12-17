@@ -13,6 +13,7 @@
 
 pub mod library;
 pub mod localconfig;
+pub mod screenshots;
 pub mod vdf;
 
 pub use library::{compatdata, installed_games, library_of, Game, DEFAULT_STEAM_ROOT};
