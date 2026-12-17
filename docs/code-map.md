@@ -88,6 +88,7 @@ A part that is completely built in the post-X1 tree carries `present` in its Sta
 | `crates/engine/src/undo.rs`, `crates/engine/src/ini_patch.rs` | present | `undo.rs`: unified atomic change `Journal` (`flat3d-journal 1` at `<data>/undo/<appid>.txt` or `<data>/undo/epic-<app_name>.txt`; legacy `flat3d-undo 1` rejected per ruling 75), `AppliedRoute`, `JournalEntry` (`CreatedFile`, `ReplacedFile`, `CreatedDir`, `IniPatch`, `LaunchOptions`), `undo_actions`, `write_journal`, `save_record`, `rollback`, `put_back`, `undo_route_changes`, and `undo_game` (`#435`). `ini_patch.rs`: pure byte-exact reversible INI key patcher (`IniEdit`, `PatchRecord`, `apply_over`, `restore`) wired directly into `Journal::patch_ini` | M9, M40 |
 | `crates/engine/src/launch_options.rs` | present | `add_wrapper`, `add_wrapper_at`, `remove_wrapper`, `has_wrapper`, `save_record`, `read_record`, and `LaunchRecord`: composes and strips `flat3d-run` inside Steam launch-option strings while preserving existing user wrappers/flags (such as `mangohud` or `-nolauncher`), persisting `LaunchOptions` inside `<data>/undo/<appid>.txt` for clean uninstall (`#435`) | M30 |
 | `crates/engine/src/switches.rs` | present | `Settings` (`game_on`, `set_game`, `read_settings`, `write_settings`) in `~/.config/flat3d/settings`: stores per-game 3D switch overrides (switches default to `on`; only `off` games are written, and unknown legacy keys are skipped safely) | M9, M11, M24, M30 |
+| `crates/engine/src/live_control.rs` | present | Per-game live 3D control record (`flat3d-live 1` at `<data>/live/steam-<appid>.txt` or `<data>/live/epic-<name>.txt`, `SPEC.md` M41, ruling 79): `LiveControl` (`depth` from `0` to the recipe's `depth-max`, `stereo_3d`, `sbs`, monotonic `seq`), [`clamp`], `record_path`, `wine_path`, `state`, `set`, and `launch_env` passing the record's Wine `Z:` path and saved depth to the running route with no background service | M41 |
 | `crates/engine/src/runs.rs`, `crates/engine/src/state.rs` | present | `runs.rs`: `RunRecord` (`$XDG_RUNTIME_DIR/flat3d/runs/run-<pid>.txt`) recording `appid`, `pid`, and `mode` (`3d` or `flat`) per active game launch. `state.rs`: runtime `state_dir`, `runs_dir`, and `run_record_path` helpers (Quest link-snapshot and request-file IPC removed in X1a `#428`) | M9, M40 |
 | `crates/engine/src/wrapper.rs` | present | Single post-X1c launch-wrapper pipeline (`plan`, `prepare_with_route`, `exec_spec_with`, `run_with`, `merge_dll_overrides`): evaluates 3D vs flat at launch, applies the route through `injectors::ensure_applied` (or restores persistent 3D overrides via `undo::undo_route_changes` on flat launches per M40), merges `WINEDLLOVERRIDES`, writes `runs/run-<pid>.txt` and `~/.local/state/flat3d/run.log`, and always invokes the game launcher even on IO/route errors (falling back to unmodified flat launch). Rewired to `glasses.rs` + `launch_decision.rs` in A1/X3 (`#432`) | M9, M30, M40 |
 | `crates/engine/src/bin/flat3d-run.rs` | present | Steam launch-option binary (`flat3d-run %command%`): reads `SteamAppId` (`#437`), invokes `wrapper::run_with`, and `exec`s the target game argv directly without a shell | M9, M30 |
@@ -130,6 +131,8 @@ Entries match `cli::COMMANDS` in `crates/engine/src/cli.rs` (consolidated in A5 
 | `uninstall` | System | `cli/system.rs` | `InstallReport` | WritesFiles, RunsCommands | Removes installed files and strips recorded `flat3d-run` launch options |
 | `switch get` | Switch | `cli.rs` | `SwitchState` | ReadOnly | Reads per-game 3D switch (`<appid>`, default `true`) |
 | `switch set` | Switch | `cli.rs` | `SwitchState` | WritesFiles | Writes per-game 3D switch (`<appid> on\|off`) in `~/.config/flat3d/settings` |
+| `control get` | Control | `cli.rs` | `LiveControlState` | ReadOnly | Reads a game's live 3D control record (`<game>` is an appid or a store key) |
+| `control set` | Control | `cli.rs` | `LiveControlState` | WritesFiles | Sets a game's depth / `stereo_3d` / `sbs` in `<data>/live/<key>.txt` and bumps the change counter |
 | `run` | System | `cli/system.rs` | — | WritesFiles, RunsCommands | `run <appid> -- <command...>`: same execution pipeline as `flat3d-run` |
 | `rows` | View | `cli/view.rs` | `GameRow (array)` | ReadOnly | Sorted, filtered game rows with status colours, switch state, and `flat_reason` |
 | `launch` | View | `cli/view.rs` | `LaunchText` | WritesFiles | `launch add\|remove [--appid <appid>] --options <string>`; records original options on `add` |
@@ -174,10 +177,11 @@ Every `flat3d-inject <command> --json` prints **one line** containing one JSON `
 | `GlassesState` (X2 `#431`) | string enum: `"not-connected"`, `"normal"`, `"3d"` |
 | `Game` | `appid` (`0` for non-Steam stores), `store_key` (`"steam:<appid>"` or `"epic:<app name>"`, `#437`), `name`, `install_dir`, `status` (`stereo-status`, or `"untested"` when no recipe exists), `has_recipe` (bool) |
 | `Recipe` | `appid`, `name`, `status`, `route`, `engine`, `api`, `mod_url`, `free`, `safe`, `checked` |
-| `GameRow` | `appid`, `name`, `status`, `status_label`, `status_colour` (hex), `switch_on` (bool), `plays_3d` (bool), `flat_reason` (string or `null`) |
+| `GameRow` | `appid`, `name`, `status`, `status_label`, `status_colour` (hex), `switch_on` (bool), `plays_3d` (bool), `flat_reason` (string or `null`), `depth`, `depth_min`, `depth_max`, `depth_default`, `stereo_3d` (bool), `sbs` (bool), `control_seq` |
 | `InjectResult` | `appid`, `route`, `launched` (bool), `summary` |
 | `UndoResult` | `appid`, `restored` (array of reversed step descriptions), `summary` |
 | `SwitchState` | `appid`, `on` (bool) |
+| `LiveControlState` | `store_key`, `depth` (`0` is flat), `stereo_3d` (bool), `sbs` (bool), `seq` (monotonic change counter) |
 | `LaunchText` | `options` (composed or stripped Steam launch-options string) |
 | `CollectionPlan` | `name` (`"3D Ready"`), `wanted` (array of appids), `add`, `remove` |
 | `LogLines` | `lines` (newest first, blank lines dropped), `text` (joined copyable text) |
@@ -199,6 +203,7 @@ With the link daemon deleted, all state is stateless sysfs probing plus atomic f
 | `~/.local/share/flat3d/undo/` | `ensure_applied`, `inject`, `launch add`, `flat3d-run` | `ensure_applied`, `flat3d-run`, `undo`, `uninstall` | Unified `flat3d-journal 1` change journals (`<appid>.txt`, `epic-<app_name>.txt`) holding active route metadata/env, file backups, created dirs, INI key patches, and launch options (`#435`) |
 | `~/.cache/flat3d/` | `setup fetch`, `ensure_applied` | route modules (`uevr.rs`, `geo11.rs`) | SHA-256-verified downloaded archives and unpacked route payloads |
 | `~/.config/flat3d/settings` | `switch set` (and `crates/app` / Decky) | `flat3d-run`, `rows`, `collection`, both faces | Per-game 3D switches (`game-off\t<id>` lines; default is `on`) |
+| `~/.local/share/flat3d/live/` | `control set` (and `crates/app` / Decky) | `flat3d-run` (passed to the route through Wine's `Z:` drive), `rows`, `control get`, both faces | One `flat3d-live 1` record per game (`depth`, `stereo_3d`, `sbs`, monotonic `seq`, `SPEC.md` M41) |
 | `~/.local/state/flat3d/run.log` | `flat3d-run` | `logs` CLI, Desktop `Logs` tab | Timestamped `appid`, `pid`, 3D route or flat fallback reason per launch |
 | `$XDG_RUNTIME_DIR/flat3d/runs/run-<pid>.txt` | `flat3d-run` | engine diagnostics | Active launch record (`appid`, `pid`, `mode`, flat `reason`/`note`) |
 | `$FLAT3D_RE_HOME` | owner / `tools/re/` | `tools/ghidra/`, `tools/xmatch/`, `tools/research/` | Local game executable copies and Ghidra projects (never in git) |

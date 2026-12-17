@@ -17,6 +17,7 @@ fn recipe(route_id: Option<&str>, stereo_route: &str, status: &str, safe: &str) 
         free: "yes".into(),
         safe: safe.into(),
         checked: "2026-10-31".into(),
+        depth: Default::default(),
     }
 }
 

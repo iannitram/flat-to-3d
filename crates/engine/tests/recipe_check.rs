@@ -1,7 +1,9 @@
 //! Tests for E1b + `#433`: `recipes::check_recipe`, the allowed values from
 //! `docs/notes/DECISIONS.md` ("Recipe keys", ruling 74). Pure: no files.
 
-use flat3d_inject::recipes::{check_recipe, Recipe, RecipeError, APIS, FREES, SAFES, STATUSES};
+use flat3d_inject::recipes::{
+    check_recipe, DepthRange, Recipe, RecipeError, APIS, FREES, SAFES, STATUSES,
+};
 
 fn good() -> Recipe {
     Recipe {
@@ -16,6 +18,7 @@ fn good() -> Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-10-31".into(),
+        depth: Default::default(),
     }
 }
 
@@ -161,4 +164,31 @@ fn the_first_bad_key_in_order_status_api_free_safe_checked_route_is_reported() {
     assert_eq!(check_recipe(&r), bad("stereo-checked", "c"));
     r.checked = "2026-10-31".into();
     assert_eq!(check_recipe(&r), bad("route", "bogus"));
+}
+
+#[test]
+fn a_depth_range_out_of_order_or_a_default_outside_it_is_a_bad_value() {
+    // depth-min above depth-max names depth-max.
+    let r = with(|r| {
+        r.depth = DepthRange {
+            min: 50,
+            max: 10,
+            default: 20,
+        }
+    });
+    assert_eq!(check_recipe(&r), bad("depth-max", "10"));
+
+    // default above max names depth-default.
+    let r = with(|r| {
+        r.depth = DepthRange {
+            min: 0,
+            max: 100,
+            default: 200,
+        }
+    });
+    assert_eq!(check_recipe(&r), bad("depth-default", "200"));
+
+    // A 0..=100 range with 0 (flat) default is the default and passes.
+    let r = with(|r| r.depth = DepthRange::default());
+    assert_eq!(check_recipe(&r), Ok(()));
 }

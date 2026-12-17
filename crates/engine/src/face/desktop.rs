@@ -294,6 +294,13 @@ mod tests {
             switch_on: true,
             plays_3d: true,
             flat_reason: None,
+            depth: 40,
+            depth_min: 0,
+            depth_max: 100,
+            depth_default: 40,
+            stereo_3d: true,
+            sbs: true,
+            control_seq: 1,
         };
         assert_eq!(row_outcome_label(&three_d_row), "Plays in 3D");
 

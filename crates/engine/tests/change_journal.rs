@@ -103,6 +103,7 @@ fn recipe(appid: u32, route_id: &str) -> Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-12-12".into(),
+        depth: Default::default(),
     }
 }
 

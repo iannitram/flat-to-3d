@@ -8,6 +8,8 @@ One file per game, named `<appid>-<slug>.recipe`: the Steam appid, a dash, then 
 
 Each line is one `key: value` pair, split at the first `:`. A line starting with `#` is a comment, and blank lines are skipped. One pair of double quotes around a value is dropped, so `"yes"` and `yes` are the same.
 
+A recipe may also set the live depth slider's bounds with the optional core keys `depth-min` (default `0`), `depth-max` (default `100`), and `depth-default` (a value between the two; `depth-min` by default). Depth is a whole number where `0` is flat; the faces show this slider while the game runs on its stereo route (`SPEC.md` M41, ruling 79).
+
 Every file must give `name` and the eight stereo keys: `stereo-status`, `stereo-route`, `stereo-engine`, `stereo-api`, `stereo-mod`, `stereo-free`, `stereo-safe` and `stereo-checked`. When an engine route exists for the game (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`, `decima`, `glacier`, `ac7-sbs`), the file also carries `route: <id>` naming that exact registered route id (ruling 74); `stereo-route` is human-facing description only and is never read to choose a route. A recipe with no `route` key loads cleanly and always runs flat; a recipe with an unknown `route` id fails at load. Their allowed values are listed in `docs/notes/DECISIONS.md` ("Recipe keys"). Any other key is a route setting, validated against the chosen route's `RouteHandler`.
 
 A complete example:

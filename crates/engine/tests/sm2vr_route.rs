@@ -59,6 +59,7 @@ fn sm2_works_now_recipe() -> Recipe {
         free: "yes".into(),
         safe: "yes".into(),
         checked: "2026-12-13".into(),
+        depth: Default::default(),
     }
 }
 
