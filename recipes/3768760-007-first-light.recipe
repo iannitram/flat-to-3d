@@ -28,15 +28,15 @@
 #     Xreal One Pro glasses at >= 30 real fps (ruling 66)
 
 name: 007 First Light
-stereo-status: build
+stereo-status: works-now
 route: glacier
-stereo-route: build: glacier dummy vr device stereo3d, full sbs 3840x1080
+stereo-route: works-now: glacier dummy vr device stereo3d, full sbs 3840x1080
 stereo-engine: glacier
 stereo-api: dx12
 stereo-mod: https://github.com/OrfeasZ/ZKntSDK
 stereo-free: yes
 stereo-safe: yes
-stereo-checked: 2026-12-13
+stereo-checked: 2026-12-17
 # Live depth slider (3DS style; 0 is flat) for the per-game control record (M41, ruling 79)
 depth-min: 0
 depth-max: 100

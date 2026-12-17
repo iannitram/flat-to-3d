@@ -117,13 +117,12 @@ fn bond_works_now_recipe_and_settings() -> (Recipe, RouteSettings) {
     let (_, text) = find_recipe(&[repo_root().join("recipes")], &StoreKey::Steam(BOND_APPID))
         .unwrap()
         .expect("shipped 3768760-007-first-light.recipe");
-    let mut rec = parse_recipe(BOND_APPID, &text).unwrap();
+    let rec = parse_recipe(BOND_APPID, &text).unwrap();
     check_recipe(&rec).unwrap();
     assert_eq!(rec.route_id.as_deref(), Some("glacier"));
-    assert_eq!(rec.status, "build");
+    assert_eq!(rec.status, "works-now");
     let settings = route_settings(&text);
     check_route_settings(rec.route_id.as_deref(), &settings).unwrap();
-    rec.status = "works-now".into();
     (rec, settings)
 }
 
@@ -134,7 +133,7 @@ fn cli_list_and_rows_show_007_first_light_with_its_glacier_recipe() {
     let shipped = load_recipes(&repo_root().join("recipes")).unwrap();
     let bond = shipped.get(&BOND_APPID).expect("3768760 recipe loaded");
     assert_eq!(bond.name, "007 First Light");
-    assert_eq!(bond.status, "build");
+    assert_eq!(bond.status, "works-now");
     assert_eq!(bond.route_id.as_deref(), Some("glacier"));
     assert_eq!(bond.engine, "glacier");
     assert_eq!(bond.api, "dx12");
@@ -157,7 +156,7 @@ fn cli_list_and_rows_show_007_first_light_with_its_glacier_recipe() {
     assert_eq!(arr[0]["appid"], BOND_APPID);
     assert_eq!(arr[0]["store_key"], "steam:3768760");
     assert_eq!(arr[0]["name"], "007 First Light");
-    assert_eq!(arr[0]["status"], "build");
+    assert_eq!(arr[0]["status"], "works-now");
     assert_eq!(arr[0]["has_recipe"], true);
 
     let rows_out = cli::execute_with(
@@ -178,7 +177,7 @@ fn cli_list_and_rows_show_007_first_light_with_its_glacier_recipe() {
     assert_eq!(rows_arr.len(), 1);
     assert_eq!(rows_arr[0]["appid"], BOND_APPID);
     assert_eq!(rows_arr[0]["name"], "007 First Light");
-    assert_eq!(rows_arr[0]["status"], "build");
+    assert_eq!(rows_arr[0]["status"], "works-now");
     assert_eq!(rows_arr[0]["plays_3d"], false);
 }
 
