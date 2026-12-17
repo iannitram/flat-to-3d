@@ -27,8 +27,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -56,24 +57,16 @@ const MEM_RESERVE: u32 = 0x2000;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
-#[repr(C)]
-struct InitOnce {
-    ptr: *mut c_void,
-}
-
-// SAFETY: Win32 `INIT_ONCE` is an opaque atomic synchronization primitive safe to share across threads.
-unsafe impl Sync for InitOnce {}
-
-type InitOnceFn = unsafe extern "system" fn(*mut InitOnce, *mut c_void, *mut *mut c_void) -> i32;
-
 #[link(name = "kernel32")]
 extern "system" {
-    fn InitOnceExecuteOnce(
-        init_once: *mut InitOnce,
-        init_fn: InitOnceFn,
+    fn CreateThread(
+        thread_attributes: *const c_void,
+        stack_size: usize,
+        start_address: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
         parameter: *mut c_void,
-        context: *mut *mut c_void,
-    ) -> i32;
+        creation_flags: u32,
+        thread_id: *mut u32,
+    ) -> *mut c_void;
     fn VirtualAlloc(
         address: *const c_void,
         size: usize,
@@ -91,9 +84,7 @@ extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
 }
 
-static HOOK_INIT_ONCE: InitOnce = InitOnce {
-    ptr: ptr::null_mut(),
-};
+static HOOK_INIT_ONCE: Once = Once::new();
 
 /// Cached `HMODULE` (as `usize`) of `<SystemDirectory>\version.dll`.
 static REAL: OnceLock<usize> = OnceLock::new();
@@ -188,25 +179,7 @@ fn resolve(name: &[u8]) -> usize {
 }
 
 fn ensure_hooks_initialized() {
-    // SAFETY: `HOOK_INIT_ONCE` is a static `INIT_ONCE` struct and `init_hooks_callback` is a pure
-    // `extern "system"` callback returning `TRUE` (1).
-    unsafe {
-        let _ = InitOnceExecuteOnce(
-            ptr::addr_of!(HOOK_INIT_ONCE).cast_mut(),
-            init_hooks_callback,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        );
-    }
-}
-
-unsafe extern "system" fn init_hooks_callback(
-    _once: *mut InitOnce,
-    _param: *mut c_void,
-    _ctx: *mut *mut c_void,
-) -> i32 {
-    install_northlight_hooks();
-    1
+    HOOK_INIT_ONCE.call_once(install_northlight_hooks);
 }
 
 /// Reads `SizeOfImage` from a live PE64 module header in memory so signature verification slices
@@ -844,11 +817,45 @@ fn log_load() {
     }
 }
 
+fn is_alan_wake_2_exe() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("alanwake2.exe")
+}
+
+unsafe extern "system" fn deferred_init_thread(_param: *mut c_void) -> u32 {
+    ensure_hooks_initialized();
+    0
+}
+
 /// Win32 DLL entry point invoked by the Windows / Wine PE loader.
 #[no_mangle]
 pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
         log_load();
+        if is_alan_wake_2_exe() {
+            // Spawn a background thread so hooks arm even if AlanWake2.exe never calls
+            // a forwarded version.dll export during startup.
+            let handle = unsafe {
+                CreateThread(
+                    ptr::null(),
+                    0,
+                    Some(deferred_init_thread),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            if !handle.is_null() {
+                unsafe {
+                    CloseHandle(handle);
+                }
+            }
+        }
     }
     1
 }
