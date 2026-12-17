@@ -57,6 +57,7 @@ pub mod runs;
 pub mod state;
 pub mod status;
 pub mod steam;
+pub mod stereo_xray;
 pub mod store;
 pub mod switches;
 pub mod sys;
