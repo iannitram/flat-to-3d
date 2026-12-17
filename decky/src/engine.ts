@@ -18,6 +18,7 @@ import type {
   LogLines,
   StatusReport,
   SwitchState,
+  XrayReport,
 } from "./types";
 
 export type { ApiError, ErrorCode };
@@ -53,3 +54,4 @@ export const launch = (verb: "add"|"remove", appid: number, options: string) => 
 export const doctor = () => engine<DoctorReport>("doctor");
 export const collection = (current?: number[]) => engine<CollectionPlan>(...(current ? ["collection", "--current", current.join(",")] : ["collection"]));
 export const logs = (limit: number) => engine<LogLines>("logs", "--limit", String(limit));
+export const xray = (appid?: number, ceilingDeg?: number) => engine<XrayReport>("xray", ...(appid !== undefined ? ["--appid", String(appid)] : []), ...(ceilingDeg !== undefined ? ["--ceiling-deg", String(ceilingDeg)] : []));

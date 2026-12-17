@@ -145,3 +145,31 @@ export interface GameRow {
   sbs: boolean;
   control_seq: number;
 }
+
+/** Wire union mirrored from `pub enum ComfortVerdict` in `crates/engine/src/stereo_xray/mod.rs`. */
+export type ComfortVerdict = "comfortable" | "near-limit" | "diverged" | "swapped-eyes" | "desynced";
+
+/** Wire union mirrored from `pub enum TileZone` in `crates/engine/src/stereo_xray/mod.rs`. */
+export type TileZone = "hud-plane" | "safe-depth" | "near-limit" | "diverged" | "mismatch";
+
+/** Wire interface mirrored from `pub struct XrayReport` in `crates/engine/src/stereo_xray/mod.rs`. */
+export interface XrayReport {
+  source_path: string;
+  width: number;
+  height: number;
+  grid_cols: number;
+  grid_rows: number;
+  tiles: TileZone[];
+  p5_px: number;
+  p50_px: number;
+  p95_px: number;
+  max_far_px: number;
+  hud_disparity_px: number;
+  hud_aligned: boolean;
+  eyes_swapped: boolean;
+  lr_sync_score: number;
+  ceiling_deg: number;
+  ceiling_px: number;
+  verdict: ComfortVerdict;
+  recommended_depth: number | null;
+}
