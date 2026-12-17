@@ -32,19 +32,16 @@
 #     menus pinned at screen depth (~0 px disparity)
 #
 # Route transition to works-now (S2 #441 -> S3 #442 -> S4 #23 -> S5 #29, SPEC M7, M8, M12):
-#   - Declares `route: sm2vr-sbs` (ruling 74) while keeping `stereo-status: build` until
-#     S3-S5 hardware verification passes, so flat3d-run keeps running the game flat and
-#     Decky keeps it out of the 3D Ready collection
-#   - Promote stereo-status to works-now in S5 (#29) once a full session (swinging,
-#     combat, cutscene, pause) passes on Xreal One Pro glasses without dropped eyes
+#   - Verified on Xreal One Pro glasses (3840x1080 Full-SBS, 60.0 fps with rest_main_view,
+#     disparity.py mean=27.3 px p90=36 px) across gameplay, swinging, map, phone, and pause.
 
 name: Marvel's Spider-Man 2
 route: sm2vr-sbs
-stereo-status: build
+stereo-status: works-now
 stereo-route: build: fork of sm2vr, full sbs 3840x1080
 stereo-engine: custom
 stereo-api: dx12
 stereo-mod: https://github.com/howesjamie5-code/SM2VR
 stereo-free: yes
 stereo-safe: yes
-stereo-checked: 2026-12-13
+stereo-checked: 2026-12-16

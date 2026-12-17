@@ -271,13 +271,11 @@ fn sm2vr_ensure_applied_reuses_journal_and_reapplies_when_settings_change() {
 }
 
 #[test]
-fn shipped_spider_man_2_recipe_names_sm2vr_sbs_and_stays_build_until_s5() {
+fn shipped_spider_man_2_recipe_names_sm2vr_sbs_and_is_works_now() {
     let recipes_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
     let loaded = load_recipes(&recipes_dir).unwrap();
     let sm2 = &loaded[&APPID];
     assert_eq!(sm2.route_id.as_deref(), Some("sm2vr-sbs"));
-    assert_eq!(sm2.status, "build");
-    assert!(check_injectable(sm2)
-        .unwrap_err()
-        .contains("is not works-now"));
+    assert_eq!(sm2.status, "works-now");
+    assert_eq!(check_injectable(sm2), Ok(()));
 }
