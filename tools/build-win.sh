@@ -23,6 +23,7 @@ while (($#)); do
     --control) build_target=control; shift ;;
     --aw2) build_target=aw2; shift ;;
     --alters) build_target=alters; shift ;;
+    --mafia) build_target=mafia; shift ;;
     --target)
       if (($# < 2)); then
         printf '%s\n' '--target requires a value (uevr, ds2, sm2, 007, ac7, control, aw2, or alters)' >&2
@@ -43,7 +44,7 @@ while (($#)); do
 done
 
 case "$build_target" in
-  uevr|ds2|sm2|007|ac7|control|aw2|alters) ;;
+  uevr|ds2|sm2|007|ac7|control|aw2|alters|mafia) ;;
   *)
     printf 'unknown --target: %s (expected uevr, ds2, sm2, 007, ac7, control, aw2, or alters)\n' "$build_target" >&2
     exit 2
@@ -175,6 +176,10 @@ fi
 
 if [[ "$build_target" == alters ]]; then
   build_cmake_dll_target "the-alters" "alters-cmake" "dxgi.dll" "the-alters" "alters"
+fi
+
+if [[ "$build_target" == mafia ]]; then
+  build_cmake_dll_target "mafia-the-old-country" "mafia-cmake" "dxgi.dll" "mafia-the-old-country" "mafia"
 fi
 
 if [[ "$build_target" == aw2 ]]; then
