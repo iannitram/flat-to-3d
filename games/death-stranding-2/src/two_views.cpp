@@ -14,6 +14,7 @@
 // whenever `stereo_mode` is not `dual` or F9 has switched to flat.
 
 #include <windows.h>
+#include <d3d12.h>
 
 #include <atomic>
 #include <cstring>
@@ -32,10 +33,13 @@ using two_views::Site;
 using two_views::SiteKind;
 
 using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+using UiCompositeFn = void (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                               std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 using SetFromFrustumFn = bool (*)(decima::CameraState*, const decima::ViewFrustumInfo*);
 using RecordFromCameraFn = void (*)(void*, const void*, const void*);
 
 SourceSetFn g_orig_source_set = nullptr;
+UiCompositeFn g_orig_ui_composite = nullptr;
 SetFromFrustumFn g_set_from_frustum = nullptr;      // the game's own function (not hooked)
 RecordFromCameraFn g_record_from_camera = nullptr;  // the game's own function (not hooked)
 std::uint8_t* const* g_view_mode_array = nullptr;   // global pointer to a per-view mode byte array
@@ -93,6 +97,9 @@ struct InstallRecord {
     std::uint8_t hook_jump[64]{};
     std::uint8_t* trampoline = nullptr;
     std::size_t hook_index = 0;
+    std::uint8_t ui_hook_jump[64]{};
+    std::uint8_t* ui_trampoline = nullptr;
+    std::size_t ui_hook_index = 0;
     std::size_t patch_count = 0;
     const char* blocked_reason = nullptr;
 };
@@ -192,10 +199,10 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
             g_saved_render.saved = true;
         }
         const std::int32_t aa_off = 0;
-        const float full = 1.0f;
+        const float render_scale = GlobalRig().Params().render_scale;
         std::memcpy(rs + two_views::kRenderSystemAaMode, &aa_off, 4);
         rs[two_views::kRenderSystemDrsOn] = 0;
-        std::memcpy(rs + two_views::kRenderSystemDrsScale, &full, 4);
+        std::memcpy(rs + two_views::kRenderSystemDrsScale, &render_scale, 4);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -219,8 +226,24 @@ std::int32_t ReadViewCount(const void* set) noexcept {
     }
 }
 
+void ReadRectAndDrs(const void* set, const void* rs, two_views::ViewRect& full,
+                    float& active_scale) noexcept {
+    __try {
+        const auto* vs = static_cast<const two_views::ViewSet*>(set);
+        if (vs->records != nullptr) {
+            std::memcpy(&full, vs->records + two_views::kRecordRect, sizeof(full));
+        }
+        std::memcpy(&active_scale,
+                    static_cast<const std::uint8_t*>(rs) +
+                        two_views::kRenderSystemDrsActiveScale,
+                    sizeof(active_scale));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, void* a6, void* a7,
                             void* a8) {
+    static std::uint32_t g_dual_frames = 0;
     // Stereo only after a fully successful install and once the ini has been read. A hook whose
     // install failed (jump left in place by a failed rollback) passes everything through forever.
     if (!g_hook_live.load(std::memory_order_acquire) ||
@@ -250,6 +273,7 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
         }
         if (rs != nullptr) RestoreAntiAliasing(static_cast<std::uint8_t*>(rs));
         g_single_view_frames = 0;
+        g_dual_frames = 0;
         return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
     }
     if (g_single_view_frames < two_views::kWarmupFrames) {
@@ -260,10 +284,22 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
     const double convergence_m = static_cast<double>(params.convergence_m);
     if (BuildTwoViews(static_cast<const two_views::ViewSet*>(set), half_ipd_m, convergence_m)) {
         ForceAntiAliasingOff(static_cast<std::uint8_t*>(rs));
+        ++g_dual_frames;
         if (!g_active.exchange(true, std::memory_order_relaxed)) {
+            two_views::ViewRect full{};
+            float active_scale = 0.0f;
+            ReadRectAndDrs(set, rs, full, active_scale);
             Log("two-views: on; two views side by side (half_ipd=%.4f m, convergence=%.2f m), "
-                "anti-aliasing and dynamic resolution off",
-                half_ipd_m, convergence_m);
+                "anti-aliasing and dynamic resolution off (render_scale=%.2f full=%dx%d "
+                "active_drs=%.2f)",
+                half_ipd_m, convergence_m, params.render_scale, full.x1 - full.x0,
+                full.y1 - full.y0, active_scale);
+        } else if (g_dual_frames == 10) {
+            two_views::ViewRect full{};
+            float active_scale = 0.0f;
+            ReadRectAndDrs(set, rs, full, active_scale);
+            Log("two-views: steady full=%dx%d active_drs=%.2f", full.x1 - full.x0,
+                full.y1 - full.y0, active_scale);
         }
         return g_orig_source_set(rs, &g_two_set, a3, a4, a5, a6, a7, a8);
     }
@@ -274,7 +310,50 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
     }
     RestoreAntiAliasing(static_cast<std::uint8_t*>(rs));
     g_single_view_frames = 0;
+    g_dual_frames = 0;
     return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
+}
+
+bool ExtractUiOverlayInfo(std::uint64_t rs, std::uint64_t ui, ID3D12Resource** out_res,
+                          std::uint64_t* out_dummy) noexcept {
+    __try {
+        auto* const ui_ptr = reinterpret_cast<const std::uint8_t*>(ui);
+        auto* const alt = *reinterpret_cast<const std::uint8_t* const*>(ui_ptr + 0x88);
+        ID3D12Resource* res = alt ? *reinterpret_cast<ID3D12Resource* const*>(alt + 0x08)
+                                  : *reinterpret_cast<ID3D12Resource* const*>(ui_ptr + 0x80);
+        auto* const rs_ptr = reinterpret_cast<const std::uint8_t*>(rs);
+        auto* const rs_b0 = *reinterpret_cast<const std::uint8_t* const*>(rs_ptr + 0xb0);
+        auto* const sub_338 = rs_b0 ? *reinterpret_cast<const std::uint8_t* const*>(rs_b0 + 0x338) : nullptr;
+        const std::uint64_t dummy = sub_338 ? *reinterpret_cast<const std::uint64_t*>(sub_338 + 0x20) : 0;
+        *out_res = res;
+        *out_dummy = dummy;
+        return res != nullptr && dummy != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void HookUiComposite(std::uint64_t rs, std::uint64_t ctx, std::uint64_t scene, std::uint64_t ui,
+                     std::uint64_t mode, std::uint64_t scaled, std::uint64_t aa, std::uint64_t flag) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        rs != 0 && ui != 0) {
+        ID3D12Resource* ui_res = nullptr;
+        std::uint64_t dummy_ui = 0;
+        if (ExtractUiOverlayInfo(rs, ui, &ui_res, &dummy_ui)) {
+            static std::atomic<bool> logged_ui{false};
+            if (!logged_ui.exchange(true, std::memory_order_relaxed)) {
+                const D3D12_RESOURCE_DESC d = ui_res->GetDesc();
+                Log("ui: captured Decima UI overlay res=%p %llux%u fmt=%u",
+                    ui_res, static_cast<unsigned long long>(d.Width), d.Height,
+                    static_cast<unsigned>(d.Format));
+            }
+            SetUiOverlayResource(ui_res);
+            g_orig_ui_composite(rs, ctx, scene, dummy_ui, mode, scaled, aa, flag);
+            return;
+        }
+    }
+    SetUiOverlayResource(nullptr);
+    g_orig_ui_composite(rs, ctx, scene, ui, mode, scaled, aa, flag);
 }
 
 const char* KindName(SiteKind kind) {
@@ -339,12 +418,15 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
 
     // Resolve the calls and the view-mode array pointer.
     FoundSite* hook = nullptr;
+    FoundSite* ui_hook = nullptr;
     for (std::size_t i = 0; i < kSiteCount; ++i) {
         const Site& site = kSites[i];
         FoundSite& f = rec.sites[i];
         const std::string_view name = site.name;
-        if (site.kind == SiteKind::Hook) {
+        if (name == "SourceSetConsumer") {
             hook = &f;
+        } else if (name == "UiComposite") {
+            ui_hook = &f;
         } else if (name == "CameraStateSetFromFrustum") {
             g_set_from_frustum = reinterpret_cast<SetFromFrustumFn>(f.at);
         } else if (name == "RecordFromCamera") {
@@ -358,22 +440,28 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             }
         }
     }
-    if (hook == nullptr || g_set_from_frustum == nullptr || g_record_from_camera == nullptr ||
-        g_view_mode_array == nullptr || hook->len > sizeof(rec.hook_jump)) {
+    if (hook == nullptr || ui_hook == nullptr || g_set_from_frustum == nullptr ||
+        g_record_from_camera == nullptr || g_view_mode_array == nullptr ||
+        hook->len > sizeof(rec.hook_jump) || ui_hook->len > sizeof(rec.ui_hook_jump)) {
         rec.state = InstallState::NotResolved;
         return false;
     }
 
-    // Build (do not publish) the trampoline and the batch; nothing is written here.
+    // Build (do not publish) the trampolines and the batch; nothing is written here.
     rec.trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(hook->at), hook->len);
-    if (rec.trampoline == nullptr ||
-        !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->len, rec.hook_jump)) {
+    rec.ui_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(ui_hook->at), ui_hook->len);
+    if (rec.trampoline == nullptr || rec.ui_trampoline == nullptr ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->len, rec.hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookUiComposite), ui_hook->len, rec.ui_hook_jump)) {
         if (rec.trampoline != nullptr) VirtualFree(rec.trampoline, 0, MEM_RELEASE);
+        if (rec.ui_trampoline != nullptr) VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
         rec.trampoline = nullptr;
+        rec.ui_trampoline = nullptr;
         rec.state = InstallState::TrampolineFailed;
         return false;
     }
     rec.hook_index = static_cast<std::size_t>(hook - rec.sites);
+    rec.ui_hook_index = static_cast<std::size_t>(ui_hook - rec.sites);
     rec.state = InstallState::Prepared;
     return true;
 }
@@ -384,6 +472,7 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
         return CommitOutcome::NotPrepared;
     }
     const FoundSite& hook = rec.sites[rec.hook_index];
+    const FoundSite& ui_hook = rec.sites[rec.ui_hook_index];
     rec.write_count = 0;
     for (std::size_t i = 0; i < n_extra; ++i) {
         rec.writes[rec.write_count++] = extra[i];
@@ -398,24 +487,30 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
     rec.patch_count = rec.write_count - n_extra;
     rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.hook_index].name, hook.at,
                                                      rec.hook_jump, hook.old_bytes, hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.ui_hook_index].name, ui_hook.at,
+                                                     rec.ui_hook_jump, ui_hook.old_bytes, ui_hook.len};
 
-    // Publish the trampoline before its jump can exist. The hook still does nothing but pass
+    // Publish the trampolines before their jumps can exist. The hooks still do nothing but pass
     // through until `g_hook_live` is set below, after the whole batch succeeded.
     g_orig_source_set = reinterpret_cast<SourceSetFn>(rec.trampoline);
+    g_orig_ui_composite = reinterpret_cast<UiCompositeFn>(rec.ui_trampoline);
     MemoryBarrier();
 
     rec.apply = ApplyCodeWrites(rec.writes, rec.write_count);
     if (!rec.apply.ok) {
         rec.state = InstallState::WriteFailed;
         if (rec.apply.rollback_failures() == 0) {
-            // Nothing is left changed: the jump is not in place and the trampoline is unused.
+            // Nothing is left changed: the jumps are not in place and the trampolines are unused.
             g_orig_source_set = nullptr;
+            g_orig_ui_composite = nullptr;
             VirtualFree(rec.trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
             rec.trampoline = nullptr;
+            rec.ui_trampoline = nullptr;
             return CommitOutcome::FailedNothingLeft;
         }
-        // Something could not be put back (possibly the jump): the trampoline stays published,
-        // so the hook passes every call through to the game, forever (`g_hook_live` stays false).
+        // Something could not be put back (possibly the jump): the trampolines stay published,
+        // so the hooks pass every call through to the game, forever (`g_hook_live` stays false).
         return CommitOutcome::FailedLeftChanged;
     }
     rec.state = InstallState::Installed;

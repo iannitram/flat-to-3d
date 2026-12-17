@@ -46,6 +46,10 @@ inline constexpr Site kSites[] = {
     {"SourceSetConsumer", SiteKind::Hook,
      "48 8B C4 56 41 56 48 81 EC 48 01 00 00 48 83 B9 A8 00 00 00 00", 0,
      "48 8B C4 56 41 56 48 81 EC 48 01 00 00 48 83 B9 A8 00 00 00 00", ""},
+    // UI per eye: RenderSystem UI composite pass (rs, ctx, scene, ui, mode, scaled, aa, flag).
+    {"UiComposite", SiteKind::Hook,
+     "4C 89 44 24 18 55 56 57 41 54 41 56 41 57 48 81 EC 88 00 00 00", 0,
+     "4C 89 44 24 18 55 56 57 41 54 41 56 41 57 48 81 EC 88 00 00 00", ""},
     // Per-eye camera: CameraState::SetFromViewFrustumInfo(camera, frustum).
     {"CameraStateSetFromFrustum", SiteKind::Function,
      "48 89 5C 24 18 56 57 41 56 48 81 EC F0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 E0 00 00 00 C5 FC 10 02", 0,
@@ -168,6 +172,7 @@ inline constexpr std::size_t kCameraStateBufferSize = 0x200;
 inline constexpr std::size_t kRenderSystemAaMode = 0x90;    // int32; 0 = no anti-aliasing
 inline constexpr std::size_t kRenderSystemDrsOn = 0x9C8;    // uint8; 0 = dynamic resolution off
 inline constexpr std::size_t kRenderSystemDrsScale = 0x5D4;  // float; 1.0 = full resolution
+inline constexpr std::size_t kRenderSystemDrsActiveScale = 0xA14;  // float; active DRS scale
 
 /// Single-view frames to wait before passing two views. Two views from the very first scene frame
 /// hung the game (cause unknown); the live probe waited 300.
