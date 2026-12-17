@@ -33,6 +33,21 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
             vec!["switch", "set", "on"],
         ),
         (
+            "setControl",
+            vec![
+                "control",
+                "set",
+                "5",
+                "--depth",
+                "40",
+                "--stereo-3d",
+                "on",
+                "--sbs",
+                "off",
+            ],
+            vec!["control", "set", "--depth", "--stereo-3d", "--sbs"],
+        ),
+        (
             "launch",
             vec![
                 "launch",
@@ -101,6 +116,7 @@ fn every_decky_wrapper_is_listed_and_dispatches_with_main_json() {
             parsed.command,
             AnyCommand::View(_)
                 | AnyCommand::Switch(_)
+                | AnyCommand::Control(_)
                 | AnyCommand::System(_)
                 | AnyCommand::Engine(_)
                 | AnyCommand::Doctor(_)
