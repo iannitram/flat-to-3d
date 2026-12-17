@@ -133,6 +133,7 @@ export interface GameRow {
   status: string;
   status_label: string;
   status_colour: string;
+  has_recipe: boolean;
   switch_on: boolean;
   plays_3d: boolean;
   flat_reason: string | null;

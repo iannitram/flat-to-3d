@@ -5,7 +5,7 @@
 use flat3d_app::{
     engine, games_page, logs_page, setup_page, update, view_glasses, App, Effect, Message, Tab,
 };
-use flat3d_inject::api::{DoctorCheck, DoctorReport, GlassesState};
+use flat3d_inject::api::{DoctorCheck, DoctorReport, GameRow, GlassesState};
 use flat3d_inject::face::desktop;
 use flat3d_inject::glasses::{GlassesReport, EDID_BLOCK_LEN};
 use flat3d_inject::paths::EnginePaths;
@@ -22,6 +22,27 @@ fn sample_glasses_report(state: GlassesState, detail: &str) -> GlassesReport {
         connector: (state != GlassesState::NotConnected).then(|| "card0-DP-1".to_string()),
         profile: None,
         detail: detail.to_string(),
+    }
+}
+
+fn sample_game_row(appid: u32, plays_3d: bool) -> GameRow {
+    GameRow {
+        appid,
+        name: format!("Game {appid}"),
+        status: "works-now".into(),
+        status_label: "Works now".into(),
+        status_colour: "#2e9e5b".into(),
+        has_recipe: plays_3d,
+        switch_on: true,
+        plays_3d,
+        flat_reason: (!plays_3d).then(|| "No recipe yet".into()),
+        depth: 40,
+        depth_min: 0,
+        depth_max: 100,
+        depth_default: 40,
+        stereo_3d: true,
+        sbs: true,
+        control_seq: 1,
     }
 }
 
@@ -172,6 +193,86 @@ fn games_undo_and_switch_route() {
             filter: "works-now".into()
         }]
     );
+}
+
+#[test]
+fn games_live_controls_route_to_the_record_and_reload_rows() {
+    let mut app = App {
+        active: Tab::Games,
+        ..App::default()
+    };
+    app.games.filter = "works-now".into();
+    app.games.rows = vec![sample_game_row(7, true)];
+
+    // The depth slider updates its row at once and asks the engine to write the control record.
+    assert_eq!(
+        update(
+            &mut app,
+            Message::Games(games_page::Msg::Depth {
+                appid: 7,
+                depth: 55
+            })
+        ),
+        vec![Effect::SetLiveControl {
+            appid: 7,
+            depth: Some(55),
+            stereo_3d: None,
+            sbs: None
+        }]
+    );
+    assert_eq!(app.games.rows[0].depth, 55);
+
+    // The in-game 3D switch updates its row at once and asks for the same record write.
+    assert_eq!(
+        update(
+            &mut app,
+            Message::Games(games_page::Msg::Stereo3d {
+                appid: 7,
+                on: false
+            })
+        ),
+        vec![Effect::SetLiveControl {
+            appid: 7,
+            depth: None,
+            stereo_3d: Some(false),
+            sbs: None
+        }]
+    );
+    assert!(!app.games.rows[0].stereo_3d);
+
+    // The SBS switch does the same.
+    assert_eq!(
+        update(
+            &mut app,
+            Message::Games(games_page::Msg::Sbs {
+                appid: 7,
+                on: false
+            })
+        ),
+        vec![Effect::SetLiveControl {
+            appid: 7,
+            depth: None,
+            stereo_3d: None,
+            sbs: Some(false)
+        }]
+    );
+    assert!(!app.games.rows[0].sbs);
+
+    // A successful write reloads rows so depth, switches, and the change counter stay engine-owned.
+    assert_eq!(
+        update(&mut app, Message::LiveControlSaved(Ok(()))),
+        vec![Effect::LoadRows {
+            filter: "works-now".into()
+        }]
+    );
+
+    // A failed write surfaces its error banner and asks for no reload.
+    assert!(update(
+        &mut app,
+        Message::LiveControlSaved(Err("io: no record".into()))
+    )
+    .is_empty());
+    assert_eq!(app.games.error.as_deref(), Some("io: no record"));
 }
 
 #[test]
@@ -386,7 +487,51 @@ fn engine_perform_at_executes_all_effects_in_process_without_cli() {
         other => panic!("unexpected LoadRows after SetSwitch: {other:?}"),
     }
 
-    // 4. Undo reverses the journaled created file directly via flat3d_inject::undo::undo_game.
+    // 4. SetLiveControl writes the per-game live record, clamped to the recipe range and counted.
+    match engine::perform_at(
+        &paths,
+        Effect::SetLiveControl {
+            appid: 870780,
+            depth: Some(55),
+            stereo_3d: None,
+            sbs: Some(false),
+        },
+    ) {
+        Message::LiveControlSaved(Ok(())) => {}
+        other => panic!("unexpected SetLiveControl outcome: {other:?}"),
+    }
+    let record_path =
+        flat3d_inject::live_control::record_path(&paths.live_dir(), &StoreKey::Steam(870780));
+    let record = flat3d_inject::live_control::read(&record_path)
+        .unwrap()
+        .expect("the control record is written");
+    assert_eq!(record.depth, 55);
+    assert!(record.stereo_3d);
+    assert!(!record.sbs);
+    assert_eq!(record.seq, 2, "depth and SBS bumped the counter twice");
+    match engine::perform_at(
+        &paths,
+        Effect::LoadRows {
+            filter: "all".into(),
+        },
+    ) {
+        Message::Games(games_page::Msg::Rows(Ok(rows))) => {
+            assert_eq!(rows[0].depth, 55);
+            assert!(rows[0].stereo_3d);
+            assert!(!rows[0].sbs);
+            assert_eq!(rows[0].control_seq, 2);
+        }
+        other => panic!("unexpected LoadRows after SetLiveControl: {other:?}"),
+    }
+
+    // 4b. The saved depth survives a relaunch: a fresh read of the record keeps it (M41).
+    let relaunched = flat3d_inject::live_control::read_or(
+        &record_path,
+        &flat3d_inject::recipes::DepthRange::default(),
+    );
+    assert_eq!(relaunched.depth, 55);
+
+    // 5. Undo reverses the journaled created file directly via flat3d_inject::undo::undo_game.
     match engine::perform_at(&paths, Effect::Undo(870780)) {
         Message::Games(games_page::Msg::UndoDone(Ok(summary))) => {
             assert!(!summary.is_empty());
@@ -395,7 +540,7 @@ fn engine_perform_at_executes_all_effects_in_process_without_cli() {
         other => panic!("unexpected Undo outcome: {other:?}"),
     }
 
-    // 5. RunSetup(Doctor) executes in-process and returns a structured DoctorReport.
+    // 6. RunSetup(Doctor) executes in-process and returns a structured DoctorReport.
     match engine::perform_at(&paths, Effect::RunSetup(setup_page::SetupKind::Doctor)) {
         Message::Setup(setup_page::Msg::Done(Ok(report))) => {
             assert!(report.checks.iter().any(|c| c.name == "glasses" && c.ok));
@@ -404,7 +549,7 @@ fn engine_perform_at_executes_all_effects_in_process_without_cli() {
         other => panic!("unexpected RunSetup outcome: {other:?}"),
     }
 
-    // 6. LoadLogs merges run.log and active run record directly.
+    // 7. LoadLogs merges run.log and active run record directly.
     match engine::perform_at(&paths, Effect::LoadLogs) {
         Message::Logs(logs_page::Msg::Lines(lines)) => {
             assert!(lines.iter().any(|l| l.contains("launched 870780 in 3d")));
@@ -425,6 +570,15 @@ fn worker_stopped_routes_errors_to_matching_page_messages() {
     assert!(matches!(
         engine::worker_stopped(&Effect::LoadLogs),
         Message::Logs(logs_page::Msg::Failed(ref msg)) if msg == desktop::WORKER_STOPPED
+    ));
+    assert!(matches!(
+        engine::worker_stopped(&Effect::SetLiveControl {
+            appid: 1,
+            depth: Some(10),
+            stereo_3d: None,
+            sbs: None
+        }),
+        Message::LiveControlSaved(Err(ref msg)) if msg == desktop::WORKER_STOPPED
     ));
 }
 
@@ -625,6 +779,7 @@ fn all_page_views_and_glasses_banner_build() {
     app.glasses_notice =
         Some(desktop::mid_game_mode_change_notice(GlassesState::ThreeD).to_string());
     let _ = view_glasses(&app);
+    app.games.rows = vec![sample_game_row(1, true), sample_game_row(2, false)];
     let _ = flat3d_app::view_games::view(&app.games);
     let _ = flat3d_app::view_setup::view(&app.setup);
     let _ = flat3d_app::view_logs::view(&app.logs);

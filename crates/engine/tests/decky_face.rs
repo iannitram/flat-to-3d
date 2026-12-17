@@ -225,6 +225,7 @@ fn decky_error_codes_and_type_mirrors_match_rust() {
                 status: "works-now".into(),
                 status_label: "Works now".into(),
                 status_colour: "#2e9e5b".into(),
+                has_recipe: true,
                 switch_on: true,
                 plays_3d: true,
                 flat_reason: None,
