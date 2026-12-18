@@ -48,11 +48,12 @@ struct Config {
     bool eye_map_look{true};  // #488: eyes take the world map's look (view+0x1e30) while it is open
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
-    // Resting the primary view (primary + 0x13f8 = 0) skips its display pipeline,
-    // leaving the Coherent UI overlay target empty and rendering menus right-eye only.
-    // Opt in via `rest_main_view = true` in sm2vr-sbs.ini if desired.
-    bool rest_main_view{false};
+    // Resting the primary view (primary + 0x13f8 = 0) skips primary 3D scene geometry for ~54-60 fps;
+    // rest_main_view_ui re-enqueues PrepareSrgbOverlay (0xaf) and Coherent UI (0xc6) in SubmitScene
+    // so menus and HUD remain populated in both eyes (#524).
+    bool rest_main_view{true};
     bool rest_main_view_marks{true};
+    bool rest_main_view_ui{true};  // #524: keep primary overlay/Coherent UI enqueued while rested
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -192,6 +193,8 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.rest_main_view = (val == "true" || val == "1" || val == "yes");
         } else if (key == "rest_main_view_marks") {
             cfg.rest_main_view_marks = !(val == "false" || val == "0" || val == "no");
+        } else if (key == "rest_main_view_ui") {
+            cfg.rest_main_view_ui = !(val == "false" || val == "0" || val == "no");
 
 
         }
