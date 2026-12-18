@@ -59,12 +59,18 @@ DXGI_FORMAT ResolveViewFormat(DXGI_FORMAT fmt) noexcept {
 
 struct Ds2UiOverlayPass {
     static constexpr std::size_t kRingSize = 3;
+    static constexpr std::size_t kMaxBackBuffers = 4;
 
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12RootSignature> root_sig;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> srv_heap;
     ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    UINT srv_inc = 0;
+    UINT rtv_inc = 0;
+    ID3D12Resource* cached_srv_ui[kRingSize]{};
+    DXGI_FORMAT cached_srv_fmt[kRingSize]{};
+    ID3D12Resource* cached_rtv_bb[kMaxBackBuffers]{};
     ComPtr<ID3D12CommandAllocator> allocators[kRingSize];
     ComPtr<ID3D12GraphicsCommandList> cmd_list;
     ComPtr<ID3D12Fence> fence;
@@ -89,22 +95,25 @@ struct Ds2UiOverlayPass {
         }
         if (!srv_heap) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
-            hd.NumDescriptors = 1;
+            hd.NumDescriptors = static_cast<UINT>(kRingSize);
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap)))) {
                 failed = true;
                 return false;
             }
+            srv_inc = device->GetDescriptorHandleIncrementSize(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
         if (!rtv_heap) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
-            hd.NumDescriptors = 1;
+            hd.NumDescriptors = static_cast<UINT>(kMaxBackBuffers);
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
             if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap)))) {
                 failed = true;
                 return false;
             }
+            rtv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         }
         if (!allocators[0]) {
             for (std::size_t i = 0; i < kRingSize; ++i) {
@@ -193,7 +202,9 @@ struct Ds2UiOverlayPass {
             "Texture2D<float4> ui_tex : register(t0);\n"
             "SamplerState samp_lin : register(s0);\n"
             "float4 ps_main(VSOut i) : SV_Target {\n"
-            "    return ui_tex.Sample(samp_lin, float2(0.25 + i.uv.x * 0.5, i.uv.y));\n"
+            "    float4 c = ui_tex.Sample(samp_lin, float2(0.25 + i.uv.x * 0.5, i.uv.y));\n"
+            "    if (c.a < (1.0 / 255.0)) discard;\n"
+            "    return c;\n"
             "}\n";
         ComPtr<ID3DBlob> vs, ps, err;
         if (FAILED(compile_fn(kHlsl, sizeof(kHlsl) - 1, nullptr, nullptr, nullptr, "vs_main",
@@ -253,19 +264,30 @@ struct Ds2UiOverlayPass {
         if (FAILED(allocators[slot]->Reset())) return;
         if (FAILED(cmd_list->Reset(allocators[slot].Get(), pso.Get()))) return;
 
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
-        srvd.Format = ResolveViewFormat(ui_desc.Format);
-        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvd.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(ui, &srvd,
-                                         srv_heap->GetCPUDescriptorHandleForHeapStart());
+        const DXGI_FORMAT srv_fmt = ResolveViewFormat(ui_desc.Format);
+        D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap->GetCPUDescriptorHandleForHeapStart();
+        srv_cpu.ptr += static_cast<SIZE_T>(slot) * srv_inc;
+        if (cached_srv_ui[slot] != ui || cached_srv_fmt[slot] != srv_fmt) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format = srv_fmt;
+            srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srvd.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(ui, &srvd, srv_cpu);
+            cached_srv_ui[slot] = ui;
+            cached_srv_fmt[slot] = srv_fmt;
+        }
 
-        D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
-        rtvd.Format = rtv_format;
-        rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
-        device->CreateRenderTargetView(bb.Get(), &rtvd, rtv);
+        const UINT rtv_slot = bb_idx % static_cast<UINT>(kMaxBackBuffers);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += static_cast<SIZE_T>(rtv_slot) * rtv_inc;
+        if (cached_rtv_bb[rtv_slot] != bb.Get()) {
+            D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+            rtvd.Format = rtv_format;
+            rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device->CreateRenderTargetView(bb.Get(), &rtvd, rtv);
+            cached_rtv_bb[rtv_slot] = bb.Get();
+        }
 
         D3D12_RESOURCE_BARRIER barriers[2]{};
         barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -284,7 +306,9 @@ struct Ds2UiOverlayPass {
         ID3D12DescriptorHeap* heaps[] = {srv_heap.Get()};
         cmd_list->SetDescriptorHeaps(1, heaps);
         cmd_list->SetGraphicsRootSignature(root_sig.Get());
-        cmd_list->SetGraphicsRootDescriptorTable(0, srv_heap->GetGPUDescriptorHandleForHeapStart());
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap->GetGPUDescriptorHandleForHeapStart();
+        srv_gpu.ptr += static_cast<UINT64>(slot) * srv_inc;
+        cmd_list->SetGraphicsRootDescriptorTable(0, srv_gpu);
         cmd_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
