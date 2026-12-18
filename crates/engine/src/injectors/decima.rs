@@ -265,6 +265,7 @@ fn decima_route_env() -> RouteEnv {
     RouteEnv {
         env: vec![("WINEDLLOVERRIDES".into(), "version=n,b".into())],
         unset: Vec::new(),
+        args: Vec::new(),
     }
 }
 

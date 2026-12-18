@@ -38,6 +38,7 @@ fn prepare_with_route_merges_winedlloverrides_and_sets_proton_service() {
         Ok(RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), "dxgi=b".into())],
             unset: vec!["XR_RUNTIME_JSON".into()],
+            args: Vec::new(),
         })
     };
     let launch = prepare_with_route(

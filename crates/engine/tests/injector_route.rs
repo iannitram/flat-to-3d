@@ -33,6 +33,8 @@ fn registered_routes_resolve_by_exact_id_only() {
             "decima",
             "glacier",
             "ac7-sbs",
+            "mafia",
+            "alters",
         ]
     );
     for id in [
@@ -43,6 +45,8 @@ fn registered_routes_resolve_by_exact_id_only() {
         "decima",
         "glacier",
         "ac7-sbs",
+        "mafia",
+        "alters",
     ] {
         assert_eq!(find_route(id).map(|r| r.id()), Some(id));
     }
@@ -79,6 +83,8 @@ fn a_safe_works_now_recipe_with_an_exact_route_is_injectable() {
         "decima",
         "glacier",
         "ac7-sbs",
+        "mafia",
+        "alters",
     ] {
         assert_eq!(
             check_injectable(&recipe(Some(id), "any description", "works-now", "yes")),
@@ -98,6 +104,8 @@ fn stereo_route_never_chooses_a_route_when_route_id_is_missing() {
         "decima",
         "glacier",
         "ac7-sbs",
+        "mafia",
+        "alters",
         "build: port spidy stereo screen",
         "none",
     ] {

@@ -991,6 +991,7 @@ pub fn apply_in(
         RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), env_value.into())],
             unset: Vec::new(),
+            args: Vec::new(),
         },
     ))
 }

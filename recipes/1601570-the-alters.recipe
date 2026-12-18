@@ -1,0 +1,25 @@
+# The Alters (Steam appid 1601570, store key steam:1601570)
+#
+# Outside 1.0 (#490, #498, #520): two real views per frame via UE 5.5 stereo emulation
+# (`-emulatestereo -windowed -ResX=3840 -ResY=1080`) + cross-compiled dxgi.dll proxy
+# (`tools/build-win.sh --alters --install`) supplying live game camera FOV, symmetric IPD,
+# off-axis convergence, and D3D12 backbuffer dual-viewport per-eye HUD replay for Xreal One Pro.
+
+name: The Alters
+stereo-status: works-now
+route: alters
+stereo-route: works-now: dxgi proxy for UE5 stereo emulation + per-eye HUD, full sbs 3840x1080
+stereo-engine: unreal
+stereo-api: dx12
+stereo-mod: none
+stereo-free: yes
+stereo-safe: yes
+stereo-checked: 2026-12-17
+depth-min: 0
+depth-max: 100
+depth-default: 64
+alters-exe-dir: TheAlters/Binaries/Win64
+alters-ipd-mm: 64.0
+alters-convergence-m: 3.0
+alters-fov-from-game: yes
+alters-hud-sbs: yes

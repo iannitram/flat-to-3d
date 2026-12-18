@@ -120,6 +120,7 @@ fn flat3d_journal_round_trips_all_entry_kinds_and_rejects_legacy_undo_v1() {
         RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), "d3d11,nvapi64=n,b\n\r\\".into())],
             unset: vec!["XR_RUNTIME_JSON".into()],
+            args: Vec::new(),
         },
     );
     journal.set_launch_options(

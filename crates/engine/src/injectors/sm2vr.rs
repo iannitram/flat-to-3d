@@ -150,6 +150,7 @@ pub fn route_env() -> RouteEnv {
     RouteEnv {
         env: vec![("WINEDLLOVERRIDES".into(), "version=n,b".into())],
         unset: vec!["XR_RUNTIME_JSON".into()],
+        args: Vec::new(),
     }
 }
 

@@ -112,6 +112,7 @@ fn journal_applied_route_round_trips_escaped_fields() {
     let env = RouteEnv {
         env: vec![("K\t".into(), "V\n\\".into())],
         unset: vec!["U".into()],
+        args: Vec::new(),
     };
     let mut journal = Journal::steam(42);
     journal.set_applied_route("uevr", settings.clone(), env.clone());
@@ -280,6 +281,7 @@ impl RouteHandler for FakeRoute {
         let env = RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), format!("{stem}=n,b"))],
             unset: Vec::new(),
+            args: Vec::new(),
         };
         Ok((journal, env))
     }

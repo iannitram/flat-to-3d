@@ -566,6 +566,9 @@ impl Journal {
             for k in &applied.env.unset {
                 text.push_str(&format!("unset\t{}\n", escape(k)));
             }
+            for a in &applied.env.args {
+                text.push_str(&format!("arg\t{}\n", escape(a)));
+            }
         }
         for entry in &self.entries {
             match entry {
@@ -676,6 +679,11 @@ impl Journal {
                     env.unset.push(unescape(k));
                 }
                 ["unset", ..] => return Err("bad unset line".to_string()),
+                ["arg", a] => {
+                    has_route_fields = true;
+                    env.args.push(unescape(a));
+                }
+                ["arg", ..] => return Err("bad arg line".to_string()),
                 ["created-file", p] if !p.is_empty() => {
                     entries.push(JournalEntry::CreatedFile(PathBuf::from(unescape(p))));
                 }

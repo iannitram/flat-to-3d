@@ -48,6 +48,8 @@ use std::path::Path;
 
 /// ACE COMBAT 7: SKIES UNKNOWN (`ac7-sbs`) clean-room UE 4.18 `IStereoRendering` `version.dll` proxy.
 pub mod ac7;
+/// The Alters (UE5 DX12) `dxgi.dll` stereo emulation proxy and `flat3d-alters.ini` staging.
+pub mod alters;
 /// Alan Wake 2 (Northlight engine) `renderer.ini` JSON patcher and `version.dll` proxy staging.
 pub mod aw2;
 /// DEATH STRANDING 2: ON THE BEACH (Decima engine) `version.dll` proxy and `flat3d-decima.ini` staging.
@@ -58,6 +60,8 @@ pub mod fetch;
 pub mod geo11;
 /// 007 First Light (Glacier engine) `Retail/dinput8.dll` stereo3d plugin and `flat3d-glacier.ini` staging.
 pub mod glacier;
+/// Mafia: The Old Country (UE5 DX12) `dxgi.dll` stereo emulation proxy and `flat3d-mafia.ini` staging.
+pub mod mafia;
 /// Marvel's Spider-Man 2 (`sm2vr-sbs`) OpenXR-free `version.dll` proxy and `sm2vr-sbs.ini` staging.
 pub mod sm2vr;
 /// UEVR Unreal Engine 4/5 injector staging (`config.txt`, `PROTON_REMOTE_DEBUG_CMD`, `Z:\` DLL paths).
@@ -74,6 +78,9 @@ pub struct RouteEnv {
     /// Inherited environment variable names that must be unset before starting Proton (e.g.,
     /// `XR_RUNTIME_JSON` so host OpenXR runtimes do not hijack UEVR's bundled `openxr_loader.dll`).
     pub unset: Vec<String>,
+    /// Extra command-line arguments appended to the game invocation only when launching in 3D
+    /// (e.g., `-emulatestereo -windowed -ResX=3840 -ResY=1080` for UE5 stereo emulation).
+    pub args: Vec<String>,
 }
 
 /// Arguments passed to [`RouteHandler::apply`] when staging a stereo route on disk.
@@ -124,7 +131,7 @@ pub trait RouteHandler: Sync {
 }
 
 /// Built-in stereo route handlers registered in the engine (`uevr`, `geo11`, `aw2`, `sm2vr-sbs`,
-/// `decima`, `glacier`, `ac7-sbs`).
+/// `decima`, `glacier`, `ac7-sbs`, `mafia`, `alters`).
 pub const ROUTES: &[&dyn RouteHandler] = &[
     &uevr::ROUTE,
     &geo11::ROUTE,
@@ -133,6 +140,8 @@ pub const ROUTES: &[&dyn RouteHandler] = &[
     &decima::ROUTE,
     &glacier::ROUTE,
     &ac7::ROUTE,
+    &mafia::ROUTE,
+    &alters::ROUTE,
 ];
 
 /// Looks up a [`RouteHandler`] by exact `id` inside a caller-supplied `routes` slice.
