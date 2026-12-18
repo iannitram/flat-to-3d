@@ -232,8 +232,14 @@ pub fn exec_spec_with(plan: &Plan, argv: &[String], route: &RouteEnv) -> ExecSpe
             unset.push(key.clone());
         }
     }
+    let mut final_argv = argv.to_vec();
+    for arg in &route.args {
+        if !final_argv.contains(arg) {
+            final_argv.push(arg.clone());
+        }
+    }
     ExecSpec {
-        argv: argv.to_vec(),
+        argv: final_argv,
         env,
         unset,
     }

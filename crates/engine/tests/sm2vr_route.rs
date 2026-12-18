@@ -132,6 +132,7 @@ fn sm2vr_apply_and_undo_restore_clean_game_folder_byte_for_byte() {
         RouteEnv {
             env: vec![("WINEDLLOVERRIDES".into(), "version=n,b".into())],
             unset: vec!["XR_RUNTIME_JSON".into()],
+            args: Vec::new(),
         }
     );
     assert_eq!(

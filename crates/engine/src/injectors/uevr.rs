@@ -511,6 +511,7 @@ pub fn apply_with_profile(
             debug_cmd(&injector, &extras.exe_stem, extras.delay_s, &dir),
         )],
         unset: vec!["XR_RUNTIME_JSON".into()],
+        args: Vec::new(),
     };
     let applied = Applied {
         record: journal,

@@ -188,6 +188,7 @@ pub fn three_d_env(route_id: &str, injector: &RouteEnv) -> RouteEnv {
     RouteEnv {
         env: spec.env,
         unset: spec.unset,
+        args: spec.argv,
     }
 }
 

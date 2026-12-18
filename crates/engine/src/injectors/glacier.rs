@@ -236,6 +236,7 @@ pub fn glacier_route_env() -> RouteEnv {
     RouteEnv {
         env: vec![("WINEDLLOVERRIDES".into(), "dinput8=n,b".into())],
         unset: Vec::new(),
+        args: Vec::new(),
     }
 }
 
