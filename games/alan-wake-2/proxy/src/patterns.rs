@@ -52,6 +52,8 @@ pub const DEVICE_PRESENT_CALLSITE_PATTERN: &str =
 /// `docs/hooks/epic-alan-wake-2.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookId {
+    /// `rend::RendererInterface::renderWorld` (view setup + `renderWorldInternal` dispatcher)
+    RenderWorld,
     /// `rend::RendererInterface::renderWorldInternal(const View&, const View&, DirectionalLight*, const FrameCapture&)`
     RenderWorldInternal,
     /// `rend::View::setWorldToView`
@@ -87,6 +89,20 @@ pub struct HookSpec {
     /// to relocate into an executable trampoline when installing an x64 indirect jump.
     pub prologue_len: usize,
 }
+
+/// Row 0 (`verified`): `rend::RendererInterface::renderWorld`.
+/// Prologue instructions (`15` bytes, position-independent):
+/// `48 8B C4` (`mov rax, rsp`, 3B) + `4C 89 48 20` (`mov [rax+0x20], r9`, 4B) +
+/// `4C 89 40 18` (`mov [rax+0x18], r8`, 4B) + `55 53 56 57` (`push rbp/rbx/rsi/rdi`, 4B).
+pub const RENDER_WORLD: HookSpec = HookSpec {
+    id: HookId::RenderWorld,
+    symbol: "rend::RendererInterface::renderWorld",
+    step: "W4",
+    rva: 0x2267230,
+    pattern:
+        "48 8B C4 4C 89 48 20 4C 89 40 18 55 53 56 57 41 54 41 55 41 56 41 57 48 8D A8 48 F5 FF FF",
+    prologue_len: 15,
+};
 
 /// Row 1 (`verified`): `rend::RendererInterface::renderWorldInternal`.
 /// Prologue instructions (`15` bytes, position-independent):
@@ -190,8 +206,9 @@ pub const SWAPCHAIN_CREATE_FN: HookSpec = HookSpec {
     prologue_len: 15,
 };
 
-/// Complete array of all 8 `verified` hook points in `docs/hooks/epic-alan-wake-2.md`.
-pub const VERIFIED_HOOKS: [HookSpec; 8] = [
+/// Complete array of all 9 `verified` hook points in `docs/hooks/epic-alan-wake-2.md`.
+pub const VERIFIED_HOOKS: [HookSpec; 9] = [
+    RENDER_WORLD,
     RENDER_WORLD_INTERNAL,
     REND_VIEW_SET_WORLD_TO_VIEW,
     M_VIEW_SET_WORLD_TO_VIEW,
@@ -474,6 +491,7 @@ impl MaskedPattern {
 /// prologue signature checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedHooks {
+    pub render_world: usize,
     pub render_world_internal: usize,
     pub rend_view_set_world_to_view: usize,
     pub m_view_set_world_to_view: usize,
@@ -577,6 +595,7 @@ pub fn verify_mapped_signatures(mapped_image: &[u8]) -> Result<VerifiedHooks, Ve
         });
     }
     Ok(VerifiedHooks {
+        render_world: RENDER_WORLD.rva,
         render_world_internal: RENDER_WORLD_INTERNAL.rva,
         rend_view_set_world_to_view: REND_VIEW_SET_WORLD_TO_VIEW.rva,
         m_view_set_world_to_view: M_VIEW_SET_WORLD_TO_VIEW.rva,
@@ -631,8 +650,8 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_verified_hooks_parse_and_have_safe_x64_trampoline_prologues() {
-        assert_eq!(VERIFIED_HOOKS.len(), 8);
+    fn all_verified_hooks_parse_and_have_safe_x64_trampoline_prologues() {
+        assert_eq!(VERIFIED_HOOKS.len(), 9);
         for spec in &VERIFIED_HOOKS {
             let pat = MaskedPattern::parse(spec.pattern).expect(spec.symbol);
             assert!(
@@ -686,8 +705,8 @@ mod tests {
             }
         );
 
-        // Synthetic mapped image seeded with all 8 verified prologues + Present callsite.
-        let image_len = RENDER_WORLD_INTERNAL.rva + 256;
+        // Synthetic mapped image seeded with all 9 verified prologues + Present callsite.
+        let image_len = RENDER_WORLD.rva + 256;
         let mut image = vec![0xCCu8; image_len];
         for spec in &VERIFIED_HOOKS {
             let bytes = assemble_literal(spec.pattern);

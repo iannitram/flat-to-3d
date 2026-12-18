@@ -692,6 +692,7 @@ const MAX_TRACKED_VIEWS_PER_FRAME: usize = 16;
 pub struct StereoStateMachine {
     config: StereoConfig,
     mode: ShiftMode,
+    two_view_eye: Option<Eye>,
     frame_index: u64,
     prev_eye_views: [Option<(ViewVerifiedSnapshot, f64)>; 2],
     shifted_views: [usize; MAX_TRACKED_VIEWS_PER_FRAME],
@@ -706,6 +707,7 @@ impl StereoStateMachine {
         Self {
             config,
             mode,
+            two_view_eye: None,
             frame_index: 0,
             prev_eye_views: [None, None],
             shifted_views: [0; MAX_TRACKED_VIEWS_PER_FRAME],
@@ -731,8 +733,8 @@ impl StereoStateMachine {
         self.frame_index
     }
 
-    /// Returns the active [`Eye`] for the current frame, or `None` in [`ShiftMode::Flat`] or when
-    /// disabled.
+    /// Returns the active [`Eye`] for the current frame or two-view pass, or `None` in
+    /// [`ShiftMode::Flat`] or when disabled.
     #[must_use]
     pub const fn active_eye(&self) -> Option<Eye> {
         if !self.config.enabled {
@@ -742,7 +744,16 @@ impl StereoStateMachine {
             ShiftMode::Flat => None,
             ShiftMode::LeftOnly => Some(Eye::Left),
             ShiftMode::RightOnly => Some(Eye::Right),
+            ShiftMode::TwoView => self.two_view_eye,
         }
+    }
+
+    /// Sets the active eye pass inside [`ShiftMode::TwoView`] (`Some(Eye::Left)` for pass 1,
+    /// `Some(Eye::Right)` for pass 2, `None` after both passes) and resets per-pass deduplication
+    /// so both eyes shift cleanly within the same frame (`#300`).
+    pub fn set_two_view_eye(&mut self, eye: Option<Eye>) {
+        self.two_view_eye = eye;
+        self.shifted_views_len = 0;
     }
 
     /// Cycles [`ShiftMode`] via `VK_F8` (`LeftOnly -> Flat -> RightOnly -> LeftOnly`) and
@@ -762,6 +773,7 @@ impl StereoStateMachine {
     pub fn set_mode(&mut self, next: ShiftMode) {
         if self.mode != next {
             self.mode = next;
+            self.two_view_eye = None;
             self.prev_eye_views = [None, None];
             self.shifted_views_len = 0;
         }

@@ -34,12 +34,15 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
-use crate::config::{StereoConfig, CONFIG_FILENAME};
+use crate::config::{ShiftMode, StereoConfig, CONFIG_FILENAME};
 use crate::patterns::{
-    self, HookSpec, DEVICE_PRESENT_FN, RENDER_WORLD_INTERNAL, REND_VIEW_SET_VIEW_TO_WORLD,
-    REND_VIEW_SET_WORLD_TO_VIEW, SET_VIEW_TO_CLIP, SWAPCHAIN_CREATE_FN, X64_ABS_JMP_LEN,
+    self, HookSpec, DEVICE_PRESENT_FN, RENDER_WORLD, RENDER_WORLD_INTERNAL,
+    REND_VIEW_SET_VIEW_TO_WORLD, REND_VIEW_SET_WORLD_TO_VIEW, SET_VIEW_TO_CLIP,
+    SWAPCHAIN_CREATE_FN, X64_ABS_JMP_LEN,
 };
-use crate::view_stereo::{enter_render_world_internal, StereoStateMachine, MIN_VIEW_SPAN_BYTES};
+use crate::view_stereo::{
+    enter_render_world_internal, Eye, StereoStateMachine, MIN_VIEW_SPAN_BYTES,
+};
 
 /// Win32 `DLL_PROCESS_ATTACH` reason code.
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -96,7 +99,15 @@ static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 static STEREO_STATE: OnceLock<Mutex<StereoStateMachine>> = OnceLock::new();
 
 /// Trampoline function pointers invoking the relocated original Northlight prologues.
+const PAGE_READWRITE: u32 = 0x04;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+
+static ORIG_DEVICE_IO_CONTROL: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_SSD_SPOOF: AtomicBool = AtomicBool::new(false);
+static ORIG_RENDER_WORLD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RENDER_WORLD_INTERNAL: AtomicUsize = AtomicUsize::new(0);
+static TWO_VIEW_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ORIG_SET_WORLD_TO_VIEW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_VIEW_TO_WORLD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_VIEW_TO_CLIP: AtomicUsize = AtomicUsize::new(0);
@@ -114,6 +125,18 @@ static GET_ASYNC_KEY_STATE_FN: AtomicUsize = AtomicUsize::new(0);
 /// Last swapchain seen at `Present`, so changes are logged once.
 static SWAPCHAIN_TRACKER: OnceLock<Mutex<SwapchainTracker>> = OnceLock::new();
 
+type DeviceIoControlFn = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    *const c_void,
+    u32,
+    *mut c_void,
+    u32,
+    *mut u32,
+    *mut c_void,
+) -> i32;
+type RenderWorldFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const c_void) -> u64;
 type RenderWorldInternalFn = unsafe extern "C" fn(
     this: *mut c_void,
     current_view: *mut u8,
@@ -313,6 +336,20 @@ fn install_northlight_hooks() {
         return;
     }
 
+    // SAFETY: `GetModuleHandleW(null)` returns the base address of the host `.exe` image.
+    let module_base = unsafe { GetModuleHandleW(ptr::null()) }.cast::<u8>();
+    // SAFETY: `module_base` points to the live PE64 image of `AlanWake2.exe`.
+    let Some(image_size) = (unsafe { read_pe_size_of_image(module_base) }) else {
+        log_line("flat3d-aw2-proxy: could not parse PE64 SizeOfImage; running flat");
+        return;
+    };
+    // Patch `DeviceIoControl` IAT early so Wine/Proton `Z:\` never triggers the false-positive
+    // "Game Installed on HDD" warning even before the 61 MB SHA-256 read completes.
+    // SAFETY: `module_base` and `image_size` describe the live PE64 image.
+    unsafe {
+        install_ssd_seek_penalty_iat_hook(module_base, image_size);
+    }
+
     let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
     let config = load_runtime_config(exe_dir);
     if !config.enabled {
@@ -331,13 +368,6 @@ fn install_northlight_hooks() {
         }
     };
 
-    // SAFETY: `GetModuleHandleW(null)` returns the base address of the host `.exe` image.
-    let module_base = unsafe { GetModuleHandleW(ptr::null()) }.cast::<u8>();
-    // SAFETY: `module_base` points to the live PE64 image of `AlanWake2.exe`.
-    let Some(image_size) = (unsafe { read_pe_size_of_image(module_base) }) else {
-        log_line("flat3d-aw2-proxy: could not parse PE64 SizeOfImage; running flat");
-        return;
-    };
     // SAFETY: `[module_base .. module_base + image_size)` is the mapped module virtual span.
     let mapped_image = unsafe { std::slice::from_raw_parts(module_base, image_size) };
 
@@ -374,6 +404,15 @@ fn install_northlight_hooks() {
     // and each `prologue_len` (`15..=19`) is instruction-aligned with zero RIP-relative operands.
     let result = unsafe {
         (|| -> Result<(), String> {
+            let t_rw = install_detour(
+                module_base,
+                &RENDER_WORLD,
+                detour_render_world as *const () as usize,
+                slab,
+                &mut slab_offset,
+            )?;
+            ORIG_RENDER_WORLD.store(t_rw, Ordering::Release);
+
             let t_rwi = install_detour(
                 module_base,
                 &RENDER_WORLD_INTERNAL,
@@ -440,9 +479,10 @@ fn install_northlight_hooks() {
 
     match result {
         Ok(()) => log_line(&format!(
-            "flat3d-aw2-proxy: verified Epic {} SHA-256 {}; installed Northlight hooks (rwi=0x{:x}, w2v=0x{:x}, v2w=0x{:x}, v2c=0x{:x}, present=0x{:x}, swapchain=0x{:x}) mode={} ipd_mm={:.1} conv_m={:.2}",
+            "flat3d-aw2-proxy: verified Epic {} SHA-256 {}; installed Northlight hooks (rw=0x{:x}, rwi=0x{:x}, w2v=0x{:x}, v2w=0x{:x}, v2c=0x{:x}, present=0x{:x}, swapchain=0x{:x}) mode={} ipd_mm={:.1} conv_m={:.2}",
             patterns::EXPECTED_EPIC_BUILD,
             patterns::EXPECTED_EXE_SHA256,
+            verified.render_world,
             verified.render_world_internal,
             verified.rend_view_set_world_to_view,
             verified.rend_view_set_view_to_world,
@@ -455,6 +495,191 @@ fn install_northlight_hooks() {
         )),
         Err(err) => log_line(&format!("flat3d-aw2-proxy: detour install error: {err}")),
     }
+}
+
+/// Intercepts `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty`) and reports
+/// `IncursSeekPenalty = false` so Wine/Proton `Z:\` mounts on NVMe never trigger Alan Wake 2's
+/// false-positive "Game Installed on HDD" warning.
+unsafe extern "system" fn detour_device_io_control(
+    h_device: *mut c_void,
+    io_control_code: u32,
+    in_buffer: *const c_void,
+    in_buffer_size: u32,
+    out_buffer: *mut c_void,
+    out_buffer_size: u32,
+    bytes_returned: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    if io_control_code == IOCTL_STORAGE_QUERY_PROPERTY
+        && !in_buffer.is_null()
+        && in_buffer_size >= 8
+        && !out_buffer.is_null()
+        && out_buffer_size >= 12
+    {
+        let property_id = ptr::read_unaligned(in_buffer.cast::<u32>());
+        if property_id == STORAGE_DEVICE_SEEK_PENALTY_PROPERTY {
+            #[repr(C)]
+            struct DeviceSeekPenaltyDescriptor {
+                version: u32,
+                size: u32,
+                incurs_seek_penalty: u8,
+                _pad: [u8; 3],
+            }
+            let desc = DeviceSeekPenaltyDescriptor {
+                version: 12,
+                size: 12,
+                incurs_seek_penalty: 0,
+                _pad: [0; 3],
+            };
+            ptr::write_unaligned(out_buffer.cast::<DeviceSeekPenaltyDescriptor>(), desc);
+            if !bytes_returned.is_null() {
+                ptr::write_unaligned(bytes_returned, 12);
+            }
+            if !LOGGED_SSD_SPOOF.swap(true, Ordering::AcqRel) {
+                log_line(
+                    "flat3d-aw2-proxy: reported IncursSeekPenalty=false (SSD/NVMe) for StorageDeviceSeekPenaltyProperty",
+                );
+            }
+            return 1;
+        }
+    }
+    let orig_addr = ORIG_DEVICE_IO_CONTROL.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return 0;
+    }
+    let orig: DeviceIoControlFn = std::mem::transmute(orig_addr);
+    orig(
+        h_device,
+        io_control_code,
+        in_buffer,
+        in_buffer_size,
+        out_buffer,
+        out_buffer_size,
+        bytes_returned,
+        overlapped,
+    )
+}
+
+/// Walks `AlanWake2.exe`'s PE64 import directory and patches `KERNEL32.dll!DeviceIoControl` to
+/// [`detour_device_io_control`].
+unsafe fn install_ssd_seek_penalty_iat_hook(module_base: *mut u8, image_size: usize) {
+    if module_base.is_null() || image_size < 0x1000 {
+        return;
+    }
+    let lfanew = ptr::read_unaligned(module_base.add(0x3c).cast::<u32>()) as usize;
+    if lfanew + 0x98 > image_size {
+        return;
+    }
+    // `IMAGE_DIRECTORY_ENTRY_IMPORT` is DataDirectory[1] at OptionalHeader+0x78 (`nt + 0x90`).
+    let import_rva = ptr::read_unaligned(module_base.add(lfanew + 0x90).cast::<u32>()) as usize;
+    if import_rva == 0 || import_rva + 20 > image_size {
+        return;
+    }
+    let mut desc_off = import_rva;
+    while desc_off + 20 <= image_size {
+        let orig_first_thunk =
+            ptr::read_unaligned(module_base.add(desc_off).cast::<u32>()) as usize;
+        let name_rva = ptr::read_unaligned(module_base.add(desc_off + 12).cast::<u32>()) as usize;
+        let first_thunk =
+            ptr::read_unaligned(module_base.add(desc_off + 16).cast::<u32>()) as usize;
+        if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        desc_off += 20;
+        if name_rva == 0 || name_rva >= image_size || first_thunk == 0 || first_thunk >= image_size
+        {
+            continue;
+        }
+        let dll_name = std::ffi::CStr::from_ptr(module_base.add(name_rva).cast()).to_string_lossy();
+        if !dll_name.eq_ignore_ascii_case("kernel32.dll") {
+            continue;
+        }
+        let mut oft = if orig_first_thunk != 0 {
+            orig_first_thunk
+        } else {
+            first_thunk
+        };
+        let mut ft = first_thunk;
+        while oft + 8 <= image_size && ft + 8 <= image_size {
+            let thunk = ptr::read_unaligned(module_base.add(oft).cast::<u64>());
+            if thunk == 0 {
+                break;
+            }
+            // Skip ordinal imports (bit 63 set).
+            if (thunk & (1u64 << 63)) == 0 {
+                let ibn_rva = thunk as usize;
+                if ibn_rva + 2 < image_size {
+                    let fn_name = std::ffi::CStr::from_ptr(module_base.add(ibn_rva + 2).cast())
+                        .to_string_lossy();
+                    if fn_name == "DeviceIoControl" {
+                        let slot = module_base.add(ft).cast::<usize>();
+                        let mut old_prot = 0u32;
+                        if VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old_prot) != 0 {
+                            let orig = ptr::read(slot);
+                            ORIG_DEVICE_IO_CONTROL.store(orig, Ordering::Release);
+                            ptr::write(slot, detour_device_io_control as *const () as usize);
+                            let mut tmp = 0u32;
+                            let _ = VirtualProtect(slot.cast(), 8, old_prot, &mut tmp);
+                            log_line(
+                                "flat3d-aw2-proxy: installed DeviceIoControl SSD seek-penalty IAT hook",
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            oft += 8;
+            ft += 8;
+        }
+    }
+}
+
+unsafe extern "C" fn detour_render_world(
+    this: *mut c_void,
+    frame_params: *mut c_void,
+    dir_light: *mut c_void,
+    frame_capture: *const c_void,
+) -> u64 {
+    let orig_addr = ORIG_RENDER_WORLD.load(Ordering::Acquire);
+    let orig: RenderWorldFn = std::mem::transmute(orig_addr);
+
+    let two_view = STEREO_STATE
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .is_some_and(|sm| sm.config().enabled && sm.mode() == ShiftMode::TwoView);
+
+    if !two_view {
+        return orig(this, frame_params, dir_light, frame_capture);
+    }
+
+    // W4 (#300, ruling 78): render both real views (Eye::Left then Eye::Right) in the same frame.
+    if let Some(lock) = STEREO_STATE.get() {
+        if let Ok(mut sm) = lock.lock() {
+            sm.set_two_view_eye(Some(Eye::Left));
+        }
+    }
+    let _left_ret = orig(this, frame_params, dir_light, frame_capture);
+
+    if let Some(lock) = STEREO_STATE.get() {
+        if let Ok(mut sm) = lock.lock() {
+            sm.set_two_view_eye(Some(Eye::Right));
+        }
+    }
+    let right_ret = orig(this, frame_params, dir_light, frame_capture);
+
+    if let Some(lock) = STEREO_STATE.get() {
+        if let Ok(mut sm) = lock.lock() {
+            sm.set_two_view_eye(None);
+        }
+    }
+    let frames = TWO_VIEW_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if frames == 1 || frames.is_multiple_of(300) {
+        log_line(&format!(
+            "flat3d-aw2-proxy: W4 two-view renderWorld frame={} (L+R rendered in same frame)",
+            frames
+        ));
+    }
+    right_ret
 }
 
 unsafe extern "C" fn detour_render_world_internal(
