@@ -10,6 +10,17 @@
 #     SHA-256 09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163
 #   - Safety (ruling 7): single-player only, zero anti-cheat, offline play supported
 #
+# Epic Linux Launcher (`com.epicgames.eglv2`) runtime quirks:
+#   - Auto-upgrading `compat/runtime/GE-Proton*` (e.g. `GE-Proton10-34` -> `GE-Proton11-14`)
+#     does not copy `$HOME/.config/epic-proton/user_settings.py` into the new runtime folder;
+#     without `DISABLE_LSFGVK=1`, `liblsfg-vk-layer.so` loads and spin-hangs `AlanWake2.exe`
+#     + `wineserver`.
+#   - Proton prefix upgrades can remove `system32/amdxcffx64.dll` (required when `FSR4_UPGRADE=1`
+#     is set in `user_settings.py`).
+#   - Any `"Game Installed on HDD"` popup is a harmless Wine `Z:\` false positive on Remedy's
+#     `StorageDeviceSeekPenaltyProperty` check inside the `epic` distrobox; clicking OK still runs
+#     from NVMe at full speed.
+#
 # Full-SBS settings for Xreal One Pro glasses (rulings 56, 57, 64, 66, 67, 78):
 #   - Display mode: Xreal One Pro in 3D mode (Full SBS, 3840x1080 @ 60.00 Hz, 1920x1080
 #     per eye); screen size, distance, and anchoring remain on the glasses

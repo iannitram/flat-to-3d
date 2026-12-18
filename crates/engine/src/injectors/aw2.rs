@@ -189,3 +189,186 @@ fn backup_path(path: &Path) -> PathBuf {
 fn io_error(action: &str, path: &Path, error: std::io::Error) -> String {
     format!("io: cannot {action} {}: {error}", path.display())
 }
+
+/// Epic Games Store artifact ID for *Alan Wake 2* (`com.epicgames.eglv2`).
+pub const EPIC_ARTIFACT_ID: &str = "dc9d2e595d0e4650b35d659f90d41059";
+
+/// Known Epic Games Launcher (`com.epicgames.eglv2`) runtime/prefix drift conditions for
+/// *Alan Wake 2*.
+///
+/// Note on the `"Game Installed on HDD"` popup: Remedy queries Windows'
+/// `StorageDeviceSeekPenaltyProperty`, which Wine inside the `epic` distrobox cannot resolve from
+/// an NVMe drive through `Z:\`; this is a harmless false positive and clicking OK runs from NVMe
+/// at full speed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpicRuntimeIssue {
+    /// A `GE-Proton*` runtime under `.local/share/com.epicgames.eglv2/compat/runtime/` is missing
+    /// `user_settings.py` while the master `.config/epic-proton/user_settings.py` exists (for
+    /// example after Epic auto-upgrades `GE-Proton10-34` -> `GE-Proton11-14`, dropping
+    /// `DISABLE_LSFGVK=1` so `liblsfg-vk-layer.so` spin-hangs `AlanWake2.exe` + `wineserver`).
+    MissingRuntimeUserSettings {
+        /// Runtime directory name (e.g. `"GE-Proton11-14"`).
+        runtime: String,
+    },
+    /// `user_settings.py` exists in the runtime folder but does not guard `DISABLE_LSFGVK`.
+    RuntimeUserSettingsMissingDisableLsfgvk {
+        /// Runtime directory name (e.g. `"GE-Proton11-14"`).
+        runtime: String,
+    },
+    /// Master `user_settings.py` enables `FSR4_UPGRADE`, but `system32/amdxcffx64.dll` is missing
+    /// from the compatdata prefix (for example wiped by a Proton prefix upgrade).
+    MissingFsr4Dll {
+        /// Expected `amdxcffx64.dll` path inside the prefix's `system32/`.
+        expected: PathBuf,
+    },
+}
+
+/// Checks Epic's `com.epicgames.eglv2` runtime directories and compatdata prefix under `home` for
+/// known *Alan Wake 2* runtime drift (`user_settings.py` missing in auto-upgraded `GE-Proton*`,
+/// missing `DISABLE_LSFGVK` guard, or missing `system32/amdxcffx64.dll` when `FSR4_UPGRADE` is
+/// enabled).
+pub fn check_epic_runtime_health(home: &Path, artifact_id: &str) -> Vec<EpicRuntimeIssue> {
+    let mut issues = Vec::new();
+    let master_path = home.join(".config/epic-proton/user_settings.py");
+    let Ok(master_text) = fs::read_to_string(&master_path) else {
+        return issues;
+    };
+
+    let runtime_root = home.join(".local/share/com.epicgames.eglv2/compat/runtime");
+    if let Ok(entries) = fs::read_dir(&runtime_root) {
+        let mut runtimes: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                (path.is_dir() && name.starts_with("GE-Proton")).then_some((name, path))
+            })
+            .collect();
+        runtimes.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (runtime, path) in runtimes {
+            let settings_path = path.join("user_settings.py");
+            match fs::read_to_string(&settings_path) {
+                Ok(text) => {
+                    if !text.contains("DISABLE_LSFGVK") {
+                        issues.push(EpicRuntimeIssue::RuntimeUserSettingsMissingDisableLsfgvk {
+                            runtime,
+                        });
+                    }
+                }
+                Err(_) => issues.push(EpicRuntimeIssue::MissingRuntimeUserSettings { runtime }),
+            }
+        }
+    }
+
+    if master_text.contains("FSR4_UPGRADE") {
+        let fsr4_dll = home
+            .join(".local/share/com.epicgames.eglv2/compat/compatdata")
+            .join(artifact_id)
+            .join("pfx/drive_c/windows/system32/amdxcffx64.dll");
+        if !fsr4_dll.is_file() {
+            issues.push(EpicRuntimeIssue::MissingFsr4Dll { expected: fsr4_dll });
+        }
+    }
+
+    issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_home(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("flat3d-aw2-health-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_healthy_home(home: &Path) {
+        let master = home.join(".config/epic-proton/user_settings.py");
+        fs::create_dir_all(master.parent().unwrap()).unwrap();
+        fs::write(
+            &master,
+            "user_settings = {'FSR4_UPGRADE': '1', 'DISABLE_LSFGVK': '1'}\n",
+        )
+        .unwrap();
+
+        let rt = home.join(".local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14");
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(
+            rt.join("user_settings.py"),
+            "user_settings = {'FSR4_UPGRADE': '1', 'DISABLE_LSFGVK': '1'}\n",
+        )
+        .unwrap();
+
+        let dll = home
+            .join(".local/share/com.epicgames.eglv2/compat/compatdata")
+            .join(EPIC_ARTIFACT_ID)
+            .join("pfx/drive_c/windows/system32/amdxcffx64.dll");
+        fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        fs::write(&dll, b"stub").unwrap();
+    }
+
+    #[test]
+    fn healthy_epic_runtime_reports_no_issues() {
+        let home = temp_home("ok");
+        seed_healthy_home(&home);
+        assert!(check_epic_runtime_health(&home, EPIC_ARTIFACT_ID).is_empty());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detects_missing_user_settings_in_upgraded_runtime() {
+        let home = temp_home("missing-settings");
+        seed_healthy_home(&home);
+        fs::remove_file(home.join(
+            ".local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/user_settings.py",
+        ))
+        .unwrap();
+        assert_eq!(
+            check_epic_runtime_health(&home, EPIC_ARTIFACT_ID),
+            vec![EpicRuntimeIssue::MissingRuntimeUserSettings {
+                runtime: "GE-Proton11-14".into(),
+            }]
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detects_missing_disable_lsfgvk_guard() {
+        let home = temp_home("missing-lsfg");
+        seed_healthy_home(&home);
+        fs::write(
+            home.join(
+                ".local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/user_settings.py",
+            ),
+            "user_settings = {'FSR4_UPGRADE': '1'}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check_epic_runtime_health(&home, EPIC_ARTIFACT_ID),
+            vec![EpicRuntimeIssue::RuntimeUserSettingsMissingDisableLsfgvk {
+                runtime: "GE-Proton11-14".into(),
+            }]
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detects_missing_amdxcffx64_when_fsr4_upgrade_enabled() {
+        let home = temp_home("missing-fsr4");
+        seed_healthy_home(&home);
+        let dll = home
+            .join(".local/share/com.epicgames.eglv2/compat/compatdata")
+            .join(EPIC_ARTIFACT_ID)
+            .join("pfx/drive_c/windows/system32/amdxcffx64.dll");
+        fs::remove_file(&dll).unwrap();
+        assert_eq!(
+            check_epic_runtime_health(&home, EPIC_ARTIFACT_ID),
+            vec![EpicRuntimeIssue::MissingFsr4Dll { expected: dll }]
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
