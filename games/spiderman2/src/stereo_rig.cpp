@@ -198,7 +198,7 @@ constexpr uintptr_t kViewUiBucketOff          = 0x1800;  // #524: display_setup 
 constexpr uintptr_t kViewCoherentCtxOff       = 0x1a00;  // #524: display_setup Coherent UI ctx pointer
 using SetupModelsFn = uint64_t (*)(void* context, void* job, void* third, uint64_t fourth, uint64_t fifth);
 using RestComputePassFn = void (*)(void* cmd, uint32_t arg1);
-using SubmitSceneFn = void (*)(void* view, void* scene, uint32_t flags);
+using SubmitSceneFn = uint64_t (*)(void* view, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6);
 SetupModelsFn g_orig_setup_models = nullptr;
 RestComputePassFn g_orig_rest_compute_pass = nullptr;
 SubmitSceneFn g_orig_submit_scene = nullptr;
@@ -284,16 +284,16 @@ void hk_rest_compute_pass(void* cmd, uint32_t arg1) noexcept {
 // (0x2d016d0) and leaving ui_tex empty. Re-enqueue the primary view's overlay ops (0xaf
 // PrepareSrgbOverlay at view+0x1850 and 0xc6 Coherent UI at view+0x1800) without running
 // primary 3D scene geometry.
-void hk_submit_scene(void* view, void* scene, uint32_t flags) noexcept {
-    g_orig_submit_scene(view, scene, flags);
+uint64_t hk_submit_scene(void* view, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) noexcept {
+    const uint64_t ret = g_orig_submit_scene(view, a2, a3, a4, a5, a6);
     if (!g_enqueue_cmd || !view || !g_cfg.rest_main_view_ui ||
         !g_running.load(std::memory_order_relaxed)) {
-        return;
+        return ret;
     }
     const uintptr_t resting = g_rested.load(std::memory_order_acquire);
     const auto addr = reinterpret_cast<uintptr_t>(view);
     if (!resting || addr != resting) {
-        return;
+        return ret;
     }
     int32_t view_index = -1;
     if (rva::safe_read_bytes(addr + kViewIndexOff, &view_index, sizeof(view_index)) && view_index >= 0) {
@@ -303,6 +303,7 @@ void hk_submit_scene(void* view, void* scene, uint32_t flags) noexcept {
         }
         g_rest_ui_enqueued.fetch_add(1, std::memory_order_relaxed);
     }
+    return ret;
 }
 
 // #479 view diagnostic (ini view_diag = true): every view through display_setup, dumped every ~2 s.
