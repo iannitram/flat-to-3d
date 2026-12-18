@@ -53,6 +53,7 @@ struct Config {
     // Opt in via `rest_main_view = true` in sm2vr-sbs.ini if desired.
     bool rest_main_view{false};
     bool rest_main_view_marks{true};
+    bool rest_main_view_ui{true};  // #524: keep primary overlay/Coherent UI enqueued while rested
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -192,6 +193,8 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.rest_main_view = (val == "true" || val == "1" || val == "yes");
         } else if (key == "rest_main_view_marks") {
             cfg.rest_main_view_marks = !(val == "false" || val == "0" || val == "no");
+        } else if (key == "rest_main_view_ui") {
+            cfg.rest_main_view_ui = !(val == "false" || val == "0" || val == "no");
 
 
         }

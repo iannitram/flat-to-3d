@@ -194,14 +194,19 @@ constexpr uintptr_t kRestComputePassRva       = 0x2dd8d20;
 constexpr uintptr_t kViewSrvTableValidOff     = 0x1170;
 constexpr uintptr_t kViewSubSrvPtrOff         = 0x18e0;
 constexpr uintptr_t kSubSrvTableValidOff      = 0x3800;
+constexpr uintptr_t kViewUiBucketOff          = 0x1800;  // #524: display_setup enqueue op 0xc6 bucket
+constexpr uintptr_t kViewCoherentCtxOff       = 0x1a00;  // #524: display_setup Coherent UI ctx pointer
 using SetupModelsFn = uint64_t (*)(void* context, void* job, void* third, uint64_t fourth, uint64_t fifth);
 using RestComputePassFn = void (*)(void* cmd, uint32_t arg1);
+using SubmitSceneFn = void (*)(void* view, void* scene, uint32_t flags);
 SetupModelsFn g_orig_setup_models = nullptr;
 RestComputePassFn g_orig_rest_compute_pass = nullptr;
+SubmitSceneFn g_orig_submit_scene = nullptr;
 std::atomic<uintptr_t> g_rest_compute_view_global{0};
 std::atomic<uintptr_t> g_rested{0};
 std::atomic<uint64_t> g_rested_frames{0};
 std::atomic<uint64_t> g_rest_pass_skipped{0};
+std::atomic<uint64_t> g_rest_ui_enqueued{0};
 
 bool write_byte_safe(uintptr_t p, uint8_t value) noexcept {
     __try {
@@ -273,6 +278,31 @@ void hk_rest_compute_pass(void* cmd, uint32_t arg1) noexcept {
         }
     }
     g_orig_rest_compute_pass(cmd, arg1);
+}
+
+// #524: SubmitScene (0x2d01b30) exits early when view+0x13f8 == 0, skipping display_setup
+// (0x2d016d0) and leaving ui_tex empty. Re-enqueue the primary view's overlay ops (0xaf
+// PrepareSrgbOverlay at view+0x1850 and 0xc6 Coherent UI at view+0x1800) without running
+// primary 3D scene geometry.
+void hk_submit_scene(void* view, void* scene, uint32_t flags) noexcept {
+    g_orig_submit_scene(view, scene, flags);
+    if (!g_enqueue_cmd || !view || !g_cfg.rest_main_view_ui ||
+        !g_running.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const uintptr_t resting = g_rested.load(std::memory_order_acquire);
+    const auto addr = reinterpret_cast<uintptr_t>(view);
+    if (!resting || addr != resting) {
+        return;
+    }
+    int32_t view_index = -1;
+    if (rva::safe_read_bytes(addr + kViewIndexOff, &view_index, sizeof(view_index)) && view_index >= 0) {
+        g_enqueue_cmd(reinterpret_cast<void*>(addr + kSrgbBucketOff), 0xaf, 0, nullptr);
+        if (read_ptr(addr + kViewCoherentCtxOff) != 0) {
+            g_enqueue_cmd(reinterpret_cast<void*>(addr + kViewUiBucketOff), 0xc6, 1, nullptr);
+        }
+        g_rest_ui_enqueued.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // #479 view diagnostic (ini view_diag = true): every view through display_setup, dumped every ~2 s.
@@ -573,11 +603,14 @@ void place_eyes() noexcept {
         }
         static uint32_t rl = 0;
         if ((++rl % 600u) == 1u) {
-            Logger::instance().write("[flat3d-sm2] rest main view: resting=%d marks=%d rested_frames=%llu skipped=%llu",
-                                     g_rested.load(std::memory_order_relaxed) ? 1 : 0,
-                                     g_cfg.rest_main_view_marks ? 1 : 0,
-                                     static_cast<unsigned long long>(g_rested_frames.load(std::memory_order_relaxed)),
-                                     static_cast<unsigned long long>(g_rest_pass_skipped.load(std::memory_order_relaxed)));
+            Logger::instance().write(
+                "[flat3d-sm2] rest main view: resting=%d marks=%d ui=%d rested_frames=%llu skipped=%llu ui_enq=%llu",
+                g_rested.load(std::memory_order_relaxed) ? 1 : 0,
+                g_cfg.rest_main_view_marks ? 1 : 0,
+                g_cfg.rest_main_view_ui ? 1 : 0,
+                static_cast<unsigned long long>(g_rested_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_rest_pass_skipped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_rest_ui_enqueued.load(std::memory_order_relaxed)));
         }
     }
     if (!g_logged_auto_2d_init || auto_2d != g_last_auto_2d) {
@@ -895,8 +928,17 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
                                         reinterpret_cast<void**>(&g_orig_rest_compute_pass));
         }
         Logger::instance().write("[flat3d-sm2] rest main view: compute pass guard %s", ok ? "installed" : "refused");
+        if (g_cfg.rest_main_view_ui && g_addrs.submit_scene) {
+            const bool ss_ok = detour::install_inline(
+                reinterpret_cast<void*>(g_addrs.submit_scene),
+                reinterpret_cast<void*>(&hk_submit_scene),
+                reinterpret_cast<void**>(&g_orig_submit_scene));
+            Logger::instance().write("[flat3d-sm2] rest main view: SubmitScene UI hook %s",
+                                     ss_ok ? "installed" : "refused");
+        }
     }
-    if (g_cfg.eye_srgb_overlay || g_cfg.eye_tone_generic_fix) {
+    if (g_cfg.eye_srgb_overlay || g_cfg.eye_tone_generic_fix ||
+        (g_cfg.rest_main_view && g_cfg.rest_main_view_ui)) {
         static constexpr uint8_t kEnqueueEntry[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10};
         static constexpr uint8_t kToneEntry[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x50, 0x10};
         const auto* enq = reinterpret_cast<const uint8_t*>(g_addrs.module_base + kEnqueueCmdRva);
