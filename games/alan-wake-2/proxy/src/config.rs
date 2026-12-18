@@ -20,25 +20,30 @@ pub enum ShiftMode {
     Flat,
     /// W3 single-eye diagnostic: shifts every world frame to the right eye (`+0.5 * ipd_m`).
     RightOnly,
+    /// W4 (`#300`): renders two real views (left then right) in the same frame via `renderWorld`
+    /// (never alternate-eye rendering, ruling 78).
+    TwoView,
 }
 
 impl ShiftMode {
-    /// Cycles forward on `VK_F8`: `LeftOnly -> Flat -> RightOnly -> LeftOnly`.
+    /// Cycles forward on `VK_F8`: `LeftOnly -> Flat -> RightOnly -> LeftOnly` (from `TwoView`,
+    /// returns to `Flat`).
     #[must_use]
     pub const fn cycle_f8(self) -> Self {
         match self {
             Self::LeftOnly => Self::Flat,
             Self::Flat => Self::RightOnly,
             Self::RightOnly => Self::LeftOnly,
+            Self::TwoView => Self::Flat,
         }
     }
 
-    /// `VK_F9` returns to `Flat` from any mode. It used to toggle the alternate-eye stereo mode,
-    /// which is gone (ruling 78); the two-view stereo route will take this key when it lands.
+    /// `VK_F9` toggles two-real-views-per-frame stereo (`TwoView <-> Flat`, ruling 78).
     #[must_use]
     pub const fn cycle_f9(self) -> Self {
         match self {
-            Self::Flat | Self::LeftOnly | Self::RightOnly => Self::Flat,
+            Self::TwoView => Self::Flat,
+            Self::Flat | Self::LeftOnly | Self::RightOnly => Self::TwoView,
         }
     }
 
@@ -50,19 +55,20 @@ impl ShiftMode {
             Self::LeftOnly => "left",
             Self::Flat => "flat",
             Self::RightOnly => "right",
+            Self::TwoView => "two-view",
         }
     }
 
     /// Parses a case-insensitive mode token from `flat3d-aw2.ini` or `FLAT3D_AW2_MODE`.
     ///
-    /// The old `aer` / `aer-sbs` / `sbs` tokens are not recognised (ruling 78), so an old ini that
-    /// still names them keeps the default `Flat` mode.
+    /// Legacy `aer` / `aer-sbs` / `sbs` tokens are not recognised (ruling 78).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "left" | "left-only" | "left_only" => Some(Self::LeftOnly),
             "flat" | "mono" | "center" | "off" | "0" => Some(Self::Flat),
             "right" | "right-only" | "right_only" => Some(Self::RightOnly),
+            "two-view" | "two_view" | "twoview" | "dual" | "stereo" => Some(Self::TwoView),
             _ => None,
         }
     }
@@ -323,8 +329,10 @@ mod tests {
         assert_eq!(m2, ShiftMode::RightOnly);
         assert_eq!(m3, ShiftMode::LeftOnly);
 
-        assert_eq!(ShiftMode::Flat.cycle_f9(), ShiftMode::Flat);
-        assert_eq!(ShiftMode::LeftOnly.cycle_f9(), ShiftMode::Flat);
-        assert_eq!(ShiftMode::RightOnly.cycle_f9(), ShiftMode::Flat);
+        assert_eq!(ShiftMode::Flat.cycle_f9(), ShiftMode::TwoView);
+        assert_eq!(ShiftMode::TwoView.cycle_f9(), ShiftMode::Flat);
+        assert_eq!(ShiftMode::LeftOnly.cycle_f9(), ShiftMode::TwoView);
+        assert_eq!(ShiftMode::RightOnly.cycle_f9(), ShiftMode::TwoView);
+        assert_eq!(ShiftMode::parse("two-view"), Some(ShiftMode::TwoView));
     }
 }

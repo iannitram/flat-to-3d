@@ -124,7 +124,7 @@ def _parse_wr_hook_doc() -> dict:
 class Aw2NorthlightTests(unittest.TestCase):
     def test_patterns_rs_matches_all_eight_verified_wr_hooks_and_zero_leads(self):
         doc = _parse_wr_hook_doc()
-        self.assertEqual(len(doc["verified_hooks"]), 8)
+        self.assertEqual(len(doc["verified_hooks"]), 9)
         self.assertEqual(len(doc["verified_double_offsets"]), 6)
         self.assertEqual(len(doc["lead_double_offsets"]), 2)
         self.assertEqual(len(doc["verified_float_offsets"]), 14)

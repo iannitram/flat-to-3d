@@ -34,12 +34,15 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
-use crate::config::{StereoConfig, CONFIG_FILENAME};
+use crate::config::{ShiftMode, StereoConfig, CONFIG_FILENAME};
 use crate::patterns::{
-    self, HookSpec, DEVICE_PRESENT_FN, RENDER_WORLD_INTERNAL, REND_VIEW_SET_VIEW_TO_WORLD,
-    REND_VIEW_SET_WORLD_TO_VIEW, SET_VIEW_TO_CLIP, SWAPCHAIN_CREATE_FN, X64_ABS_JMP_LEN,
+    self, HookSpec, DEVICE_PRESENT_FN, RENDER_WORLD, RENDER_WORLD_INTERNAL,
+    REND_VIEW_SET_VIEW_TO_WORLD, REND_VIEW_SET_WORLD_TO_VIEW, SET_VIEW_TO_CLIP,
+    SWAPCHAIN_CREATE_FN, X64_ABS_JMP_LEN,
 };
-use crate::view_stereo::{enter_render_world_internal, StereoStateMachine, MIN_VIEW_SPAN_BYTES};
+use crate::view_stereo::{
+    enter_render_world_internal, Eye, StereoStateMachine, MIN_VIEW_SPAN_BYTES,
+};
 
 /// Win32 `DLL_PROCESS_ATTACH` reason code.
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -96,7 +99,9 @@ static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 static STEREO_STATE: OnceLock<Mutex<StereoStateMachine>> = OnceLock::new();
 
 /// Trampoline function pointers invoking the relocated original Northlight prologues.
+static ORIG_RENDER_WORLD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RENDER_WORLD_INTERNAL: AtomicUsize = AtomicUsize::new(0);
+static TWO_VIEW_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ORIG_SET_WORLD_TO_VIEW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_VIEW_TO_WORLD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_VIEW_TO_CLIP: AtomicUsize = AtomicUsize::new(0);
@@ -114,6 +119,8 @@ static GET_ASYNC_KEY_STATE_FN: AtomicUsize = AtomicUsize::new(0);
 /// Last swapchain seen at `Present`, so changes are logged once.
 static SWAPCHAIN_TRACKER: OnceLock<Mutex<SwapchainTracker>> = OnceLock::new();
 
+type RenderWorldFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const c_void) -> u64;
 type RenderWorldInternalFn = unsafe extern "C" fn(
     this: *mut c_void,
     current_view: *mut u8,
@@ -374,6 +381,15 @@ fn install_northlight_hooks() {
     // and each `prologue_len` (`15..=19`) is instruction-aligned with zero RIP-relative operands.
     let result = unsafe {
         (|| -> Result<(), String> {
+            let t_rw = install_detour(
+                module_base,
+                &RENDER_WORLD,
+                detour_render_world as *const () as usize,
+                slab,
+                &mut slab_offset,
+            )?;
+            ORIG_RENDER_WORLD.store(t_rw, Ordering::Release);
+
             let t_rwi = install_detour(
                 module_base,
                 &RENDER_WORLD_INTERNAL,
@@ -440,9 +456,10 @@ fn install_northlight_hooks() {
 
     match result {
         Ok(()) => log_line(&format!(
-            "flat3d-aw2-proxy: verified Epic {} SHA-256 {}; installed Northlight hooks (rwi=0x{:x}, w2v=0x{:x}, v2w=0x{:x}, v2c=0x{:x}, present=0x{:x}, swapchain=0x{:x}) mode={} ipd_mm={:.1} conv_m={:.2}",
+            "flat3d-aw2-proxy: verified Epic {} SHA-256 {}; installed Northlight hooks (rw=0x{:x}, rwi=0x{:x}, w2v=0x{:x}, v2w=0x{:x}, v2c=0x{:x}, present=0x{:x}, swapchain=0x{:x}) mode={} ipd_mm={:.1} conv_m={:.2}",
             patterns::EXPECTED_EPIC_BUILD,
             patterns::EXPECTED_EXE_SHA256,
+            verified.render_world,
             verified.render_world_internal,
             verified.rend_view_set_world_to_view,
             verified.rend_view_set_view_to_world,
@@ -455,6 +472,54 @@ fn install_northlight_hooks() {
         )),
         Err(err) => log_line(&format!("flat3d-aw2-proxy: detour install error: {err}")),
     }
+}
+
+unsafe extern "C" fn detour_render_world(
+    this: *mut c_void,
+    frame_params: *mut c_void,
+    dir_light: *mut c_void,
+    frame_capture: *const c_void,
+) -> u64 {
+    let orig_addr = ORIG_RENDER_WORLD.load(Ordering::Acquire);
+    let orig: RenderWorldFn = std::mem::transmute(orig_addr);
+
+    let two_view = STEREO_STATE
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .is_some_and(|sm| sm.config().enabled && sm.mode() == ShiftMode::TwoView);
+
+    if !two_view {
+        return orig(this, frame_params, dir_light, frame_capture);
+    }
+
+    // W4 (#300, ruling 78): render both real views (Eye::Left then Eye::Right) in the same frame.
+    if let Some(lock) = STEREO_STATE.get() {
+        if let Ok(mut sm) = lock.lock() {
+            sm.set_two_view_eye(Some(Eye::Left));
+        }
+    }
+    let _left_ret = orig(this, frame_params, dir_light, frame_capture);
+
+    if let Some(lock) = STEREO_STATE.get() {
+        if let Ok(mut sm) = lock.lock() {
+            sm.set_two_view_eye(Some(Eye::Right));
+        }
+    }
+    let right_ret = orig(this, frame_params, dir_light, frame_capture);
+
+    if let Some(lock) = STEREO_STATE.get() {
+        if let Ok(mut sm) = lock.lock() {
+            sm.set_two_view_eye(None);
+        }
+    }
+    let frames = TWO_VIEW_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if frames == 1 || frames.is_multiple_of(300) {
+        log_line(&format!(
+            "flat3d-aw2-proxy: W4 two-view renderWorld frame={} (L+R rendered in same frame)",
+            frames
+        ));
+    }
+    right_ret
 }
 
 unsafe extern "C" fn detour_render_world_internal(
