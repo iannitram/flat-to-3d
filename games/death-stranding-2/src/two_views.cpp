@@ -56,6 +56,7 @@ struct SavedRenderState {
     std::int32_t aa_mode = 0;
     std::uint8_t drs_on = 0;
     float drs_scale = 1.0f;
+    float drs_active_scale = 1.0f;
     std::uint32_t post_mask = 0;
 };
 SavedRenderState g_saved_render{};  // render thread only
@@ -198,6 +199,8 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
             std::memcpy(&g_saved_render.aa_mode, rs + two_views::kRenderSystemAaMode, 4);
             g_saved_render.drs_on = rs[two_views::kRenderSystemDrsOn];
             std::memcpy(&g_saved_render.drs_scale, rs + two_views::kRenderSystemDrsScale, 4);
+            std::memcpy(&g_saved_render.drs_active_scale,
+                        rs + two_views::kRenderSystemDrsActiveScale, 4);
             if (g_post_mask != nullptr) {
                 g_saved_render.post_mask = *g_post_mask;
             }
@@ -208,6 +211,7 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
         std::memcpy(rs + two_views::kRenderSystemAaMode, &aa_off, 4);
         rs[two_views::kRenderSystemDrsOn] = 0;
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &render_scale, 4);
+        std::memcpy(rs + two_views::kRenderSystemDrsActiveScale, &render_scale, 4);
         if (g_post_mask != nullptr) {
             // #511: clear bit 0x0004 (right-eye sky blowout) and bit 0x0002 (u=0.5 raindrop clamp).
             *g_post_mask = g_saved_render.post_mask & ~0x0006U;
@@ -222,6 +226,8 @@ void RestoreAntiAliasing(std::uint8_t* rs) noexcept {
         std::memcpy(rs + two_views::kRenderSystemAaMode, &g_saved_render.aa_mode, 4);
         rs[two_views::kRenderSystemDrsOn] = g_saved_render.drs_on;
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &g_saved_render.drs_scale, 4);
+        std::memcpy(rs + two_views::kRenderSystemDrsActiveScale,
+                    &g_saved_render.drs_active_scale, 4);
         if (g_post_mask != nullptr) {
             *g_post_mask = g_saved_render.post_mask;
         }
