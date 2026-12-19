@@ -8,9 +8,9 @@
 //!    [`verify_exe_and_image`] checks `AlanWake2.exe`'s exact byte length (`61,416,960`) and
 //!    SHA-256 digest (`09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163`) before
 //!    checking every hook prologue in the mapped PE image.
-//! 2. **Verified Rows Only**: [`VERIFIED_HOOKS`] contains strictly the 8 `verified` hook rows (plus
-//!    the `verified` `Present` call-site check inside `d3d::DeviceUtil::present`) from
-//!    `docs/hooks/epic-alan-wake-2.md`. Zero rows marked `lead` appear in this module.
+//! 2. **Verified Rows Only**: [`VERIFIED_HOOKS`] contains strictly the 12 `verified` hook rows
+//!    (plus the `verified` `Present` call-site and active command-list acquire/release helper
+//!    signatures) from `docs/hooks/epic-alan-wake-2.md`. Zero rows marked `lead` appear here.
 
 use std::fmt;
 
@@ -48,12 +48,34 @@ pub const DEVICE_PRESENT_CALLSITE_RVA: usize = 0x204b704;
 pub const DEVICE_PRESENT_CALLSITE_PATTERN: &str =
     "49 8B C9 FF 50 40 44 8B F8 41 80 7C 24 68 00 74 48";
 
-/// Strongly typed identifier for each of the 8 `verified` Northlight hook points in
+/// Verified RVA of Northlight's active render-thread `ID3D12GraphicsCommandList*` guard acquire
+/// helper (`fn(*mut CmdListGuard) -> *mut CmdListGuard`, Ruling 52).
+pub const ACQUIRE_ACTIVE_CMD_LIST_RVA: usize = 0x11c3d80;
+
+/// Unique byte signature at [`ACQUIRE_ACTIVE_CMD_LIST_RVA`] (matches once in Epic `1.2.11`).
+pub const ACQUIRE_ACTIVE_CMD_LIST_PATTERN: &str =
+    "48 89 74 24 18 57 41 56 41 57 48 83 EC 20 65 48 8B 04 25 58 00 00 00 48 8B F9 41 BE 70 00 00 00 48 8B 30 41 80 3C 36 00 75 05 E8 F9 DC 65 00";
+
+/// Verified RVA of Northlight's active render-thread command-list guard release helper
+/// (`fn(*mut CmdListGuard)`, Ruling 52).
+pub const RELEASE_ACTIVE_CMD_LIST_RVA: usize = 0x11c3e70;
+
+/// Unique byte signature at [`RELEASE_ACTIVE_CMD_LIST_RVA`] (matches once in Epic `1.2.11`).
+pub const RELEASE_ACTIVE_CMD_LIST_PATTERN: &str =
+    "48 8B 09 48 85 C9 74 15 83 41 0C FF 75 0F B8 FF FF FF FF";
+
+/// Strongly typed identifier for each of the 12 `verified` Northlight hook points in
 /// `docs/hooks/epic-alan-wake-2.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookId {
     /// `rend::RendererInterface::renderWorld` (view setup + `renderWorldInternal` dispatcher)
     RenderWorld,
+    /// `rend::RendererInterface::renderHUD` (2D UI / Coherent Gameface / menu pass onto `m_pCreatedColorTarget`)
+    RenderHud,
+    /// `CoherentSystem::createView` (`W5`, `#301`: clamps 32:9 fullscreen Coherent UI view width to 16:9 per eye)
+    CoherentCreateView,
+    /// `CoherentSystem::resizeView` non-null body (`+9` past `test rdx, rdx; je`; `W5`, `#301`)
+    CoherentResizeView,
     /// `rend::RendererInterface::renderWorldInternal(const View&, const View&, DirectionalLight*, const FrameCapture&)`
     RenderWorldInternal,
     /// `rend::View::setWorldToView`
@@ -101,6 +123,45 @@ pub const RENDER_WORLD: HookSpec = HookSpec {
     rva: 0x2267230,
     pattern:
         "48 8B C4 4C 89 48 20 4C 89 40 18 55 53 56 57 41 54 41 55 41 56 41 57 48 8D A8 48 F5 FF FF",
+    prologue_len: 15,
+};
+
+/// Row 0b (`verified`): `rend::RendererInterface::renderHUD` (`W5`, `#301`).
+/// Prologue instructions (`16` bytes, position-independent):
+/// `48 8B C4` (`mov rax, rsp`, 3B) + `48 89 58 08` (`mov [rax+0x8], rbx`, 4B) +
+/// `55 56 57` (`push rbp/rsi/rdi`, 3B) + `41 54 41 55 41 56` (`push r12/r13/r14`, 6B).
+pub const RENDER_HUD: HookSpec = HookSpec {
+    id: HookId::RenderHud,
+    symbol: "rend::RendererInterface::renderHUD",
+    step: "W5",
+    rva: 0x223aa00,
+    pattern: "48 8B C4 48 89 58 08 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 58 FA FF FF",
+    prologue_len: 16,
+};
+
+/// Row 0c (`verified`): `CoherentSystem::createView` (`W5`, `#301`).
+/// Prologue instructions (`16` bytes, position-independent):
+/// `44 89 4C 24 20` (`mov [rsp+0x20], r9d`, 5B) + `44 89 44 24 18` (`mov [rsp+0x18], r8d`, 5B) +
+/// `55 53 56 57 41 54` (`push rbp/rbx/rsi/rdi/r12`, 6B).
+pub const COHERENT_CREATE_VIEW: HookSpec = HookSpec {
+    id: HookId::CoherentCreateView,
+    symbol: "CoherentSystem::createView",
+    step: "W5",
+    rva: 0x24c5170,
+    pattern: "44 89 4C 24 20 44 89 44 24 18 55 53 56 57 41 54",
+    prologue_len: 16,
+};
+
+/// Row 0d (`verified`): `CoherentSystem::resizeView` non-null entry (`0x24c4da0 + 9`, `W5`, `#301`).
+/// Prologue instructions (`15` bytes, position-independent):
+/// `48 89 6C 24 10` (`mov [rsp+0x10], rbp`, 5B) + `48 89 74 24 18` (`mov [rsp+0x18], rsi`, 5B) +
+/// `48 89 7C 24 20` (`mov [rsp+0x20], rdi`, 5B).
+pub const COHERENT_RESIZE_VIEW: HookSpec = HookSpec {
+    id: HookId::CoherentResizeView,
+    symbol: "CoherentSystem::resizeView",
+    step: "W5",
+    rva: 0x24c4da9,
+    pattern: "48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 60 41 8B F1",
     prologue_len: 15,
 };
 
@@ -206,9 +267,12 @@ pub const SWAPCHAIN_CREATE_FN: HookSpec = HookSpec {
     prologue_len: 15,
 };
 
-/// Complete array of all 9 `verified` hook points in `docs/hooks/epic-alan-wake-2.md`.
-pub const VERIFIED_HOOKS: [HookSpec; 9] = [
+/// Complete array of all 12 `verified` hook points in `docs/hooks/epic-alan-wake-2.md`.
+pub const VERIFIED_HOOKS: [HookSpec; 12] = [
     RENDER_WORLD,
+    RENDER_HUD,
+    COHERENT_CREATE_VIEW,
+    COHERENT_RESIZE_VIEW,
     RENDER_WORLD_INTERNAL,
     REND_VIEW_SET_WORLD_TO_VIEW,
     M_VIEW_SET_WORLD_TO_VIEW,
@@ -487,11 +551,14 @@ impl MaskedPattern {
     }
 }
 
-/// Verified runtime RVA table returned only after `AlanWake2.exe` passes size, SHA-256, and all 8
-/// prologue signature checks.
+/// Verified runtime RVA table returned only after `AlanWake2.exe` passes size, SHA-256, and all
+/// 12 prologue plus helper signature checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedHooks {
     pub render_world: usize,
+    pub render_hud: usize,
+    pub coherent_create_view: usize,
+    pub coherent_resize_view: usize,
     pub render_world_internal: usize,
     pub rend_view_set_world_to_view: usize,
     pub m_view_set_world_to_view: usize,
@@ -501,6 +568,8 @@ pub struct VerifiedHooks {
     pub device_present_fn: usize,
     pub device_present_callsite: usize,
     pub swapchain_create_fn: usize,
+    pub acquire_active_cmd_list: usize,
+    pub release_active_cmd_list: usize,
 }
 
 /// Reason why Ruling-52 build or signature verification refused to install detours.
@@ -549,8 +618,8 @@ impl fmt::Display for VerifyError {
 }
 
 /// Verifies `AlanWake2.exe`'s on-disk byte length + SHA-256 digest against Epic `1.2.11` AND
-/// confirms every one of the 8 `verified` hook RVAs plus [`DEVICE_PRESENT_CALLSITE_RVA`] matches
-/// its exact byte pattern inside `mapped_image`.
+/// confirms every one of the 12 `verified` hook RVAs plus [`DEVICE_PRESENT_CALLSITE_RVA`] and
+/// active command-list helpers matches its exact byte pattern inside `mapped_image`.
 pub fn verify_exe_and_image(
     exe_disk_bytes: &[u8],
     mapped_image: &[u8],
@@ -572,8 +641,8 @@ pub fn verify_exe_and_image(
     verify_mapped_signatures(mapped_image)
 }
 
-/// Verifies all 8 [`VERIFIED_HOOKS`] prologues and [`DEVICE_PRESENT_CALLSITE_PATTERN`] at their
-/// verified RVAs inside `mapped_image`.
+/// Verifies all 12 [`VERIFIED_HOOKS`] prologues, [`DEVICE_PRESENT_CALLSITE_PATTERN`], and active
+/// command-list helper signatures at their verified RVAs inside `mapped_image`.
 pub fn verify_mapped_signatures(mapped_image: &[u8]) -> Result<VerifiedHooks, VerifyError> {
     for spec in &VERIFIED_HOOKS {
         let pat = MaskedPattern::parse(spec.pattern).map_err(VerifyError::InvalidPattern)?;
@@ -585,17 +654,37 @@ pub fn verify_mapped_signatures(mapped_image: &[u8]) -> Result<VerifiedHooks, Ve
             });
         }
     }
-    let callsite = MaskedPattern::parse(DEVICE_PRESENT_CALLSITE_PATTERN)
-        .map_err(VerifyError::InvalidPattern)?;
-    if !callsite.matches_at(mapped_image, DEVICE_PRESENT_CALLSITE_RVA) {
-        return Err(VerifyError::SignatureMismatch {
-            symbol: "d3d::DeviceUtil::present callsite",
-            rva: DEVICE_PRESENT_CALLSITE_RVA,
-            image_len: mapped_image.len(),
-        });
+    for (symbol, rva, pattern_str) in [
+        (
+            "d3d::DeviceUtil::present callsite",
+            DEVICE_PRESENT_CALLSITE_RVA,
+            DEVICE_PRESENT_CALLSITE_PATTERN,
+        ),
+        (
+            "acquire_active_cmd_list",
+            ACQUIRE_ACTIVE_CMD_LIST_RVA,
+            ACQUIRE_ACTIVE_CMD_LIST_PATTERN,
+        ),
+        (
+            "release_active_cmd_list",
+            RELEASE_ACTIVE_CMD_LIST_RVA,
+            RELEASE_ACTIVE_CMD_LIST_PATTERN,
+        ),
+    ] {
+        let pat = MaskedPattern::parse(pattern_str).map_err(VerifyError::InvalidPattern)?;
+        if !pat.matches_at(mapped_image, rva) {
+            return Err(VerifyError::SignatureMismatch {
+                symbol,
+                rva,
+                image_len: mapped_image.len(),
+            });
+        }
     }
     Ok(VerifiedHooks {
         render_world: RENDER_WORLD.rva,
+        render_hud: RENDER_HUD.rva,
+        coherent_create_view: COHERENT_CREATE_VIEW.rva,
+        coherent_resize_view: COHERENT_RESIZE_VIEW.rva,
         render_world_internal: RENDER_WORLD_INTERNAL.rva,
         rend_view_set_world_to_view: REND_VIEW_SET_WORLD_TO_VIEW.rva,
         m_view_set_world_to_view: M_VIEW_SET_WORLD_TO_VIEW.rva,
@@ -605,6 +694,8 @@ pub fn verify_mapped_signatures(mapped_image: &[u8]) -> Result<VerifiedHooks, Ve
         device_present_fn: DEVICE_PRESENT_FN.rva,
         device_present_callsite: DEVICE_PRESENT_CALLSITE_RVA,
         swapchain_create_fn: SWAPCHAIN_CREATE_FN.rva,
+        acquire_active_cmd_list: ACQUIRE_ACTIVE_CMD_LIST_RVA,
+        release_active_cmd_list: RELEASE_ACTIVE_CMD_LIST_RVA,
     })
 }
 
@@ -651,7 +742,7 @@ mod tests {
 
     #[test]
     fn all_verified_hooks_parse_and_have_safe_x64_trampoline_prologues() {
-        assert_eq!(VERIFIED_HOOKS.len(), 9);
+        assert_eq!(VERIFIED_HOOKS.len(), 12);
         for spec in &VERIFIED_HOOKS {
             let pat = MaskedPattern::parse(spec.pattern).expect(spec.symbol);
             assert!(
@@ -705,18 +796,26 @@ mod tests {
             }
         );
 
-        // Synthetic mapped image seeded with all 9 verified prologues + Present callsite.
-        let image_len = RENDER_WORLD.rva + 256;
+        // Synthetic mapped image seeded with all 12 verified prologues + helper signatures.
+        let image_len = COHERENT_CREATE_VIEW.rva + 256;
         let mut image = vec![0xCCu8; image_len];
         for spec in &VERIFIED_HOOKS {
             let bytes = assemble_literal(spec.pattern);
             image[spec.rva..spec.rva + bytes.len()].copy_from_slice(&bytes);
         }
-        let cs = assemble_literal(DEVICE_PRESENT_CALLSITE_PATTERN);
-        image[DEVICE_PRESENT_CALLSITE_RVA..DEVICE_PRESENT_CALLSITE_RVA + cs.len()]
-            .copy_from_slice(&cs);
+        for (rva, pat) in [
+            (DEVICE_PRESENT_CALLSITE_RVA, DEVICE_PRESENT_CALLSITE_PATTERN),
+            (ACQUIRE_ACTIVE_CMD_LIST_RVA, ACQUIRE_ACTIVE_CMD_LIST_PATTERN),
+            (RELEASE_ACTIVE_CMD_LIST_RVA, RELEASE_ACTIVE_CMD_LIST_PATTERN),
+        ] {
+            let bytes = assemble_literal(pat);
+            image[rva..rva + bytes.len()].copy_from_slice(&bytes);
+        }
 
-        let verified = verify_mapped_signatures(&image).expect("all 8 signatures match");
+        let verified = verify_mapped_signatures(&image).expect("all signatures match");
+        assert_eq!(verified.render_hud, 0x223aa00);
+        assert_eq!(verified.acquire_active_cmd_list, 0x11c3d80);
+        assert_eq!(verified.release_active_cmd_list, 0x11c3e70);
         assert_eq!(verified.render_world_internal, 0x225ab60);
         assert_eq!(verified.device_present_fn, 0x204b4e0);
 
