@@ -124,7 +124,7 @@ def _parse_wr_hook_doc() -> dict:
 class Aw2NorthlightTests(unittest.TestCase):
     def test_patterns_rs_matches_all_eight_verified_wr_hooks_and_zero_leads(self):
         doc = _parse_wr_hook_doc()
-        self.assertEqual(len(doc["verified_hooks"]), 9)
+        self.assertEqual(len(doc["verified_hooks"]), 14)
         self.assertEqual(len(doc["verified_double_offsets"]), 6)
         self.assertEqual(len(doc["lead_double_offsets"]), 2)
         self.assertEqual(len(doc["verified_float_offsets"]), 14)
@@ -144,7 +144,8 @@ class Aw2NorthlightTests(unittest.TestCase):
         self.assertEqual(size_const, doc["expected_size"])
         self.assertEqual(sha_const, doc["expected_sha256"])
 
-        # Extract every `pub const ...: HookSpec = HookSpec { ... }` literal in patterns.rs.
+        # Extract every `pub const ...: HookSpec = HookSpec { ... }` literal plus verified helper
+        # signature pairs (`ACQUIRE_ACTIVE_CMD_LIST_*`, `RELEASE_ACTIVE_CMD_LIST_*`) in patterns.rs.
         code_hooks: dict[int, str] = {}
         for block in re.findall(
             r"pub const \w+:\s*HookSpec\s*=\s*HookSpec\s*\{([^}]+)\}", patterns_rs, re.S
@@ -152,11 +153,26 @@ class Aw2NorthlightTests(unittest.TestCase):
             rva = int(re.search(r"rva:\s*(0x[0-9a-fA-F]+)", block).group(1), 16)
             pat = re.search(r'pattern:\s*"([^"]+)"', block).group(1)
             code_hooks[rva] = _norm_hex_pattern(pat)
+        for prefix in ("ACQUIRE_ACTIVE_CMD_LIST", "RELEASE_ACTIVE_CMD_LIST"):
+            rva = int(
+                re.search(
+                    rf"pub const {prefix}_RVA:\s*usize\s*=\s*(0x[0-9a-fA-F]+);",
+                    patterns_rs,
+                ).group(1),
+                16,
+            )
+            pat = _norm_hex_pattern(
+                re.search(
+                    rf'pub const {prefix}_PATTERN:\s*&str\s*=\s*"([^"]+)";',
+                    patterns_rs,
+                ).group(1)
+            )
+            code_hooks[rva] = pat
 
         self.assertEqual(
             code_hooks,
             doc["verified_hooks"],
-            "patterns.rs HookSpec table must match all 8 verified WR #289 hook rows 1-to-1",
+            "patterns.rs HookSpec + helper signature table must match all 14 verified hook rows 1-to-1",
         )
 
         # Verify Present callsite constant (`0x204b704`) also matches WR #289.

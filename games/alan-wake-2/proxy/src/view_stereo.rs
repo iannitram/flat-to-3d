@@ -1,10 +1,6 @@
-//! Northlight `rend::View` double/float stereo camera math (`W3` `#299`), per-eye `prev_view`
-//! cache (`W4` `#300`), and thread-local `renderWorldInternal` HUD/video isolation (`W5` `#301`).
-//!
-//! The alternate-eye frame alternation and the Full-SBS half retainer that used to live here are
-//! gone: alternate-eye rendering is never used (ruling 78). Stereo must be two real views rendered
-//! in the same frame; that route is still open, so today the state machine only drives the
-//! single-eye diagnostic shifts (`LeftOnly` / `RightOnly`) and flat.
+//! Northlight `rend::View` double/float stereo camera math (`W3` `#299`), per-eye `frame_params`
+//! shifting for same-frame two-real-views rendering (`W4` `#300`, never AER per ruling 78), and
+//! thread-local `renderWorldInternal` HUD/video isolation (`W5` `#301`).
 //!
 //! # Verified `rend::View` Memory Layout (`docs/hooks/epic-alan-wake-2.md`)
 //!
@@ -83,6 +79,10 @@ pub const OFFSET_G_CLIP_TO_PREV_CLIP_NO_JITTER_F32: usize = 0x770;
 pub const OFFSET_G_VIEW_POINT_F32: usize = 0x7b0;
 /// Verified `rend::View` offset of `g_vViewDir` (`[f32; 4]`).
 pub const OFFSET_G_VIEW_DIR_F32: usize = 0x7c0;
+
+/// Minimum `m::View` (`frame_params`) byte span covering all four verified double-precision
+/// matrices (`OFFSET_CLIP_TO_VIEW_F64 + 128 = 0x1d0`).
+pub const MIN_FRAME_PARAMS_SPAN_BYTES: usize = OFFSET_CLIP_TO_VIEW_F64 + 128;
 
 /// Minimum `rend::View` byte span covering all verified double and float camera fields
 /// (`OFFSET_G_VIEW_DIR_F32 + 16 = 0x7d0`).
@@ -172,6 +172,102 @@ impl Eye {
             Self::Left => 0..half,
             Self::Right => half..sbs_width,
         }
+    }
+}
+
+/// Snapshot of the four verified double-precision matrices in `renderWorld`'s `frame_params`
+/// (`m::View`, `rdx`, span `>= 0x1d0`) so `detour_render_world` can apply exact per-eye camera
+/// translation, aspect scaling (`32:9 -> 16:9` per eye), and converged frustum shear *before*
+/// `renderWorld` builds `localJittered` and uploads GPU shader/upscaler constants (`0x21bff70`
+/// / `0x2028b70`), then restore the caller's original `frame_params` cleanly afterward (`W4`, `#300`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameParamsSnapshot {
+    pub world_to_view: [f64; 12],
+    pub view_to_world: [f64; 12],
+    pub view_to_clip: [f64; 16],
+    pub clip_to_view: [f64; 16],
+}
+
+impl FrameParamsSnapshot {
+    /// Captures `+0x10`, `+0x70`, `+0xd0`, and `+0x150` from `frame_params` (`len >= 0x1d0`).
+    #[must_use]
+    pub fn read_from(frame_params: &[u8]) -> Option<Self> {
+        if frame_params.len() < MIN_FRAME_PARAMS_SPAN_BYTES {
+            return None;
+        }
+        Some(Self {
+            world_to_view: read_f64_array(frame_params, OFFSET_WORLD_TO_VIEW_F64),
+            view_to_world: read_f64_array(frame_params, OFFSET_VIEW_TO_WORLD_F64),
+            view_to_clip: read_f64_array(frame_params, OFFSET_VIEW_TO_CLIP_F64),
+            clip_to_view: read_f64_array(frame_params, OFFSET_CLIP_TO_VIEW_F64),
+        })
+    }
+
+    /// Restores the captured double-precision matrices verbatim into `frame_params`.
+    pub fn write_into(&self, frame_params: &mut [u8]) -> bool {
+        if frame_params.len() < MIN_FRAME_PARAMS_SPAN_BYTES {
+            return false;
+        }
+        write_f64_array(frame_params, OFFSET_WORLD_TO_VIEW_F64, &self.world_to_view);
+        write_f64_array(frame_params, OFFSET_VIEW_TO_WORLD_F64, &self.view_to_world);
+        write_f64_array(frame_params, OFFSET_VIEW_TO_CLIP_F64, &self.view_to_clip);
+        write_f64_array(frame_params, OFFSET_CLIP_TO_VIEW_F64, &self.clip_to_view);
+        true
+    }
+
+    /// Writes a per-eye stereo-shifted copy of this snapshot into `frame_params`.
+    ///
+    /// When `double_p00_if_superwide` is `true` and the original projection has super-ultrawide
+    /// aspect (`p11 / p00 > 2.8`, e.g. `32:9` on a `3840x1080` Full-SBS swapchain), `p00` is
+    /// doubled to `16:9` *before* computing converged horizontal frustum shear so each `1920x1080`
+    /// eye has true `16:9` geometry and accurate convergence depth.
+    ///
+    /// Returns `Some(shear_p20)` when `frame_params` held a perspective 3D camera, or `None`
+    /// (writing back the unshifted/aspect-adjusted matrices) for orthographic projections.
+    pub fn write_eye_shifted_into(
+        &self,
+        frame_params: &mut [u8],
+        eye: Eye,
+        ipd_m: f64,
+        convergence_m: f64,
+        double_p00_if_superwide: bool,
+    ) -> Option<f64> {
+        if frame_params.len() < MIN_FRAME_PARAMS_SPAN_BYTES {
+            return None;
+        }
+        let mut base_v2c = self.view_to_clip;
+        if double_p00_if_superwide && base_v2c[0] > 0.01 && (base_v2c[5] / base_v2c[0]) > 2.8 {
+            base_v2c[0] *= 2.0;
+        }
+        if !is_perspective_projection(&base_v2c) {
+            let base_c2v = invert_4x4_f64(&base_v2c).unwrap_or(self.clip_to_view);
+            write_f64_array(frame_params, OFFSET_WORLD_TO_VIEW_F64, &self.world_to_view);
+            write_f64_array(frame_params, OFFSET_VIEW_TO_WORLD_F64, &self.view_to_world);
+            write_f64_array(frame_params, OFFSET_VIEW_TO_CLIP_F64, &base_v2c);
+            write_f64_array(frame_params, OFFSET_CLIP_TO_VIEW_F64, &base_c2v);
+            return None;
+        }
+
+        let delta_m = eye.sign() * 0.5 * ipd_m;
+        let sheared_v2c = shear_perspective_projection(&base_v2c, delta_m, convergence_m)?;
+        let sheared_c2v = invert_4x4_f64(&sheared_v2c)?;
+        let shear_term = if base_v2c[11].abs() > 0.5 {
+            base_v2c[11].signum() * (delta_m * base_v2c[0]) / convergence_m
+        } else {
+            0.0
+        };
+
+        let mut shifted_v2w = self.view_to_world;
+        shifted_v2w[9] += delta_m * shifted_v2w[0];
+        shifted_v2w[10] += delta_m * shifted_v2w[1];
+        shifted_v2w[11] += delta_m * shifted_v2w[2];
+        let shifted_w2v = invert_4x3_f64(&shifted_v2w)?;
+
+        write_f64_array(frame_params, OFFSET_WORLD_TO_VIEW_F64, &shifted_w2v);
+        write_f64_array(frame_params, OFFSET_VIEW_TO_WORLD_F64, &shifted_v2w);
+        write_f64_array(frame_params, OFFSET_VIEW_TO_CLIP_F64, &sheared_v2c);
+        write_f64_array(frame_params, OFFSET_CLIP_TO_VIEW_F64, &sheared_c2v);
+        Some(shear_term)
     }
 }
 
@@ -804,6 +900,13 @@ impl StereoStateMachine {
         current_view: &mut [u8],
         prev_view: Option<&mut [u8]>,
     ) -> Option<ViewVerifiedSnapshot> {
+        if self.mode == ShiftMode::TwoView {
+            // In `TwoView` mode, `detour_render_world` already shifted `frame_params` per eye
+            // before `renderWorld` copied it to `[this+0x598]`, built `localJittered` (passed in
+            // `r8` to `renderWorldInternal`), and uploaded GPU shader constants (`0x21bff70` /
+            // `0x2028b70`). Re-shifting here would double-shift `[this+0x598]` and overwrite `r8`.
+            return None;
+        }
         let eye = self.active_eye()?;
         let ipd_m = self.config.ipd_meters();
         let conv_m = self.config.convergence_m;
@@ -844,7 +947,10 @@ impl StereoStateMachine {
     /// translation **only** when [`is_in_render_world_internal`] is `true` (`W5`, `#301`) and
     /// `view` carries a perspective projection.
     pub fn on_view_transform_setter(&mut self, view_id: usize, view: &mut [u8]) -> bool {
-        if !is_in_render_world_internal() || view.len() < MIN_VIEW_SPAN_BYTES {
+        if self.mode == ShiftMode::TwoView
+            || !is_in_render_world_internal()
+            || view.len() < MIN_VIEW_SPAN_BYTES
+        {
             return false;
         }
         let Some(eye) = self.active_eye() else {
@@ -865,7 +971,7 @@ impl StereoStateMachine {
     /// [`is_in_render_world_internal`] is `true` (`W5`, `#301`) and the newly written matrix is a
     /// perspective projection.
     pub fn on_view_to_clip_setter(&self, view: &mut [u8]) -> bool {
-        if !is_in_render_world_internal() {
+        if self.mode == ShiftMode::TwoView || !is_in_render_world_internal() {
             return false;
         }
         let Some(eye) = self.active_eye() else {
@@ -1101,9 +1207,8 @@ mod tests {
     }
 
     #[test]
-    fn default_flat_mode_shifts_nothing() {
-        // Ruling 78: no alternate-eye mode, so the default is flat and nothing is shifted.
-        let mut sm = StereoStateMachine::new(StereoConfig::default());
+    fn flat_mode_shifts_nothing() {
+        let mut sm = StereoStateMachine::new(config_with_mode(ShiftMode::Flat));
         assert_eq!(sm.mode(), ShiftMode::Flat);
         assert_eq!(sm.active_eye(), None);
         let original = sample_northlight_view(0.0, [0.0, 1.7, 0.0], 0.0);
@@ -1214,5 +1319,80 @@ mod tests {
             assert_eq!(shadow_view, shadow_before);
         }
         assert!(!is_in_render_world_internal());
+    }
+
+    #[test]
+    fn frame_params_snapshot_doubles_superwide_aspect_and_shifts_left_right_with_convergence() {
+        let mut frame_params = sample_northlight_view(0.25, [3.0, 1.6, -5.0], 0.0);
+        // Simulate Northlight's 32:9 projection on a 3840x1080 Full-SBS swapchain (`p00 = 0.7141`,
+        // `p11 = 2.5389`, ratio = 3.555 > 2.8).
+        let mut v2c_32_9 = read_f64_array::<16>(&frame_params, OFFSET_VIEW_TO_CLIP_F64);
+        v2c_32_9[0] = 0.7141;
+        v2c_32_9[5] = 2.5389;
+        let c2v_32_9 = invert_4x4_f64(&v2c_32_9).unwrap();
+        write_f64_array(&mut frame_params, OFFSET_VIEW_TO_CLIP_F64, &v2c_32_9);
+        write_f64_array(&mut frame_params, OFFSET_CLIP_TO_VIEW_F64, &c2v_32_9);
+
+        let snap = FrameParamsSnapshot::read_from(&frame_params).expect("valid span");
+        let ipd_m = 0.064;
+        let conv_m = 2.5;
+        let forward = read_f64_array::<3>(&frame_params, OFFSET_VIEW_DIR_F64);
+        let cam_pos = read_f64_array::<3>(&frame_params, OFFSET_VIEW_POINT_F64);
+
+        let mut left = frame_params.clone();
+        let mut right = frame_params.clone();
+        let shear_l = snap
+            .write_eye_shifted_into(&mut left, Eye::Left, ipd_m, conv_m, true)
+            .expect("left perspective");
+        let shear_r = snap
+            .write_eye_shifted_into(&mut right, Eye::Right, ipd_m, conv_m, true)
+            .expect("right perspective");
+        assert!((shear_l + shear_r).abs() < 1e-12);
+        assert!(shear_r > 0.0);
+
+        // Both eyes received doubled `p00` (`1.4282`, 16:9).
+        let lp00 = read_f64_array::<16>(&left, OFFSET_VIEW_TO_CLIP_F64)[0];
+        let rp00 = read_f64_array::<16>(&right, OFFSET_VIEW_TO_CLIP_F64)[0];
+        assert!((lp00 - 1.4282).abs() < 1e-12);
+        assert!((rp00 - 1.4282).abs() < 1e-12);
+
+        // Zero parallax at convergence plane, crossed (<0) near, uncrossed (>0) far.
+        let at_conv = [
+            cam_pos[0] + forward[0] * conv_m,
+            cam_pos[1] + forward[1] * conv_m,
+            cam_pos[2] + forward[2] * conv_m,
+        ];
+        let near_pt = [
+            cam_pos[0] + forward[0] * 1.2,
+            cam_pos[1] + forward[1] * 1.2,
+            cam_pos[2] + forward[2] * 1.2,
+        ];
+        let far_pt = [
+            cam_pos[0] + forward[0] * 20.0,
+            cam_pos[1] + forward[1] * 20.0,
+            cam_pos[2] + forward[2] * 20.0,
+        ];
+        assert!(
+            (project_world_ndc_x(&right, at_conv) - project_world_ndc_x(&left, at_conv)).abs()
+                < 1e-12
+        );
+        assert!(project_world_ndc_x(&right, near_pt) < project_world_ndc_x(&left, near_pt));
+        assert!(project_world_ndc_x(&right, far_pt) > project_world_ndc_x(&left, far_pt));
+
+        // Restoration returns exact original 32:9 matrices.
+        assert!(snap.write_into(&mut right));
+        assert_eq!(
+            right[..MIN_FRAME_PARAMS_SPAN_BYTES],
+            frame_params[..MIN_FRAME_PARAMS_SPAN_BYTES]
+        );
+
+        // TwoView mode skips re-shifting inside `on_render_world_internal` / setters.
+        let mut sm = StereoStateMachine::new(config_with_mode(ShiftMode::TwoView));
+        sm.set_two_view_eye(Some(Eye::Left));
+        let left_before = left.clone();
+        assert!(sm
+            .on_render_world_internal(0x5000, &mut left, None)
+            .is_none());
+        assert_eq!(left, left_before);
     }
 }

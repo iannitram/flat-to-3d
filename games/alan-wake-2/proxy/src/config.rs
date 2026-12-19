@@ -6,12 +6,11 @@
 //! layers optional `FLAT3D_AW2_*` environment overrides on top for on-device tuning sessions.
 
 /// Active camera-shift mode controlled by `flat3d-aw2.ini` and live `VK_F8` / `VK_F9` hotkeys
-/// (`#299`).
+/// (`#299`, `#300`).
 ///
-/// There is no stereo output mode: the old alternate-eye mode (`AerSbs`) was removed because
-/// alternate-eye rendering is never used (ruling 78). Stereo here must be two real views rendered
-/// in the same frame; that route is still open, so the proxy only offers single-eye diagnostic
-/// shifts and flat until it lands.
+/// Alternate-eye rendering (`AerSbs`) is never used (ruling 78). Stereo is strictly
+/// [`ShiftMode::TwoView`]: two real views (left then right) rendered in the same frame and packed
+/// into Full-SBS `3840x1080` (`1920x1080` per eye).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftMode {
     /// W3 single-eye diagnostic: shifts every world frame to the left eye (`-0.5 * ipd_m`).
@@ -99,6 +98,16 @@ pub const DEFAULT_SBS_WIDTH: u32 = 3840;
 /// Default Full-SBS output frame height on Xreal One Pro glasses in 3D mode (`1080` px).
 pub const DEFAULT_SBS_HEIGHT: u32 = 1080;
 
+/// Minimum allowed per-eye internal render scale (`0.50` = FSR Performance, `960x540 -> 1920x1080`).
+pub const MIN_RENDER_SCALE: f64 = 0.50;
+
+/// Maximum allowed per-eye internal render scale (`1.00` = native `1920x1080` per eye).
+pub const MAX_RENDER_SCALE: f64 = 1.00;
+
+/// Default per-eye internal render scale (`2/3` = FSR Quality, `1280x720 -> 1920x1080` per eye) so
+/// two real views per frame clear Ruling 66 (`>= 30 real fps`) on handheld/iGPU hardware.
+pub const DEFAULT_RENDER_SCALE: f64 = 2.0 / 3.0;
+
 /// Optional INI filename searched beside `AlanWake2.exe`.
 pub const CONFIG_FILENAME: &str = "flat3d-aw2.ini";
 
@@ -118,6 +127,9 @@ pub struct StereoConfig {
     pub sbs_width: u32,
     /// Expected Full-SBS swapchain height in pixels (`1080`).
     pub sbs_height: u32,
+    /// Per-eye internal render resolution scale relative to the `1920x1080` eye output (`[0.50, 1.00]`,
+    /// default `2/3` = `1280x720` FSR Quality).
+    pub render_scale: f64,
 }
 
 impl Default for StereoConfig {
@@ -126,9 +138,10 @@ impl Default for StereoConfig {
             enabled: true,
             ipd_mm: DEFAULT_IPD_MM,
             convergence_m: DEFAULT_CONVERGENCE_M,
-            initial_mode: ShiftMode::Flat,
+            initial_mode: ShiftMode::TwoView,
             sbs_width: DEFAULT_SBS_WIDTH,
             sbs_height: DEFAULT_SBS_HEIGHT,
+            render_scale: DEFAULT_RENDER_SCALE,
         }
     }
 }
@@ -151,6 +164,22 @@ impl StereoConfig {
     #[must_use]
     pub const fn eye_width(&self) -> u32 {
         self.sbs_width / 2
+    }
+
+    /// Computes the per-eye internal render dimensions `(ren_w, ren_h)` from the active eye output
+    /// `(eye_w, eye_h)` using `self.render_scale`, rounded to multiples of 8 (Northlight / FSR3
+    /// alignment) and clamped to `[640..=eye_w]` x `[360..=eye_h]`.
+    #[must_use]
+    pub fn scaled_eye_render_size(&self, eye_w: u32, eye_h: u32) -> (u32, u32) {
+        let scale = self.render_scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE);
+        let align8 = |v: f64, lo: u32, hi: u32| -> u32 {
+            let rounded = ((v / 8.0).round() as u32).saturating_mul(8);
+            rounded.clamp(lo, hi)
+        };
+        (
+            align8(f64::from(eye_w) * scale, 640.min(eye_w), eye_w),
+            align8(f64::from(eye_h) * scale, 360.min(eye_h), eye_h),
+        )
     }
 
     /// Parses `flat3d-aw2.ini` text (`key = value` or `key: value`, ignoring `#` / `;` comments,
@@ -202,6 +231,7 @@ impl StereoConfig {
                 "FLAT3D_AW2_MODE" => self.apply_kv("mode", v),
                 "FLAT3D_AW2_SBS_WIDTH" => self.apply_kv("sbs_width", v),
                 "FLAT3D_AW2_SBS_HEIGHT" => self.apply_kv("sbs_height", v),
+                "FLAT3D_AW2_RENDER_SCALE" => self.apply_kv("render_scale", v),
                 _ => {}
             }
         }
@@ -247,6 +277,13 @@ impl StereoConfig {
                     }
                 }
             }
+            "render_scale" | "render-scale" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    if v.is_finite() {
+                        self.render_scale = v.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -272,10 +309,11 @@ mod tests {
         assert!((cfg.ipd_meters() - 0.064).abs() < 1e-12);
         assert!((cfg.half_ipd_meters() - 0.032).abs() < 1e-12);
         assert_eq!(cfg.convergence_m, 2.5);
-        assert_eq!(cfg.initial_mode, ShiftMode::Flat);
+        assert_eq!(cfg.initial_mode, ShiftMode::TwoView);
         assert_eq!(cfg.sbs_width, 3840);
         assert_eq!(cfg.sbs_height, 1080);
         assert_eq!(cfg.eye_width(), 1920);
+        assert_eq!(cfg.scaled_eye_render_size(1920, 1080), (1280, 720));
     }
 
     #[test]
@@ -310,11 +348,14 @@ mod tests {
 
     #[test]
     fn retired_alternate_eye_mode_tokens_do_not_parse() {
-        // Ruling 78: an old `mode = aer-sbs` line must not select any stereo mode; the default
-        // `Flat` stays in place.
+        // Ruling 78: an old `mode = aer-sbs` line must never parse or alter the configured mode.
         for token in ["aer", "aer-sbs", "aer_sbs", "sbs"] {
             assert_eq!(ShiftMode::parse(token), None, "{token}");
-            let cfg = StereoConfig::parse_ini(&format!("mode = {token}\n"));
+            let mut cfg = StereoConfig {
+                initial_mode: ShiftMode::Flat,
+                ..StereoConfig::default()
+            };
+            cfg.apply_ini(&format!("mode = {token}\n"));
             assert_eq!(cfg.initial_mode, ShiftMode::Flat, "{token}");
         }
     }

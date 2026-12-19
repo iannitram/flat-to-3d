@@ -16,27 +16,33 @@
 //!    installation past `DllMain`'s PEB loader lock via `InitOnceExecuteOnce`.
 //! 2. **Ruling 52 — SHA-256 & byte-signature gate ([`patterns`])**:
 //!    Verifies `AlanWake2.exe` matches Epic `1.2.11` (`61,416,960` bytes, SHA-256
-//!    `09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163`) and every one of the 8
-//!    `verified` hook RVAs in `docs/hooks/epic-alan-wake-2.md` carries its exact machine-code
-//!    prologue before patching a single byte. Any build mismatch refuses cleanly to flat.
+//!    `09135f128c07cfa4598b22dd4754a98b2c1f4ff816bfcb1e336ecfb4462b4163`) and every one of the 12
+//!    `verified` hook RVAs (plus Present call-site and active command-list helpers) in
+//!    `docs/hooks/epic-alan-wake-2.md` carries its exact machine-code signature before patching a
+//!    single byte. Any build mismatch refuses cleanly to flat.
 //! 3. **W3 (`#299`) — `rend::View` double & float stereo camera shift ([`view_stereo`])**:
 //!    Offsets `view_to_world` (`+0x70`) laterally along its Row 0 right vector by
 //!    `eye_sign * 0.5 * ipd_m`, updates `view_point` (`+0xb8`), inverts `4x3` into `world_to_view`
 //!    (`+0x10`), applies converged horizontal frustum shear to `view_to_clip` (`+0xd0`) so screen
 //!    disparity vanishes at `z = convergence_m`, inverts `4x4` into `clip_to_view` (`+0x150`), and
-//!    refreshes all verified float shader copies (`+0x4b0`..`+0x7c0`). Runtime hotkeys `VK_F8` and
-//!    `VK_F9` cycle [`config::ShiftMode`] (`LeftOnly`, `Flat`, `RightOnly`).
-//! 4. **W4 (`#300`) — per-eye `prev_view` cache ([`view_stereo`])**: keeps a separate
-//!    previous-frame `rend::View` snapshot per eye so
-//!    `renderWorldInternal(this, current_view, prev_view, light, capture)` receives the **same
-//!    eye's** previous view in `r8` (no cross-eye motion-vector smearing in Northlight TAA / FSR2).
-//!    The alternate-eye frame alternation and Full-SBS half retainer were removed: alternate-eye
-//!    rendering is never used (ruling 78). With them gone the proxy has no stereo output path; the
-//!    two-real-views route is still open.
-//! 5. **W5 (`#301`) — Screen-depth HUD, Mind Place & live-action video ([`view_stereo`])**:
-//!    Tracks an RAII thread-local `in_render_world_internal` scope flag so `rend::View` setter
-//!    calls outside the 3D world render (Coherent Gameface UI, Mind Place case board, pause menus,
-//!    and Bink 2 live-action video overlays) pass through unshifted at `~0 px` disparity.
+//!    refreshes all verified float shader copies (`+0x4b0`..`+0x7c0`). Runtime hotkeys `VK_F8`
+//!    cycles single-eye diagnostics (`LeftOnly`, `Flat`, `RightOnly`) and `VK_F9` toggles
+//!    [`config::ShiftMode::TwoView`] <-> `Flat`.
+//! 4. **W4 (`#300`) — Same-frame two-real-views Full-SBS renderer ([`win_proxy`], `sbs_d3d12`)**:
+//!    Never uses alternate-eye rendering (ruling 78). On a `3840x1080` Full-SBS swapchain,
+//!    `detour_render_world` renders both real views (`Eye::Left` then `Eye::Right`) in the same
+//!    frame at `1920x1080` eye output (configurable `render_scale`, default `2/3` = `1280x720`
+//!    FSR Quality to clear `>= 30 real fps`, ruling 66), shifting `frame_params` directly per eye
+//!    and signaling Northlight's camera-cut temporal-reset flag (`0x38a4962`) so FSR3 / volumetric
+//!    fog / GI history never bleeds across eyes. `Eye::Left` is captured on Northlight's active
+//!    `ID3D12GraphicsCommandList` (`0x11c3d80`/`0x11c3e70`), `endOfFrame` copies `Eye::Right` into
+//!    `[1920..3840)`, and `sbs_d3d12` blits `Eye::Left` into `[0..1920)` at `Present` with exact
+//!    sRGB OETF matching.
+//! 5. **W5 (`#301`) — Screen-depth HUD, Coherent UI, Mind Place & video isolation**:
+//!    Hooks `CoherentSystem::createView` (`0x24c5170`) and `CoherentSystem::resizeView`
+//!    (`0x24c4da9`) to clamp `32:9` (`3840x1080`) display/view widths to `16:9` (`1920x1080`) per
+//!    eye, and hooks `rend::RendererInterface::renderHUD` (`0x223aa00`) to duplicate crisp,
+//!    unclipped `1920x1080` HUD, menus, and Bink video onto both eyes at `0 px` disparity.
 //!
 //! The [`config`], [`patterns`], and [`view_stereo`] modules are pure safe/portable Rust compiled
 //! and unit-tested on Linux during `cargo test --locked --workspace` as well as on
@@ -46,5 +52,7 @@ pub mod config;
 pub mod patterns;
 pub mod view_stereo;
 
+#[cfg(windows)]
+mod sbs_d3d12;
 #[cfg(windows)]
 mod win_proxy;
