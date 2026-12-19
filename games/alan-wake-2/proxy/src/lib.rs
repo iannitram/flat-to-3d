@@ -33,8 +33,9 @@
 //!    `detour_render_world` renders both real views (`Eye::Left` then `Eye::Right`) in the same
 //!    frame at `1920x1080` eye output (configurable `render_scale`, default `2/3` = `1280x720`
 //!    FSR Quality to clear `>= 30 real fps`, ruling 66), shifting `frame_params` directly per eye
-//!    and signaling Northlight's camera-cut temporal-reset flag (`0x38a4962`) so FSR3 / volumetric
-//!    fog / GI history never bleeds across eyes. `Eye::Left` is captured on Northlight's active
+//!    and signaling Northlight's FSR3/TAA-only reset flag (`0x3b6f3cb`, rather than the global
+//!    camera-cut flag `0x38a4962` which also resets volumetric fog froxels into static) so shared
+//!    upscaler history never bleeds across eyes. `Eye::Left` is captured on Northlight's active
 //!    `ID3D12GraphicsCommandList` (`0x11c3d80`/`0x11c3e70`), `endOfFrame` copies `Eye::Right` into
 //!    `[1920..3840)`, and `sbs_d3d12` blits `Eye::Left` into `[0..1920)` at `Present` with exact
 //!    sRGB OETF matching.

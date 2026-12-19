@@ -931,17 +931,15 @@ unsafe extern "C" fn detour_render_world(
     // view builder, GPU shader constants (`0x21bff70`), upscaler constants (`0x2028b70`),
     // and `renderWorldInternal` all receive the true Left/Right stereo eye camera.
     //
-    // Signal Northlight's camera-cut / temporal-reset flag (`0x38a4962`) before each eye so
-    // shared single-context temporal passes (FSR3, volumetric fog, SDF GI, SSR) never blend
-    // `Eye::Left`'s history buffer onto `Eye::Right` (which smears background foliage into a flat
-    // `dx = 0` wall with horizontal streaks).
-    let reset_flag_ptr = if !base.is_null() {
-        Some(base.add(0x38a4962))
+    // Signal Northlight's FSR3/TAA upscaler reset flag (`0x3b6f3cb`) — NOT the global camera-cut
+    // flag (`0x38a4962`, which also resets volumetric fog froxels into static) — before each eye
+    // so shared single-context FSR3 never blends `Eye::Left`'s history buffer onto `Eye::Right`.
+    let fsr_reset_ptr = if !base.is_null() {
+        Some(base.add(0x3b6f3cb))
     } else {
         None
     };
-    let saved_reset_flag = reset_flag_ptr.map(|p| *p);
-    if let Some(p) = reset_flag_ptr {
+    if let Some(p) = fsr_reset_ptr {
         *p = 1;
     }
 
@@ -990,7 +988,7 @@ unsafe extern "C" fn detour_render_world(
         }
     }
 
-    if let Some(p) = reset_flag_ptr {
+    if let Some(p) = fsr_reset_ptr {
         *p = 1;
     }
     if let Some(ref snap) = frame_params_backup {
@@ -1004,10 +1002,6 @@ unsafe extern "C" fn detour_render_world(
         }
     }
     let right_ret = orig(this, frame_params, dir_light, frame_capture);
-
-    if let (Some(p), Some(orig_flag)) = (reset_flag_ptr, saved_reset_flag) {
-        *p = orig_flag;
-    }
 
     if let Some(ref snap) = frame_params_backup {
         let fp_slice =
