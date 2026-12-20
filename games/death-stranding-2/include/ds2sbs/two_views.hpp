@@ -50,6 +50,10 @@ inline constexpr Site kSites[] = {
     {"UiComposite", SiteKind::Hook,
      "4C 89 44 24 18 55 56 57 41 54 41 56 41 57 48 81 EC 88 00 00 00", 0,
      "4C 89 44 24 18 55 56 57 41 54 41 56 41 57 48 81 EC 88 00 00 00", ""},
+    // #530: PostProcessor final tonemap (this, size_opt, view_rec, unused, cb_1a0).
+    {"FinalTonemap", SiteKind::Hook,
+     "48 8B C4 53 48 81 EC 70 02 00 00 C5 7A 2C 91 D4 09 00 00", 0,
+     "48 8B C4 53 48 81 EC 70 02 00 00 C5 7A 2C 91 D4 09 00 00", ""},
     // Per-eye camera: CameraState::SetFromViewFrustumInfo(camera, frustum).
     {"CameraStateSetFromFrustum", SiteKind::Function,
      "48 89 5C 24 18 56 57 41 56 48 81 EC F0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 E0 00 00 00 C5 FC 10 02", 0,
@@ -92,6 +96,13 @@ inline constexpr Site kSites[] = {
      "74 1A E8 ?? ?? ?? ?? 48 85 C0 74 10 E8 ?? ?? ?? ?? 80 78 63 00", 0, "74 1A", "EB 1A"},
     {"GBufferFinalizeFull", SiteKind::Patch,
      "0F 85 ?? ?? ?? ?? 4C 8B C6 48 8B D3 49 8B CE", 0, "0F 85 F9 01 00 00", "90 90 90 90 90 90"},
+    {"GBufferFinalizeNoFallthrough", SiteKind::Patch,
+     "80 3D ?? ?? ?? ?? 00 75 0E 4C 8B C6 48 8B D3 49 8B CE", 7, "75 0E", "EB 0E"},
+    // #530: Half-res GBuffer downscale (0x24fd8f0) dispatches from (0,0) with w = x1 - x0,
+    // leaving View 1's [x0/2..x1/2) unwritten; NOP `sub eax, [r9+0x200]` so it covers [0..x1/2).
+    {"GBufferDownscaleFullWidth", SiteKind::Patch,
+     "41 8B 81 08 02 00 00 48 8B FA 41 2B 81 00 02 00 00 48 8B D9", 10,
+     "41 2B 81 00 02 00 00", "90 90 90 90 90 90 90"},
     {"SsaoJob", SiteKind::Patch,
      "0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 78 62 00", 0, "0F 84 88 00 00 00", "E9 89 00 00 00 90"},
     {"SsaoMainPath", SiteKind::Patch,
@@ -202,11 +213,12 @@ struct ViewRect {
 };
 static_assert(sizeof(ViewRect) == 16);
 
-/// Splits `full` into a left and right half; the half width is rounded down to a multiple of 8.
+/// Splits `full` into an equal left and right half (midpoint exact for any even width, so
+/// `fullW = 8 * k` with odd `k` never shifts the seam off `x = 1920`).
 /// Returns false (and leaves the outputs alone) when the rect is too small to split.
 [[nodiscard]] constexpr bool SplitSideBySide(const ViewRect& full, ViewRect& left,
                                              ViewRect& right) noexcept {
-    const std::int32_t half = ((full.x1 - full.x0) / 2) & ~7;
+    const std::int32_t half = (full.x1 - full.x0) / 2;
     if (half <= 64 || full.y1 <= full.y0) {
         return false;
     }

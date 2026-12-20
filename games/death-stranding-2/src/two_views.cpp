@@ -35,11 +35,13 @@ using two_views::SiteKind;
 using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
 using UiCompositeFn = void (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+using FinalTonemapFn = void (*)(void*, void*, void*, void*, void*);
 using SetFromFrustumFn = bool (*)(decima::CameraState*, const decima::ViewFrustumInfo*);
 using RecordFromCameraFn = void (*)(void*, const void*, const void*);
 
 SourceSetFn g_orig_source_set = nullptr;
 UiCompositeFn g_orig_ui_composite = nullptr;
+FinalTonemapFn g_orig_final_tonemap = nullptr;
 SetFromFrustumFn g_set_from_frustum = nullptr;      // the game's own function (not hooked)
 RecordFromCameraFn g_record_from_camera = nullptr;  // the game's own function (not hooked)
 std::uint8_t* const* g_view_mode_array = nullptr;   // global pointer to a per-view mode byte array
@@ -103,6 +105,9 @@ struct InstallRecord {
     std::uint8_t ui_hook_jump[64]{};
     std::uint8_t* ui_trampoline = nullptr;
     std::size_t ui_hook_index = 0;
+    std::uint8_t tm_hook_jump[64]{};
+    std::uint8_t* tm_trampoline = nullptr;
+    std::size_t tm_hook_index = 0;
     std::size_t patch_count = 0;
     const char* blocked_reason = nullptr;
 };
@@ -294,6 +299,9 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
         g_dual_frames = 0;
         return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
     }
+    // Force fixed DRS / AA off even during warmup frames so DRS ramp steps (e.g. 968x544, 1056x592)
+    // never leave stale sub-rect borders in persistent buffers before two views turn on.
+    ForceAntiAliasingOff(static_cast<std::uint8_t*>(rs));
     if (g_single_view_frames < two_views::kWarmupFrames) {
         ++g_single_view_frames;
         return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
@@ -374,6 +382,26 @@ void HookUiComposite(std::uint64_t rs, std::uint64_t ctx, std::uint64_t scene, s
     g_orig_ui_composite(rs, ctx, scene, ui, mode, scaled, aa, flag);
 }
 
+void HookFinalTonemap(void* pp, void* size_opt, void* view_rec, void* a4, void* cb_1a0) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        view_rec != nullptr && cb_1a0 != nullptr) {
+        __try {
+            const auto* rec = static_cast<const std::uint8_t*>(view_rec);
+            auto* cb = static_cast<std::uint8_t*>(cb_1a0);
+            // #530: Zero cb+0x38 ({-u0/(u1-u0), -v0/(v1-v0)}) for any view with x0 > 0 so
+            // FinalTonemap samples View 1's own [x0..x1) pixels instead of shifting back onto View 0.
+            two_views::ViewRect vr_cur{};
+            std::memcpy(&vr_cur, rec + two_views::kRecordRect, sizeof(vr_cur));
+            if (vr_cur.x0 > 0) {
+                const float z[2] = {0.0f, 0.0f};
+                std::memcpy(cb + 0x38, z, sizeof(z));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    g_orig_final_tonemap(pp, size_opt, view_rec, a4, cb_1a0);
+}
+
 const char* KindName(SiteKind kind) {
     switch (kind) {
         case SiteKind::Hook:
@@ -437,6 +465,7 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
     // Resolve the calls and the view-mode array pointer.
     FoundSite* hook = nullptr;
     FoundSite* ui_hook = nullptr;
+    FoundSite* tm_hook = nullptr;
     for (std::size_t i = 0; i < kSiteCount; ++i) {
         const Site& site = kSites[i];
         FoundSite& f = rec.sites[i];
@@ -445,6 +474,8 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             hook = &f;
         } else if (name == "UiComposite") {
             ui_hook = &f;
+        } else if (name == "FinalTonemap") {
+            tm_hook = &f;
         } else if (name == "CameraStateSetFromFrustum") {
             g_set_from_frustum = reinterpret_cast<SetFromFrustumFn>(f.at);
         } else if (name == "RecordFromCamera") {
@@ -464,9 +495,11 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             }
         }
     }
-    if (hook == nullptr || ui_hook == nullptr || g_set_from_frustum == nullptr ||
+    if (hook == nullptr || ui_hook == nullptr || tm_hook == nullptr ||
+        g_set_from_frustum == nullptr ||
         g_record_from_camera == nullptr || g_view_mode_array == nullptr ||
-        hook->len > sizeof(rec.hook_jump) || ui_hook->len > sizeof(rec.ui_hook_jump)) {
+        hook->len > sizeof(rec.hook_jump) || ui_hook->len > sizeof(rec.ui_hook_jump) ||
+        tm_hook->len > sizeof(rec.tm_hook_jump)) {
         rec.state = InstallState::NotResolved;
         return false;
     }
@@ -474,18 +507,23 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
     // Build (do not publish) the trampolines and the batch; nothing is written here.
     rec.trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(hook->at), hook->len);
     rec.ui_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(ui_hook->at), ui_hook->len);
-    if (rec.trampoline == nullptr || rec.ui_trampoline == nullptr ||
+    rec.tm_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(tm_hook->at), tm_hook->len);
+    if (rec.trampoline == nullptr || rec.ui_trampoline == nullptr || rec.tm_trampoline == nullptr ||
         !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->len, rec.hook_jump) ||
-        !MakeHookJump(reinterpret_cast<void*>(&HookUiComposite), ui_hook->len, rec.ui_hook_jump)) {
+        !MakeHookJump(reinterpret_cast<void*>(&HookUiComposite), ui_hook->len, rec.ui_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookFinalTonemap), tm_hook->len, rec.tm_hook_jump)) {
         if (rec.trampoline != nullptr) VirtualFree(rec.trampoline, 0, MEM_RELEASE);
         if (rec.ui_trampoline != nullptr) VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
+        if (rec.tm_trampoline != nullptr) VirtualFree(rec.tm_trampoline, 0, MEM_RELEASE);
         rec.trampoline = nullptr;
         rec.ui_trampoline = nullptr;
+        rec.tm_trampoline = nullptr;
         rec.state = InstallState::TrampolineFailed;
         return false;
     }
     rec.hook_index = static_cast<std::size_t>(hook - rec.sites);
     rec.ui_hook_index = static_cast<std::size_t>(ui_hook - rec.sites);
+    rec.tm_hook_index = static_cast<std::size_t>(tm_hook - rec.sites);
     rec.state = InstallState::Prepared;
     return true;
 }
@@ -497,6 +535,7 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
     }
     const FoundSite& hook = rec.sites[rec.hook_index];
     const FoundSite& ui_hook = rec.sites[rec.ui_hook_index];
+    const FoundSite& tm_hook = rec.sites[rec.tm_hook_index];
     rec.write_count = 0;
     for (std::size_t i = 0; i < n_extra; ++i) {
         rec.writes[rec.write_count++] = extra[i];
@@ -513,11 +552,14 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
                                                      rec.hook_jump, hook.old_bytes, hook.len};
     rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.ui_hook_index].name, ui_hook.at,
                                                      rec.ui_hook_jump, ui_hook.old_bytes, ui_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.tm_hook_index].name, tm_hook.at,
+                                                     rec.tm_hook_jump, tm_hook.old_bytes, tm_hook.len};
 
     // Publish the trampolines before their jumps can exist. The hooks still do nothing but pass
     // through until `g_hook_live` is set below, after the whole batch succeeded.
     g_orig_source_set = reinterpret_cast<SourceSetFn>(rec.trampoline);
     g_orig_ui_composite = reinterpret_cast<UiCompositeFn>(rec.ui_trampoline);
+    g_orig_final_tonemap = reinterpret_cast<FinalTonemapFn>(rec.tm_trampoline);
     MemoryBarrier();
 
     rec.apply = ApplyCodeWrites(rec.writes, rec.write_count);
@@ -527,10 +569,13 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
             // Nothing is left changed: the jumps are not in place and the trampolines are unused.
             g_orig_source_set = nullptr;
             g_orig_ui_composite = nullptr;
+            g_orig_final_tonemap = nullptr;
             VirtualFree(rec.trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.tm_trampoline, 0, MEM_RELEASE);
             rec.trampoline = nullptr;
             rec.ui_trampoline = nullptr;
+            rec.tm_trampoline = nullptr;
             return CommitOutcome::FailedNothingLeft;
         }
         // Something could not be put back (possibly the jump): the trampolines stay published,
