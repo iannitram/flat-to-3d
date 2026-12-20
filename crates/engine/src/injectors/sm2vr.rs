@@ -166,7 +166,8 @@ pub fn render_ini(cfg: Sm2Settings) -> String {
          sbs_height = 1080\n\
          eye_width = 1920\n\
          eye_height = 1080\n\
-         ray_tracing_eyes = false\n",
+         ray_tracing_eyes = false\n\
+         rest_main_view = false\n",
         cfg.ipd_mm, cfg.convergence_m
     )
 }

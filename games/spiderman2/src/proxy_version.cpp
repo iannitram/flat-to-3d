@@ -20,6 +20,7 @@
 #include "sm2sbs/addresses.hpp"
 #include "sm2sbs/config.hpp"
 #include "sm2sbs/detour.hpp"
+#include "sm2sbs/live_control.hpp"
 #include "sm2sbs/sbs_compositor.hpp"
 #include "sm2sbs/stereo_rig.hpp"
 
@@ -95,6 +96,7 @@ BOOL CALLBACK bootstrap_sm2_stereo_cb(PINIT_ONCE, PVOID, PVOID*) noexcept {
     }
     sm2sbs::Logger::instance().init(g_game_dir);
     const sm2sbs::Config cfg = sm2sbs::load_config(g_game_dir);
+    sm2sbs::live::init_from_environment(cfg.ipd_mm);
     const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
 
     sm2sbs::Logger::instance().write(

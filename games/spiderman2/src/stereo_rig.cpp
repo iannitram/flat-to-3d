@@ -18,6 +18,7 @@
 
 #include "sm2sbs/stereo_rig.hpp"
 #include "sm2sbs/detour.hpp"
+#include "sm2sbs/live_control.hpp"
 #include "sm2sbs/sbs_compositor.hpp"
 
 #include <wrl/client.h>
@@ -263,18 +264,18 @@ uint64_t hk_setup_models(void* context, void* job, void* third, uint64_t fourth,
 }
 
 void hk_rest_compute_pass(void* cmd, uint32_t arg1) noexcept {
-    if (g_rested.load(std::memory_order_relaxed)) {
-        const uintptr_t gva = g_rest_compute_view_global.load(std::memory_order_relaxed);
-        const uintptr_t v = gva ? read_ptr(gva) : 0;
-        if (v) {
-            const uintptr_t sub = read_ptr(v + kViewSubSrvPtrOff);
-            uint32_t ok1 = 0, ok2 = 0;
-            if (sub) rva::safe_read_bytes(sub + kSubSrvTableValidOff, &ok1, sizeof(ok1));
-            rva::safe_read_bytes(v + kViewSrvTableValidOff, &ok2, sizeof(ok2));
-            if (!sub || ok1 == 0 || ok2 == 0) {
-                g_rest_pass_skipped.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
+    // Always guard invalid/null SRV tables on the active compute view, including frames
+    // immediately after un-resting the primary view (#532 0xc0000005 crash).
+    const uintptr_t gva = g_rest_compute_view_global.load(std::memory_order_relaxed);
+    const uintptr_t v = gva ? read_ptr(gva) : 0;
+    if (v) {
+        const uintptr_t sub = read_ptr(v + kViewSubSrvPtrOff);
+        uint32_t ok1 = 0, ok2 = 0;
+        if (sub) rva::safe_read_bytes(sub + kSubSrvTableValidOff, &ok1, sizeof(ok1));
+        rva::safe_read_bytes(v + kViewSrvTableValidOff, &ok2, sizeof(ok2));
+        if (!sub || ok1 == 0 || ok2 == 0) {
+            g_rest_pass_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
     }
     g_orig_rest_compute_pass(cmd, arg1);
@@ -654,7 +655,7 @@ void place_eyes() noexcept {
         base_bounds.right = mid_x + half_w;
     }
     const StereoParams params{
-        g_cfg.ipd_metres(),
+        live::effective_ipd_metres(),
         g_cfg.convergence_m,
     };
     const StereoEyePair stereo = compute_converged_eyes(main_desc.pose(), base_bounds, params);

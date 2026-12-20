@@ -49,9 +49,8 @@ struct Config {
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
     // Resting the primary view (primary + 0x13f8 = 0) skips primary 3D scene geometry for ~54-60 fps;
-    // rest_main_view_ui re-enqueues PrepareSrgbOverlay (0xaf) and Coherent UI (0xc6) in SubmitScene
-    // so menus and HUD remain populated in both eyes (#524).
-    bool rest_main_view{true};
+    // keep opt-in (false by default) so pause menus never hide until Coherent UI rest separation lands.
+    bool rest_main_view{false};
     bool rest_main_view_marks{true};
     bool rest_main_view_ui{true};  // #524: keep primary overlay/Coherent UI enqueued while rested
 
