@@ -1,9 +1,9 @@
 # Handoff — Death Stranding 2 (`steam:3280350`, `#530` -> `#449`)
 
-**Date:** 2026-12-20  
-**Active branch:** `fix/ds2-530-stereo-depth` (branched off `main` `309504b`; do **not** touch `fix/sm2-532-gremlins`)  
-**Target binary:** `DS2.exe` v1.10.89.0 (`image_base = 0x140000000`)  
-**Note before opening PR:** Delete this `handoff.md` (and clean `/tmp/ds2-*`) before committing/pushing the PR. Keep all commits, code, issue comments, and PR text free of private details (`AGENTS.md` Rule 8; `tools/check.sh` runs `tools/docs/check.py`). Read `CLAUDE.local.md` for the private research directory containing `CODE-MAP.md` and the five `deepseek-530-sec1..5-*.md` audit reports.
+- **Date:** 2026-12-20
+- **Active branch:** `fix/ds2-530-stereo-depth` (branched off `main` `309504b`; do **not** touch `fix/sm2-532-gremlins`)
+- **Target binary:** `DS2.exe` v1.10.89.0 (`image_base = 0x140000000`)
+- **Note before opening PR:** Delete this `handoff.md` (and clean `/tmp/ds2-*`) before committing/pushing the PR. Keep all commits, code, issue comments, and PR text free of private details (`AGENTS.md` Rule 8; `tools/check.sh` runs `tools/docs/check.py`). Read `CLAUDE.local.md` for the private research directory containing `CODE-MAP.md` and the five `deepseek-530-sec1..5-*.md` audit reports.
 
 ---
 
