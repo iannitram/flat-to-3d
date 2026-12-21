@@ -19,6 +19,7 @@ set(SM2SBS_MINHOOK_DIR "$ENV{FLAT3D_MINHOOK_DIR}" CACHE PATH "Optional local Min
 set(SM2SBS_SOURCES
     src/proxy_version.cpp
     src/detour.cpp
+    src/live_control.cpp
     src/stereo_rig.cpp
     src/sbs_compositor.cpp
     version.def
