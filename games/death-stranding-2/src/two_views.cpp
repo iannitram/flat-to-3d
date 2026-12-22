@@ -81,6 +81,7 @@ std::atomic<std::uint32_t> g_vclouds_hits{0};
 std::atomic<std::uint32_t> g_vcjob_hits{0};
 std::atomic<std::uint32_t> g_refract_hits{0};
 std::atomic<std::uint32_t> g_spd_hits{0};
+std::atomic<std::uint32_t> g_ssp_hits{0};
 std::atomic<float> g_two_eye_width{0.0f};
 const void* g_fog_job_views[2]{};
 std::atomic<bool> g_fog_job_two_eyes{false};
@@ -395,13 +396,14 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
             float active_scale = 0.0f;
             ReadRectAndDrs(set, rs, full, active_scale);
             Log("two-views: steady full=%dx%d active_drs=%.2f (volfog=%u clouds=%u cjob=%u "
-                "refract=%u spd=%u saved_mask=0x%08X)",
+                "refract=%u spd=%u ssp=%u saved_mask=0x%08X)",
                 full.x1 - full.x0, full.y1 - full.y0, active_scale,
                 g_volfog_hits.load(std::memory_order_relaxed),
                 g_vclouds_hits.load(std::memory_order_relaxed),
                 g_vcjob_hits.load(std::memory_order_relaxed),
                 g_refract_hits.load(std::memory_order_relaxed),
-                g_spd_hits.load(std::memory_order_relaxed), g_saved_render.post_mask);
+                g_spd_hits.load(std::memory_order_relaxed),
+                g_ssp_hits.load(std::memory_order_relaxed), g_saved_render.post_mask);
         }
         return g_orig_source_set(rs, &g_two_set, a3, a4, a5, a6, a7, a8);
     }
@@ -773,15 +775,11 @@ void* HookScreenSpaceShadowPartition(float* out_srt, const float* sun_clip,
             shifted = false;
         }
         if (shifted) {
+            // #539: Caller already populates ViewportOrigin = {rect.x0, rect.y0} and local
+            // clamp {0.5, 0.5, w-0.5, h-0.5} in its CB; keep out_srt[0..1] viewport-local.
+            g_ssp_hits.fetch_add(1, std::memory_order_relaxed);
             const two_views::ViewRect local{0, 0, src.x1 - src.x0, src.y1 - src.y0};
-            void* const res =
-                g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, &local, tile_arg);
-            __try {
-                out_srt[0] += static_cast<float>(src.x0);
-                out_srt[1] += static_cast<float>(src.y0);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-            }
-            return res;
+            return g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, &local, tile_arg);
         }
     }
     return g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, rect, tile_arg);
