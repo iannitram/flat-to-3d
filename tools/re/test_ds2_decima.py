@@ -189,8 +189,10 @@ int main() {
     two_views::ViewRect full{0, 0, 3840, 1080}, l{}, r{};
     if (!two_views::SplitSideBySide(full, l, r)) return 1;
     if (l.x0 != 0 || l.x1 != 1920 || r.x0 != 1920 || r.x1 != 3840 || l.y1 != 1080 || r.y0 != 0) return 2;
-    two_views::ViewRect odd{10, 4, 1931, 900};  // half = 960 & ~7 = 960
+    two_views::ViewRect odd{10, 4, 1931, 900};  // half = (1931 - 10) / 2 = 960
     if (!two_views::SplitSideBySide(odd, l, r) || l.x1 != 970 || r.x0 != 970 || r.x1 != 1931) return 3;
+    two_views::ViewRect odd8{0, 0, 1000, 1080};  // 8 * 125 splits cleanly at 500 + 500 without & ~7 shift
+    if (!two_views::SplitSideBySide(odd8, l, r) || l.x1 != 500 || r.x0 != 500 || r.x1 != 1000) return 31;
     two_views::ViewRect tiny{0, 0, 100, 100};
     if (two_views::SplitSideBySide(tiny, l, r)) return 4;
 
@@ -446,17 +448,22 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_two_view_site_table_is_well_formed(self):
         sites = two_view_sites()
-        self.assertEqual(len(sites), 46)
+        self.assertEqual(len(sites), 76)
         names = [s[0] for s in sites]
         self.assertEqual(len(names), len(set(names)))
         kinds = {s[0]: s[1] for s in sites}
         self.assertEqual(kinds["SourceSetConsumer"], "Hook")
         self.assertEqual(kinds["UiComposite"], "Hook")
+        self.assertEqual(kinds["FinalTonemap"], "Hook")
+        self.assertEqual(kinds["AutoExposure"], "Hook")
+        self.assertEqual(kinds["ScreenSpaceShadowPartition"], "Hook")
+        self.assertEqual(kinds["VolumetricCloudsCompute"], "Function")
         self.assertEqual(kinds["CameraStateSetFromFrustum"], "Function")
         self.assertEqual(kinds["RecordFromCamera"], "Function")
         self.assertEqual(kinds["ViewModeArrayRead"], "RipRead")
         self.assertEqual(kinds["PostProcMaskRead"], "RipRead")
-        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 40)
+        self.assertEqual(kinds["MainViewIndexRead"], "RipRead")
+        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 57)
         self.assertFalse(any(n.startswith("Aa") for n in names), "AA is a runtime data write now")
         doc = HOOKS_DOC.read_text(encoding="utf-8")
         for name, kind, pattern, offset, old, new in sites:

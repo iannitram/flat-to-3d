@@ -49,8 +49,9 @@ struct StereoParams {
     /// `ds2_aa_off` (default 1). Two views always force anti-aliasing off and DRS off; a 0 here
     /// is overridden and logged until each eye has its own temporal history.
     bool aa_off = true;
-    /// Fixed per-eye internal render scale when DRS is forced off (`[0.50, 1.00]`, default `0.75`).
-    float render_scale = 0.75f;
+    /// Fixed per-eye internal render scale when DRS is forced off (`[0.50, 1.00]`, default `0.60`
+    /// so two real views sustain `>= 30` real fps at `3840x1080` Full-SBS per Ruling 66).
+    float render_scale = 0.60f;
 
     [[nodiscard]] constexpr float ipd_metres() const noexcept { return ipd_mm * 0.001f; }
 };
