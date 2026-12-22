@@ -36,21 +36,62 @@ using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, 
 using UiCompositeFn = void (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 using FinalTonemapFn = void (*)(void*, void*, void*, void*, void*);
+using AutoExposureFn = void (*)(void*, void*, const float*, void*, std::uint64_t, std::uint64_t,
+                                std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                std::uint64_t, std::uint64_t);
+using VolumetricFogResolveFn = void (*)(const void*);
+using VolFogRecordViewFn = void (*)(void*, void*, const void*);
+using VolumetricCloudsFn = std::uint8_t (*)(void*, const void*);
+using VolumetricCloudsComputeFn = void (*)(const void*);
+using VolCloudsRecordViewFn = void (*)(void*, void*, void*, const void*);
+using SceneRefractionMipFn = std::uint8_t (*)(void*, const void*);
+using RefractionRecordViewFn = void (*)(void*, std::uint64_t, void*, const void*, const void*,
+                                        void*);
+using AmdSpdSceneColorFn = void (*)(void*, void*, void*, void*, void*);
+using ScreenSpaceShadowPartitionFn = void* (*)(float*, const float*, std::uint64_t,
+                                               const two_views::ViewRect*, std::uint64_t);
 using SetFromFrustumFn = bool (*)(decima::CameraState*, const decima::ViewFrustumInfo*);
 using RecordFromCameraFn = void (*)(void*, const void*, const void*);
 
 SourceSetFn g_orig_source_set = nullptr;
 UiCompositeFn g_orig_ui_composite = nullptr;
 FinalTonemapFn g_orig_final_tonemap = nullptr;
+AutoExposureFn g_orig_auto_exposure = nullptr;
+VolumetricFogResolveFn g_orig_volfog_resolve = nullptr;
+VolFogRecordViewFn g_orig_volfog_record_view = nullptr;
+VolumetricCloudsFn g_orig_volumetric_clouds = nullptr;
+VolumetricCloudsComputeFn g_volclouds_compute = nullptr;  // game function called by VolumetricCloudsJob
+VolCloudsRecordViewFn g_orig_volclouds_record_view = nullptr;
+SceneRefractionMipFn g_orig_scene_refraction_mip = nullptr;
+RefractionRecordViewFn g_orig_refract_record_view = nullptr;
+AmdSpdSceneColorFn g_orig_amd_spd_scene_color = nullptr;
+ScreenSpaceShadowPartitionFn g_orig_ss_shadow_partition = nullptr;
 SetFromFrustumFn g_set_from_frustum = nullptr;      // the game's own function (not hooked)
 RecordFromCameraFn g_record_from_camera = nullptr;  // the game's own function (not hooked)
 std::uint8_t* const* g_view_mode_array = nullptr;   // global pointer to a per-view mode byte array
-std::uint32_t* g_post_mask = nullptr;              // #511 diagnostic: PostProcessor feature bitmask
+std::uint32_t* g_post_mask = nullptr;               // #511: PostProcessor feature bitmask
+const std::int32_t* g_main_view_index = nullptr;    // #530: global main-view index (default 0)
 
 std::atomic<bool> g_hook_live{false};      // the jump is in place and the call targets resolved
 std::atomic<bool> g_config_ready{false};   // the ini has been read
 std::atomic<bool> g_active{false};
 std::uint64_t g_single_view_frames = 0;  // render thread only
+std::atomic<std::uint32_t> g_volfog_hits{0};
+std::atomic<std::uint32_t> g_vclouds_hits{0};
+std::atomic<std::uint32_t> g_vcjob_hits{0};
+std::atomic<std::uint32_t> g_refract_hits{0};
+std::atomic<std::uint32_t> g_spd_hits{0};
+std::atomic<float> g_two_eye_width{0.0f};
+const void* g_fog_job_views[2]{};
+std::atomic<bool> g_fog_job_two_eyes{false};
+const void* g_cloud_job_views[2]{};
+std::atomic<bool> g_cloud_job_two_eyes{false};
+constexpr std::size_t kRuntimeViewCopySize = 0x1300;
+const void* g_refract_job_views[2]{};
+std::atomic<bool> g_refract_job_two_eyes{false};
+alignas(16) std::uint8_t g_refract_full_view[kRuntimeViewCopySize]{};
+alignas(16) std::uint8_t g_cloud_eye_history[2][two_views::kVolCloudsHistorySize]{};
+bool g_cloud_eye_valid[2]{false, false};
 
 // The user's RenderSystem AA / DRS values, saved when two views turn on, put back when they stop.
 struct SavedRenderState {
@@ -108,6 +149,35 @@ struct InstallRecord {
     std::uint8_t tm_hook_jump[64]{};
     std::uint8_t* tm_trampoline = nullptr;
     std::size_t tm_hook_index = 0;
+    std::uint8_t ae_hook_jump[64]{};
+    std::uint8_t* ae_trampoline = nullptr;
+    std::size_t ae_hook_index = 0;
+    std::uint8_t vf_hook_jump[64]{};
+    std::uint8_t* vf_trampoline = nullptr;
+    std::size_t vf_hook_index = 0;
+    std::uint8_t vfr_hook_jump[64]{};
+    std::uint8_t* vfr_trampoline = nullptr;
+    std::size_t vfr_hook_index = 0;
+    std::uint8_t vc_hook_jump[64]{};
+    std::uint8_t* vc_trampoline = nullptr;
+    std::size_t vc_hook_index = 0;
+    std::uint8_t vcj_hook_jump[64]{};
+    std::size_t vcj_hook_index = 0;
+    std::uint8_t vcr_hook_jump[64]{};
+    std::uint8_t* vcr_trampoline = nullptr;
+    std::size_t vcr_hook_index = 0;
+    std::uint8_t srm_hook_jump[64]{};
+    std::uint8_t* srm_trampoline = nullptr;
+    std::size_t srm_hook_index = 0;
+    std::uint8_t rrv_hook_jump[64]{};
+    std::uint8_t* rrv_trampoline = nullptr;
+    std::size_t rrv_hook_index = 0;
+    std::uint8_t spd_hook_jump[64]{};
+    std::uint8_t* spd_trampoline = nullptr;
+    std::size_t spd_hook_index = 0;
+    std::uint8_t ssp_hook_jump[64]{};
+    std::uint8_t* ssp_trampoline = nullptr;
+    std::size_t ssp_hook_index = 0;
     std::size_t patch_count = 0;
     const char* blocked_reason = nullptr;
 };
@@ -167,6 +237,7 @@ bool BuildTwoViews(const two_views::ViewSet* game, double half_ipd_m, double con
             return false;
         }
         const two_views::ViewRect* rects[2] = {&left, &right};
+        g_two_eye_width.store(static_cast<float>(right.x1 - right.x0), std::memory_order_relaxed);
         for (int i = 0; i < 2; ++i) {
             std::memcpy(g_records[i] + two_views::kRecordRect, rects[i], sizeof(left));
             std::memcpy(g_records[i] + two_views::kRecordPrevRect, rects[i], sizeof(left));
@@ -218,8 +289,7 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &render_scale, 4);
         std::memcpy(rs + two_views::kRenderSystemDrsActiveScale, &render_scale, 4);
         if (g_post_mask != nullptr) {
-            // #511: clear bit 0x0004 (right-eye sky blowout) and bit 0x0002 (u=0.5 raindrop clamp).
-            *g_post_mask = g_saved_render.post_mask & ~0x0006U;
+            *g_post_mask = g_saved_render.post_mask & ~two_views::kPostMaskStereoClearBits;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -324,8 +394,14 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
             two_views::ViewRect full{};
             float active_scale = 0.0f;
             ReadRectAndDrs(set, rs, full, active_scale);
-            Log("two-views: steady full=%dx%d active_drs=%.2f", full.x1 - full.x0,
-                full.y1 - full.y0, active_scale);
+            Log("two-views: steady full=%dx%d active_drs=%.2f (volfog=%u clouds=%u cjob=%u "
+                "refract=%u spd=%u saved_mask=0x%08X)",
+                full.x1 - full.x0, full.y1 - full.y0, active_scale,
+                g_volfog_hits.load(std::memory_order_relaxed),
+                g_vclouds_hits.load(std::memory_order_relaxed),
+                g_vcjob_hits.load(std::memory_order_relaxed),
+                g_refract_hits.load(std::memory_order_relaxed),
+                g_spd_hits.load(std::memory_order_relaxed), g_saved_render.post_mask);
         }
         return g_orig_source_set(rs, &g_two_set, a3, a4, a5, a6, a7, a8);
     }
@@ -388,8 +464,6 @@ void HookFinalTonemap(void* pp, void* size_opt, void* view_rec, void* a4, void* 
         __try {
             const auto* rec = static_cast<const std::uint8_t*>(view_rec);
             auto* cb = static_cast<std::uint8_t*>(cb_1a0);
-            // #530: Zero cb+0x38 ({-u0/(u1-u0), -v0/(v1-v0)}) for any view with x0 > 0 so
-            // FinalTonemap samples View 1's own [x0..x1) pixels instead of shifting back onto View 0.
             two_views::ViewRect vr_cur{};
             std::memcpy(&vr_cur, rec + two_views::kRecordRect, sizeof(vr_cur));
             if (vr_cur.x0 > 0) {
@@ -400,6 +474,313 @@ void HookFinalTonemap(void* pp, void* size_opt, void* view_rec, void* a4, void* 
         }
     }
     g_orig_final_tonemap(pp, size_opt, view_rec, a4, cb_1a0);
+}
+
+void HookAutoExposure(void* pp_ae, void* ctx, const float* uv_rect, void* a4, std::uint64_t a5,
+                      std::uint64_t a6, std::uint64_t a7, std::uint64_t a8, std::uint64_t a9,
+                      std::uint64_t a10, std::uint64_t a11, std::uint64_t a12) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        uv_rect != nullptr) {
+        __try {
+            // #530: PostProcessor owns one shared GPU exposure buffer; skip View 1's second
+            // adaptation step (u0 = x0 / W > 0) so both eyes tonemap at View 0's exact exposure.
+            if (uv_rect[2] > 0.0f) {
+                return;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    g_orig_auto_exposure(pp_ae, ctx, uv_rect, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+}
+
+struct CloudViewListArg {
+    std::int32_t count;
+    std::int32_t active_index;
+    const void* views[2];
+};
+
+bool CopyCloudViewListArg(const void* view_list, CloudViewListArg& arg,
+                          std::int32_t& main_idx) noexcept {
+    main_idx = 0;
+    if (g_main_view_index != nullptr) {
+        __try {
+            main_idx = *g_main_view_index;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            main_idx = 0;
+        }
+    }
+    __try {
+        const auto* base = static_cast<const std::uint8_t*>(view_list);
+        std::memcpy(&arg.count, base, sizeof(arg.count));
+        const std::int32_t n = arg.count < 0 ? 0 : (arg.count > 2 ? 2 : arg.count);
+        for (std::int32_t i = 0; i < n; ++i) {
+            std::memcpy(&arg.views[i], base + 0x08 + static_cast<std::size_t>(i) * sizeof(void*),
+                        sizeof(void*));
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void HookVolFogRecordView(void* mgr, void* cmd_list, const void* view) {
+    if (g_fog_job_two_eyes.exchange(false, std::memory_order_acq_rel) &&
+        g_fog_job_views[0] != nullptr && g_fog_job_views[1] != nullptr) {
+        g_orig_volfog_record_view(mgr, cmd_list, g_fog_job_views[0]);
+        g_orig_volfog_record_view(mgr, cmd_list, g_fog_job_views[1]);
+        return;
+    }
+    g_orig_volfog_record_view(mgr, cmd_list, view);
+}
+
+void HookVolumetricFogResolve(const void* view_list) {
+    if (view_list == nullptr) {
+        g_orig_volfog_resolve(view_list);
+        return;
+    }
+    CloudViewListArg arg{};
+    std::int32_t main_idx = 0;
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        CopyCloudViewListArg(view_list, arg, main_idx) && arg.count >= 2 &&
+        arg.views[0] != nullptr && arg.views[1] != nullptr) {
+        g_volfog_hits.fetch_add(1, std::memory_order_relaxed);
+        g_fog_job_views[0] = arg.views[0];
+        g_fog_job_views[1] = arg.views[1];
+        g_fog_job_two_eyes.store(true, std::memory_order_release);
+        g_orig_volfog_resolve(view_list);
+        g_fog_job_two_eyes.store(false, std::memory_order_release);
+        return;
+    }
+    g_fog_job_two_eyes.store(false, std::memory_order_relaxed);
+    g_orig_volfog_resolve(view_list);
+}
+
+std::uint8_t HookVolumetricClouds(void* job_self, const void* view_list) {
+    if (view_list == nullptr) {
+        return g_orig_volumetric_clouds(job_self, view_list);
+    }
+    CloudViewListArg arg{};
+    std::int32_t main_idx = 0;
+    if (!CopyCloudViewListArg(view_list, arg, main_idx)) {
+        return g_orig_volumetric_clouds(job_self, view_list);
+    }
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        arg.count >= 2) {
+        g_vclouds_hits.fetch_add(1, std::memory_order_relaxed);
+        const std::int32_t n = arg.count > 2 ? 2 : arg.count;
+        std::uint8_t res = 1;
+        for (std::int32_t i = 0; i < n; ++i) {
+            arg.active_index = i;
+            res = g_orig_volumetric_clouds(job_self, &arg);
+        }
+        return res;
+    }
+    arg.active_index = (main_idx >= 0 && main_idx < 2) ? main_idx : 0;
+    return g_orig_volumetric_clouds(job_self, &arg);
+}
+
+void SwapVolCloudsHistoryIn(void* ctx, int eye) noexcept {
+    __try {
+        if (ctx == nullptr) return;
+        auto* vcm = static_cast<std::uint8_t* const*>(ctx)[1];
+        if (vcm == nullptr) return;
+        if (g_cloud_eye_valid[eye]) {
+            std::memcpy(vcm + two_views::kVolCloudsHistoryOffset, g_cloud_eye_history[eye],
+                        two_views::kVolCloudsHistorySize);
+        } else {
+            std::memset(vcm + two_views::kVolCloudsHistoryOffset, 0,
+                        two_views::kVolCloudsHistorySize);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void SaveVolCloudsHistoryOut(void* ctx, int eye) noexcept {
+    __try {
+        if (ctx == nullptr) return;
+        const auto* vcm = static_cast<const std::uint8_t* const*>(ctx)[1];
+        if (vcm == nullptr) return;
+        std::memcpy(g_cloud_eye_history[eye], vcm + two_views::kVolCloudsHistoryOffset,
+                    two_views::kVolCloudsHistorySize);
+        g_cloud_eye_valid[eye] = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void HookVolCloudsRecordView(void* ctx, void* cmd_list, void* r8, const void* view) {
+    if (g_cloud_job_two_eyes.exchange(false, std::memory_order_acq_rel) &&
+        g_cloud_job_views[0] != nullptr && g_cloud_job_views[1] != nullptr) {
+        for (int eye = 0; eye < 2; ++eye) {
+            SwapVolCloudsHistoryIn(ctx, eye);
+            g_orig_volclouds_record_view(ctx, cmd_list, r8, g_cloud_job_views[eye]);
+            SaveVolCloudsHistoryOut(ctx, eye);
+        }
+        return;
+    }
+    if (!g_active.load(std::memory_order_relaxed)) {
+        g_cloud_eye_valid[0] = false;
+        g_cloud_eye_valid[1] = false;
+    }
+    g_orig_volclouds_record_view(ctx, cmd_list, r8, view);
+}
+
+std::uint8_t HookVolumetricCloudsJob(void* /*job_self*/, const void* view_list) {
+    if (g_volclouds_compute == nullptr) {
+        return 1;
+    }
+    if (view_list == nullptr) {
+        g_volclouds_compute(view_list);
+        return 1;
+    }
+    CloudViewListArg arg{};
+    std::int32_t main_idx = 0;
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        CopyCloudViewListArg(view_list, arg, main_idx) && arg.count >= 2 &&
+        arg.views[0] != nullptr && arg.views[1] != nullptr) {
+        g_vcjob_hits.fetch_add(1, std::memory_order_relaxed);
+        g_cloud_job_views[0] = arg.views[0];
+        g_cloud_job_views[1] = arg.views[1];
+        g_cloud_job_two_eyes.store(true, std::memory_order_release);
+        g_volclouds_compute(view_list);
+        g_cloud_job_two_eyes.store(false, std::memory_order_release);
+        return 1;
+    }
+    g_cloud_job_two_eyes.store(false, std::memory_order_relaxed);
+    g_volclouds_compute(view_list);
+    return 1;
+}
+
+bool CopyViewPrefix(const std::uint8_t* src, std::size_t n) noexcept {
+    __try {
+        std::memcpy(g_refract_full_view, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool BuildFullAtlasRefractionView(const void* left_view, const void* right_view) noexcept {
+    __try {
+        const auto* const v0 = static_cast<const std::uint8_t*>(left_view);
+        const auto* const v1 = static_cast<const std::uint8_t*>(right_view);
+        if (!CopyViewPrefix(v0, kRuntimeViewCopySize) &&
+            !CopyViewPrefix(v0, two_views::kRecordSize)) {
+            return false;
+        }
+        two_views::ViewRect l_cur{};
+        two_views::ViewRect r_cur{};
+        two_views::ViewRect l_prev{};
+        two_views::ViewRect r_prev{};
+        std::memcpy(&l_cur, v0 + two_views::kRecordRect, sizeof(l_cur));
+        std::memcpy(&r_cur, v1 + two_views::kRecordRect, sizeof(r_cur));
+        std::memcpy(&l_prev, v0 + two_views::kRecordPrevRect, sizeof(l_prev));
+        std::memcpy(&r_prev, v1 + two_views::kRecordPrevRect, sizeof(r_prev));
+        if (r_cur.x1 <= l_cur.x0 || l_cur.y1 <= l_cur.y0) {
+            return false;
+        }
+        const two_views::ViewRect full_cur{l_cur.x0, l_cur.y0, r_cur.x1, r_cur.y1};
+        const two_views::ViewRect full_prev{l_prev.x0, l_prev.y0,
+                                            r_prev.x1 > l_prev.x0 ? r_prev.x1 : r_cur.x1,
+                                            r_prev.y1 > l_prev.y0 ? r_prev.y1 : r_cur.y1};
+        std::memcpy(g_refract_full_view + two_views::kRecordRect, &full_cur, sizeof(full_cur));
+        std::memcpy(g_refract_full_view + two_views::kRecordPrevRect, &full_prev,
+                    sizeof(full_prev));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void HookRefractionRecordView(void* mgr, std::uint64_t dl_flag, void* cmd_list,
+                              const void* view_r9, const void* view_s20, void* rs_ctx) {
+    if (g_refract_job_two_eyes.exchange(false, std::memory_order_acq_rel) &&
+        g_refract_job_views[0] != nullptr && g_refract_job_views[1] != nullptr) {
+        if (BuildFullAtlasRefractionView(g_refract_job_views[0], g_refract_job_views[1])) {
+            g_orig_refract_record_view(mgr, dl_flag, cmd_list, g_refract_full_view,
+                                       g_refract_full_view, rs_ctx);
+            return;
+        }
+    }
+    g_orig_refract_record_view(mgr, dl_flag, cmd_list, view_r9, view_s20, rs_ctx);
+}
+
+std::uint8_t HookSceneRefractionMip(void* job_self, const void* view_list) {
+    if (view_list == nullptr) {
+        return g_orig_scene_refraction_mip(job_self, view_list);
+    }
+    CloudViewListArg arg{};
+    std::int32_t main_idx = 0;
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        CopyCloudViewListArg(view_list, arg, main_idx) && arg.count >= 2 &&
+        arg.views[0] != nullptr && arg.views[1] != nullptr) {
+        g_refract_hits.fetch_add(1, std::memory_order_relaxed);
+        g_refract_job_views[0] = arg.views[0];
+        g_refract_job_views[1] = arg.views[1];
+        g_refract_job_two_eyes.store(true, std::memory_order_release);
+        const std::uint8_t res = g_orig_scene_refraction_mip(job_self, view_list);
+        g_refract_job_two_eyes.store(false, std::memory_order_release);
+        return res;
+    }
+    g_refract_job_two_eyes.store(false, std::memory_order_relaxed);
+    return g_orig_scene_refraction_mip(job_self, view_list);
+}
+
+void HookAmdSpdSceneColor(void* a1, void* ctx, void* a3, void* bundle, void* desc) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        desc != nullptr) {
+        float saved_w = 0.0f;
+        bool widened = false;
+        auto* const bytes = static_cast<std::uint8_t*>(desc);
+        const float eye_w = g_two_eye_width.load(std::memory_order_relaxed);
+        __try {
+            std::memcpy(&saved_w, bytes + two_views::kSsrDescWidthOffset, sizeof(saved_w));
+            if (saved_w > 0.0f && (eye_w <= 0.0f || saved_w <= eye_w + 1.0f)) {
+                const float full_w = saved_w * 2.0f;
+                std::memcpy(bytes + two_views::kSsrDescWidthOffset, &full_w, sizeof(full_w));
+                widened = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            widened = false;
+        }
+        g_orig_amd_spd_scene_color(a1, ctx, a3, bundle, desc);
+        if (widened) {
+            __try {
+                std::memcpy(bytes + two_views::kSsrDescWidthOffset, &saved_w, sizeof(saved_w));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            g_spd_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    g_orig_amd_spd_scene_color(a1, ctx, a3, bundle, desc);
+}
+
+void* HookScreenSpaceShadowPartition(float* out_srt, const float* sun_clip,
+                                     std::uint64_t wh_packed, const two_views::ViewRect* rect,
+                                     std::uint64_t tile_arg) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        out_srt != nullptr && rect != nullptr) {
+        two_views::ViewRect src{};
+        bool shifted = false;
+        __try {
+            src = *rect;
+            shifted = (src.x0 != 0 || src.y0 != 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            shifted = false;
+        }
+        if (shifted) {
+            const two_views::ViewRect local{0, 0, src.x1 - src.x0, src.y1 - src.y0};
+            void* const res =
+                g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, &local, tile_arg);
+            __try {
+                out_srt[0] += static_cast<float>(src.x0);
+                out_srt[1] += static_cast<float>(src.y0);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            return res;
+        }
+    }
+    return g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, rect, tile_arg);
 }
 
 const char* KindName(SiteKind kind) {
@@ -466,6 +847,16 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
     FoundSite* hook = nullptr;
     FoundSite* ui_hook = nullptr;
     FoundSite* tm_hook = nullptr;
+    FoundSite* ae_hook = nullptr;
+    FoundSite* vf_hook = nullptr;
+    FoundSite* vfr_hook = nullptr;
+    FoundSite* vc_hook = nullptr;
+    FoundSite* vcj_hook = nullptr;
+    FoundSite* vcr_hook = nullptr;
+    FoundSite* srm_hook = nullptr;
+    FoundSite* rrv_hook = nullptr;
+    FoundSite* spd_hook = nullptr;
+    FoundSite* ssp_hook = nullptr;
     for (std::size_t i = 0; i < kSiteCount; ++i) {
         const Site& site = kSites[i];
         FoundSite& f = rec.sites[i];
@@ -476,6 +867,28 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             ui_hook = &f;
         } else if (name == "FinalTonemap") {
             tm_hook = &f;
+        } else if (name == "AutoExposure") {
+            ae_hook = &f;
+        } else if (name == "VolumetricFogResolve") {
+            vf_hook = &f;
+        } else if (name == "VolFogRecordView") {
+            vfr_hook = &f;
+        } else if (name == "VolumetricClouds") {
+            vc_hook = &f;
+        } else if (name == "VolumetricCloudsJob") {
+            vcj_hook = &f;
+        } else if (name == "VolCloudsRecordView") {
+            vcr_hook = &f;
+        } else if (name == "SceneRefractionMip") {
+            srm_hook = &f;
+        } else if (name == "RefractionRecordView") {
+            rrv_hook = &f;
+        } else if (name == "AmdSpdSceneColor") {
+            spd_hook = &f;
+        } else if (name == "ScreenSpaceShadowPartition") {
+            ssp_hook = &f;
+        } else if (name == "VolumetricCloudsCompute") {
+            g_volclouds_compute = reinterpret_cast<VolumetricCloudsComputeFn>(f.at);
         } else if (name == "CameraStateSetFromFrustum") {
             g_set_from_frustum = reinterpret_cast<SetFromFrustumFn>(f.at);
         } else if (name == "RecordFromCamera") {
@@ -493,13 +906,27 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             if (slot >= text.module_base && slot + sizeof(std::uint32_t) <= module_end) {
                 g_post_mask = reinterpret_cast<std::uint32_t*>(slot);
             }
+        } else if (name == "MainViewIndexRead") {
+            const std::uintptr_t slot = pattern::ResolveRipRelative(
+                reinterpret_cast<std::uintptr_t>(f.at), two_views::kRipReadDispOffset,
+                two_views::kRipReadNextOffset);
+            if (slot >= text.module_base && slot + sizeof(std::int32_t) <= module_end) {
+                g_main_view_index = reinterpret_cast<const std::int32_t*>(slot);
+            }
         }
     }
-    if (hook == nullptr || ui_hook == nullptr || tm_hook == nullptr ||
-        g_set_from_frustum == nullptr ||
+    if (hook == nullptr || ui_hook == nullptr || tm_hook == nullptr || ae_hook == nullptr ||
+        vf_hook == nullptr || vfr_hook == nullptr || vc_hook == nullptr || vcj_hook == nullptr ||
+        vcr_hook == nullptr || srm_hook == nullptr || rrv_hook == nullptr || spd_hook == nullptr ||
+        ssp_hook == nullptr || g_volclouds_compute == nullptr || g_set_from_frustum == nullptr ||
         g_record_from_camera == nullptr || g_view_mode_array == nullptr ||
-        hook->len > sizeof(rec.hook_jump) || ui_hook->len > sizeof(rec.ui_hook_jump) ||
-        tm_hook->len > sizeof(rec.tm_hook_jump)) {
+        g_main_view_index == nullptr || hook->len > sizeof(rec.hook_jump) ||
+        ui_hook->len > sizeof(rec.ui_hook_jump) || tm_hook->len > sizeof(rec.tm_hook_jump) ||
+        ae_hook->len > sizeof(rec.ae_hook_jump) || vf_hook->len > sizeof(rec.vf_hook_jump) ||
+        vfr_hook->len > sizeof(rec.vfr_hook_jump) || vc_hook->len > sizeof(rec.vc_hook_jump) ||
+        vcj_hook->len > sizeof(rec.vcj_hook_jump) || vcr_hook->len > sizeof(rec.vcr_hook_jump) ||
+        srm_hook->len > sizeof(rec.srm_hook_jump) || rrv_hook->len > sizeof(rec.rrv_hook_jump) ||
+        spd_hook->len > sizeof(rec.spd_hook_jump) || ssp_hook->len > sizeof(rec.ssp_hook_jump)) {
         rec.state = InstallState::NotResolved;
         return false;
     }
@@ -508,22 +935,89 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
     rec.trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(hook->at), hook->len);
     rec.ui_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(ui_hook->at), ui_hook->len);
     rec.tm_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(tm_hook->at), tm_hook->len);
+    rec.ae_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(ae_hook->at), ae_hook->len);
+    rec.vf_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(vf_hook->at), vf_hook->len);
+    rec.vfr_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(vfr_hook->at), vfr_hook->len);
+    rec.vc_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(vc_hook->at), vc_hook->len);
+    rec.vcr_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(vcr_hook->at), vcr_hook->len);
+    rec.srm_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(srm_hook->at), srm_hook->len);
+    rec.rrv_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(rrv_hook->at), rrv_hook->len);
+    rec.spd_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(spd_hook->at), spd_hook->len);
+    rec.ssp_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(ssp_hook->at), ssp_hook->len);
     if (rec.trampoline == nullptr || rec.ui_trampoline == nullptr || rec.tm_trampoline == nullptr ||
+        rec.ae_trampoline == nullptr || rec.vf_trampoline == nullptr ||
+        rec.vfr_trampoline == nullptr || rec.vc_trampoline == nullptr ||
+        rec.vcr_trampoline == nullptr || rec.srm_trampoline == nullptr ||
+        rec.rrv_trampoline == nullptr || rec.spd_trampoline == nullptr ||
+        rec.ssp_trampoline == nullptr ||
         !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->len, rec.hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookUiComposite), ui_hook->len, rec.ui_hook_jump) ||
-        !MakeHookJump(reinterpret_cast<void*>(&HookFinalTonemap), tm_hook->len, rec.tm_hook_jump)) {
+        !MakeHookJump(reinterpret_cast<void*>(&HookFinalTonemap), tm_hook->len, rec.tm_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookAutoExposure), ae_hook->len, rec.ae_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookVolumetricFogResolve), vf_hook->len,
+                      rec.vf_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookVolFogRecordView), vfr_hook->len,
+                      rec.vfr_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookVolumetricClouds), vc_hook->len,
+                      rec.vc_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookVolumetricCloudsJob), vcj_hook->len,
+                      rec.vcj_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookVolCloudsRecordView), vcr_hook->len,
+                      rec.vcr_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookSceneRefractionMip), srm_hook->len,
+                      rec.srm_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookRefractionRecordView), rrv_hook->len,
+                      rec.rrv_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookAmdSpdSceneColor), spd_hook->len,
+                      rec.spd_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookScreenSpaceShadowPartition), ssp_hook->len,
+                      rec.ssp_hook_jump)) {
         if (rec.trampoline != nullptr) VirtualFree(rec.trampoline, 0, MEM_RELEASE);
         if (rec.ui_trampoline != nullptr) VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
         if (rec.tm_trampoline != nullptr) VirtualFree(rec.tm_trampoline, 0, MEM_RELEASE);
+        if (rec.ae_trampoline != nullptr) VirtualFree(rec.ae_trampoline, 0, MEM_RELEASE);
+        if (rec.vf_trampoline != nullptr) VirtualFree(rec.vf_trampoline, 0, MEM_RELEASE);
+        if (rec.vfr_trampoline != nullptr) VirtualFree(rec.vfr_trampoline, 0, MEM_RELEASE);
+        if (rec.vc_trampoline != nullptr) VirtualFree(rec.vc_trampoline, 0, MEM_RELEASE);
+        if (rec.vcr_trampoline != nullptr) VirtualFree(rec.vcr_trampoline, 0, MEM_RELEASE);
+        if (rec.srm_trampoline != nullptr) VirtualFree(rec.srm_trampoline, 0, MEM_RELEASE);
+        if (rec.rrv_trampoline != nullptr) VirtualFree(rec.rrv_trampoline, 0, MEM_RELEASE);
+        if (rec.spd_trampoline != nullptr) VirtualFree(rec.spd_trampoline, 0, MEM_RELEASE);
+        if (rec.ssp_trampoline != nullptr) VirtualFree(rec.ssp_trampoline, 0, MEM_RELEASE);
         rec.trampoline = nullptr;
         rec.ui_trampoline = nullptr;
         rec.tm_trampoline = nullptr;
+        rec.ae_trampoline = nullptr;
+        rec.vf_trampoline = nullptr;
+        rec.vfr_trampoline = nullptr;
+        rec.vc_trampoline = nullptr;
+        rec.vcr_trampoline = nullptr;
+        rec.srm_trampoline = nullptr;
+        rec.rrv_trampoline = nullptr;
+        rec.spd_trampoline = nullptr;
+        rec.ssp_trampoline = nullptr;
         rec.state = InstallState::TrampolineFailed;
         return false;
     }
     rec.hook_index = static_cast<std::size_t>(hook - rec.sites);
     rec.ui_hook_index = static_cast<std::size_t>(ui_hook - rec.sites);
     rec.tm_hook_index = static_cast<std::size_t>(tm_hook - rec.sites);
+    rec.ae_hook_index = static_cast<std::size_t>(ae_hook - rec.sites);
+    rec.vf_hook_index = static_cast<std::size_t>(vf_hook - rec.sites);
+    rec.vfr_hook_index = static_cast<std::size_t>(vfr_hook - rec.sites);
+    rec.vc_hook_index = static_cast<std::size_t>(vc_hook - rec.sites);
+    rec.vcj_hook_index = static_cast<std::size_t>(vcj_hook - rec.sites);
+    rec.vcr_hook_index = static_cast<std::size_t>(vcr_hook - rec.sites);
+    rec.srm_hook_index = static_cast<std::size_t>(srm_hook - rec.sites);
+    rec.rrv_hook_index = static_cast<std::size_t>(rrv_hook - rec.sites);
+    rec.spd_hook_index = static_cast<std::size_t>(spd_hook - rec.sites);
+    rec.ssp_hook_index = static_cast<std::size_t>(ssp_hook - rec.sites);
     rec.state = InstallState::Prepared;
     return true;
 }
@@ -536,6 +1030,16 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
     const FoundSite& hook = rec.sites[rec.hook_index];
     const FoundSite& ui_hook = rec.sites[rec.ui_hook_index];
     const FoundSite& tm_hook = rec.sites[rec.tm_hook_index];
+    const FoundSite& ae_hook = rec.sites[rec.ae_hook_index];
+    const FoundSite& vf_hook = rec.sites[rec.vf_hook_index];
+    const FoundSite& vfr_hook = rec.sites[rec.vfr_hook_index];
+    const FoundSite& vc_hook = rec.sites[rec.vc_hook_index];
+    const FoundSite& vcj_hook = rec.sites[rec.vcj_hook_index];
+    const FoundSite& vcr_hook = rec.sites[rec.vcr_hook_index];
+    const FoundSite& srm_hook = rec.sites[rec.srm_hook_index];
+    const FoundSite& rrv_hook = rec.sites[rec.rrv_hook_index];
+    const FoundSite& spd_hook = rec.sites[rec.spd_hook_index];
+    const FoundSite& ssp_hook = rec.sites[rec.ssp_hook_index];
     rec.write_count = 0;
     for (std::size_t i = 0; i < n_extra; ++i) {
         rec.writes[rec.write_count++] = extra[i];
@@ -554,12 +1058,49 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
                                                      rec.ui_hook_jump, ui_hook.old_bytes, ui_hook.len};
     rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.tm_hook_index].name, tm_hook.at,
                                                      rec.tm_hook_jump, tm_hook.old_bytes, tm_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.ae_hook_index].name, ae_hook.at,
+                                                     rec.ae_hook_jump, ae_hook.old_bytes, ae_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.vf_hook_index].name, vf_hook.at,
+                                                     rec.vf_hook_jump, vf_hook.old_bytes, vf_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.vfr_hook_index].name, vfr_hook.at, rec.vfr_hook_jump, vfr_hook.old_bytes,
+        vfr_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.vc_hook_index].name, vc_hook.at,
+                                                     rec.vc_hook_jump, vc_hook.old_bytes, vc_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.vcj_hook_index].name, vcj_hook.at, rec.vcj_hook_jump, vcj_hook.old_bytes,
+        vcj_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.vcr_hook_index].name, vcr_hook.at, rec.vcr_hook_jump, vcr_hook.old_bytes,
+        vcr_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.srm_hook_index].name, srm_hook.at, rec.srm_hook_jump, srm_hook.old_bytes,
+        srm_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.rrv_hook_index].name, rrv_hook.at, rec.rrv_hook_jump, rrv_hook.old_bytes,
+        rrv_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.spd_hook_index].name, spd_hook.at, rec.spd_hook_jump, spd_hook.old_bytes,
+        spd_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.ssp_hook_index].name, ssp_hook.at, rec.ssp_hook_jump, ssp_hook.old_bytes,
+        ssp_hook.len};
 
     // Publish the trampolines before their jumps can exist. The hooks still do nothing but pass
     // through until `g_hook_live` is set below, after the whole batch succeeded.
     g_orig_source_set = reinterpret_cast<SourceSetFn>(rec.trampoline);
     g_orig_ui_composite = reinterpret_cast<UiCompositeFn>(rec.ui_trampoline);
     g_orig_final_tonemap = reinterpret_cast<FinalTonemapFn>(rec.tm_trampoline);
+    g_orig_auto_exposure = reinterpret_cast<AutoExposureFn>(rec.ae_trampoline);
+    g_orig_volfog_resolve = reinterpret_cast<VolumetricFogResolveFn>(rec.vf_trampoline);
+    g_orig_volfog_record_view = reinterpret_cast<VolFogRecordViewFn>(rec.vfr_trampoline);
+    g_orig_volumetric_clouds = reinterpret_cast<VolumetricCloudsFn>(rec.vc_trampoline);
+    g_orig_volclouds_record_view = reinterpret_cast<VolCloudsRecordViewFn>(rec.vcr_trampoline);
+    g_orig_scene_refraction_mip = reinterpret_cast<SceneRefractionMipFn>(rec.srm_trampoline);
+    g_orig_refract_record_view = reinterpret_cast<RefractionRecordViewFn>(rec.rrv_trampoline);
+    g_orig_amd_spd_scene_color = reinterpret_cast<AmdSpdSceneColorFn>(rec.spd_trampoline);
+    g_orig_ss_shadow_partition =
+        reinterpret_cast<ScreenSpaceShadowPartitionFn>(rec.ssp_trampoline);
     MemoryBarrier();
 
     rec.apply = ApplyCodeWrites(rec.writes, rec.write_count);
@@ -570,12 +1111,39 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
             g_orig_source_set = nullptr;
             g_orig_ui_composite = nullptr;
             g_orig_final_tonemap = nullptr;
+            g_orig_auto_exposure = nullptr;
+            g_orig_volfog_resolve = nullptr;
+            g_orig_volfog_record_view = nullptr;
+            g_orig_volumetric_clouds = nullptr;
+            g_orig_volclouds_record_view = nullptr;
+            g_orig_scene_refraction_mip = nullptr;
+            g_orig_refract_record_view = nullptr;
+            g_orig_amd_spd_scene_color = nullptr;
+            g_orig_ss_shadow_partition = nullptr;
             VirtualFree(rec.trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.tm_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.ae_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.vf_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.vfr_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.vc_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.vcr_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.srm_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.rrv_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.spd_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.ssp_trampoline, 0, MEM_RELEASE);
             rec.trampoline = nullptr;
             rec.ui_trampoline = nullptr;
             rec.tm_trampoline = nullptr;
+            rec.ae_trampoline = nullptr;
+            rec.vf_trampoline = nullptr;
+            rec.vfr_trampoline = nullptr;
+            rec.vc_trampoline = nullptr;
+            rec.vcr_trampoline = nullptr;
+            rec.srm_trampoline = nullptr;
+            rec.rrv_trampoline = nullptr;
+            rec.spd_trampoline = nullptr;
+            rec.ssp_trampoline = nullptr;
             return CommitOutcome::FailedNothingLeft;
         }
         // Something could not be put back (possibly the jump): the trampolines stay published,

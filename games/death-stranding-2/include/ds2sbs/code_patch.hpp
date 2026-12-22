@@ -39,7 +39,7 @@ struct CodeWrite {
     std::size_t len;
 };
 
-inline constexpr std::size_t kMaxWrites = 64;
+inline constexpr std::size_t kMaxWrites = 96;
 inline constexpr std::size_t kMaxPages = 2 * kMaxWrites;
 inline constexpr std::size_t kNoIndex = static_cast<std::size_t>(-1);
 

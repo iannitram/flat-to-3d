@@ -7,9 +7,9 @@
 //
 // Every code site below is found by a masked byte pattern that must match exactly once in `.text`
 // (ruling 52). If one does not, the DLL changes nothing and the game runs flat. All sites are
-// written at process start (static load, before any game thread exists). The 40 patches are
-// neutral with one view: each only changes what happens when a view's index differs from the main
-// view index, and with one view (index 0, main 0) it never does. The table and the
+// written at process start (static load, before any game thread exists). The 56 patches are
+// neutral with one view: each either changes what happens when a view's index differs from the
+// main view index or removes a `sub reg, x0` where `x0 == 0` for the single view. The table and the
 // math here are plain C++ so the host tests can read and run them (`tools/re/test_ds2_decima.py`).
 
 #pragma once
@@ -54,6 +54,60 @@ inline constexpr Site kSites[] = {
     {"FinalTonemap", SiteKind::Hook,
      "48 8B C4 53 48 81 EC 70 02 00 00 C5 7A 2C 91 D4 09 00 00", 0,
      "48 8B C4 53 48 81 EC 70 02 00 00 C5 7A 2C 91 D4 09 00 00", ""},
+    // #530: PostProcessor shared auto-exposure update; skipped for View 1 (u0 > 0) so both eyes
+    // tonemap with View 0's exposure instead of double-stepping adaptation on View 1.
+    {"AutoExposure", SiteKind::Hook,
+     "48 8B C4 4C 89 40 18 55 56 57 41 55 48 8D 68 D9 48 81 EC B8 00 00 00", 0,
+     "48 8B C4 4C 89 40 18 55 56 57 41 55 48 8D 68 D9", ""},
+    // #530: Per-view volumetric fog screen-space resolve wrapper and inner command-list recorder;
+    // records both eyes into the single async fog-resolve command list before its fence submit.
+    {"VolumetricFogResolve", SiteKind::Hook,
+     "48 89 5C 24 10 48 89 6C 24 18 57 48 83 EC 40 48 63 3D ?? ?? ?? ?? 48 8B 6C F9 08 83 E7 03", 0,
+     "48 89 5C 24 10 48 89 6C 24 18 57 48 83 EC 40", ""},
+    {"VolFogRecordView", SiteKind::Hook,
+     "40 53 56 57 41 54 41 55 41 56 41 57 B8 70 13 00 00", 0,
+     "40 53 56 57 41 54 41 55 41 56 41 57 B8 70 13 00 00", ""},
+    // #530: Per-view volumetric clouds/sky pass wrapper; invoked for each view in stereo so View 1
+    // renders its [cloudW/2..cloudW) viewport/scissor half of the shared cloud/sky target.
+    {"VolumetricClouds", SiteKind::Hook,
+     "48 89 5C 24 10 48 89 6C 24 18 56 48 81 EC 00 01 00 00 48 8B 05 ?? ?? ?? ?? 48 8B EA", 0,
+     "48 89 5C 24 10 48 89 6C 24 18 56 48 81 EC 00 01 00 00", ""},
+    // #530: Render-graph job wrapper for compute volumetric clouds & atmospheric sky scattering;
+    // invokes VolumetricCloudsCompute per eye in stereo so View 1 populates its half of sky/clouds.
+    {"VolumetricCloudsJob", SiteKind::Hook,
+     "48 83 EC 28 48 8B CA E8 ?? ?? ?? ?? B0 01 48 83 C4 28 C3 CC CC CC CC CC CC CC CC CC CC CC CC CC 48 83 EC 28 48 8B CA E8", 0,
+     "48 83 EC 28 48 8B CA E8 34 FD 00 00 B0 01", ""},
+    // #530: Per-view cloud raymarch + temporal resolve recorder inside VolumetricCloudsCompute;
+    // records both eyes into the single async compute command list before its 0->1 fence submit,
+    // swapping each eye's temporal cloud reprojection state in VolCloudsMgr.
+    {"VolCloudsRecordView", SiteKind::Hook,
+     "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 81 EC 20 01 00 00", 0,
+     "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20", ""},
+    // #530: Per-view scene refraction / SSR mip-pyramid job wrapper and inner command-list
+    // recorder; dispatches full two-eye atlas width so SSSR ClassifyTiles/Intersect/Denoiser
+    // populate ReflectionTexture across both eyes [0..right.x1).
+    {"SceneRefractionMip", SiteKind::Hook,
+     "48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 40 48 63 35 ?? ?? ?? ?? 48 8B 6C F2 08 83 E6 03 80 3D", 0,
+     "48 89 5C 24 10 48 89 6C 24 18 56 48 83 EC 40", ""},
+    {"RefractionRecordView", SiteKind::Hook,
+     "48 89 4C 24 08 53 56 57 41 54 41 56 48 81 EC 90 06 00 00", 0,
+     "48 89 4C 24 08 53 56 57 41 54 41 56 48 81 EC 90 06 00 00", ""},
+    // #530: 13-mip DepthDownSamples AmdSpd pyramid builder ([[rs+0xd0]+0x8a8], bound at
+    // [view+0x1230] for refractive draws and SSR). Dispatches from (0,0) using only
+    // desc[+0x240] = (x1 - x0) / nviews; doubled on single-eye calls so all 13 mips cover [0..x1).
+    {"AmdSpdSceneColor", SiteKind::Hook,
+     "48 89 5C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 B0 FE FF FF", 0,
+     "48 89 5C 24 08 55 56 57 41 54 41 55 41 56 41 57", ""},
+    // #530: Screen-space far-sun-shadow 64x64 4-quadrant tile partitioner. Computes viewport-local
+    // sun_x without adding rect.x0, then subtracts sun_x from atlas rect.x0/x1; normalized in
+    // stereo so View 1 partitions [0..w) and offsets out_srt[0..1] by (rect.x0, rect.y0).
+    {"ScreenSpaceShadowPartition", SiteKind::Hook,
+     "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B D8", 0,
+     "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57", ""},
+    // #530: Compute volumetric clouds & sky pass called by VolumetricCloudsJob(view_list).
+    {"VolumetricCloudsCompute", SiteKind::Function,
+     "40 53 55 41 57 48 83 EC 70 48 8B 05 ?? ?? ?? ?? 4C 8B F9 48 8B 98 20 09 00 00", 0,
+     "40 53 55 41 57 48 83 EC 70", ""},
     // Per-eye camera: CameraState::SetFromViewFrustumInfo(camera, frustum).
     {"CameraStateSetFromFrustum", SiteKind::Function,
      "48 89 5C 24 18 56 57 41 56 48 81 EC F0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 E0 00 00 00 C5 FC 10 02", 0,
@@ -70,18 +124,38 @@ inline constexpr Site kSites[] = {
     {"PostProcMaskRead", SiteKind::RipRead,
      "8B 35 ?? ?? ?? ?? 85 F6 74 1A F7 C6 FF DF FF FF 75 08", 0,
      "8B 35", ""},
+    // #530: Main-view index global read in VolumetricFogResolve (`movsxd rdi, [rip+disp32]`).
+    {"MainViewIndexRead", SiteKind::RipRead,
+     "48 63 3D ?? ?? ?? ?? 48 8B 6C F9 08 83 E7 03 80 3D ?? ?? ?? ?? 00", 0,
+     "48 63 3D", ""},
+    // #530: VolumetricClouds takes its view index from `[rbp+0x04]` (set by HookVolumetricClouds).
+    {"VolumetricCloudsViewArg", SiteKind::Patch,
+     "48 63 05 ?? ?? ?? ?? B9 20 00 08 00 48 89 BC 24 10 01 00 00 48 8B 6C C5 08", 0,
+     "48 63 05 21 27 CB 03", "48 63 45 04 90 90 90"},
+    // #530: LookupViewSunLight tests bit 0 instead of `1 << view_index` (1-view neutral: r14d == 0)
+    // so View 1 finds the active directional sun in VolClouds, VolFogResolve, and RenderLightsJob.
+    {"LookupSunViewZero", SiteKind::Patch,
+     "4C 63 4F 10 41 8B CE C5 FA 10 25 ?? ?? ?? ?? 41 B8 01 00 00 00", 4,
+     "41 8B CE", "31 C9 90"},
+    // #530: Per-view visibility culling mask & main-view context bit give View 1 full atmosphere/fog.
+    {"ViewCullMainMask", SiteKind::Patch,
+     "45 3B D7 75 1D 8B 8B 94 06 00 00 85 C9 74 0C 83 E9 01", 3, "75 1D", "90 90"},
+    {"ViewContextMainBit", SiteKind::Patch,
+     "41 3B D7 8B C7 0F 94 C0 FF C2 09 81 A0 9B FF FF", 5, "0F 94 C0", "B0 01 90"},
     // Lighting: PrioritizeLights loops over the job's view count, not the main-view index.
     {"PrioritizeLightsViewLoop", SiteKind::Patch,
      "48 63 35 ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 33 DB 89 75 9F", 0,
      "48 63 35 5C 5D C6 03", "48 63 32 48 FF CE 90"},
-    // Full grading for view 1: ApplyColorize takes the main-view branch.
+    // Full grading for view 1: ApplyColorize takes the main-view branch and skips the non-main
+    // target zero-clear right before ApplyColorize runs.
     {"ApplyColorizeMainView", SiteKind::Patch,
      "3B F2 75 04 33 C9 EB 05 B9 01 00 00 00", 2, "75 04", "90 90"},
+    {"ApplyColorizeSkipClear", SiteKind::Patch,
+     "0F 85 ?? ?? ?? ?? 3B F2 0F 84 90 00 00 00 4C 8B B7 B0 00 00 00", 8,
+     "0F 84 90 00 00 00", "E9 91 00 00 00 90"},
     // Full quality for view 1: gates that give non-main views the mirror-view path.
     {"WaterSurfaceDepth", SiteKind::Patch,
      "0F 85 ?? ?? ?? ?? 48 8B 3D ?? ?? ?? ?? 8B DE 83 E3 03", 0, "0F 85 ED 00 00 00", "90 90 90 90 90 90"},
-    {"VolumeLightAmount", SiteKind::Patch,
-     "0F 85 ?? ?? ?? ?? 4C 8B 3D ?? ?? ?? ?? 8B DF 83 E3 03", 0, "0F 85 19 03 00 00", "90 90 90 90 90 90"},
     {"LightComposeMirrorSkip", SiteKind::Patch,
      "74 19 E8 ?? ?? ?? ?? 48 85 C0 74 0F E8 ?? ?? ?? ?? 80 78 63 00 0F 85 ?? ?? ?? ?? 48 8B 8F 80 00 00 00", 0, "74 19", "EB 19"},
     {"LightComposeDdgiPass0", SiteKind::Patch,
@@ -96,13 +170,33 @@ inline constexpr Site kSites[] = {
      "74 1A E8 ?? ?? ?? ?? 48 85 C0 74 10 E8 ?? ?? ?? ?? 80 78 63 00", 0, "74 1A", "EB 1A"},
     {"GBufferFinalizeFull", SiteKind::Patch,
      "0F 85 ?? ?? ?? ?? 4C 8B C6 48 8B D3 49 8B CE", 0, "0F 85 F9 01 00 00", "90 90 90 90 90 90"},
-    {"GBufferFinalizeNoFallthrough", SiteKind::Patch,
-     "80 3D ?? ?? ?? ?? 00 75 0E 4C 8B C6 48 8B D3 49 8B CE", 7, "75 0E", "EB 0E"},
-    // #530: Half-res GBuffer downscale (0x24fd8f0) dispatches from (0,0) with w = x1 - x0,
+    // #530: GBufferFinalize auxiliary pass dispatches from (0,0) with w = x1 - x0; NOP
+    // `sub edx, [r8+0x200]` so View 1 covers [0..x1) (neutral for one view where x0 == 0).
+    {"GBufferFinalizeFullWidth", SiteKind::Patch,
+     "67 41 8B 90 08 02 00 00 45 8B 88 0C 02 00 00 41 2B 90 00 02 00 00 45 2B 88 04 02 00 00", 15,
+     "41 2B 90 00 02 00 00", "90 90 90 90 90 90 90"},
+    // #530: Half-res GBuffer downscale dispatches from (0,0) with w = x1 - x0,
     // leaving View 1's [x0/2..x1/2) unwritten; NOP `sub eax, [r9+0x200]` so it covers [0..x1/2).
     {"GBufferDownscaleFullWidth", SiteKind::Patch,
      "41 8B 81 08 02 00 00 48 8B FA 41 2B 81 00 02 00 00 48 8B D9", 10,
      "41 2B 81 00 02 00 00", "90 90 90 90 90 90 90"},
+    // #530: PostProcessor refraction scene-color copy blits from (0,0) with w = x1 - x0, leaving
+    // View 1's [x0..x1) unwritten for camera-lens raindrops; NOP `sub edx, r8d` (1-view x0 == 0).
+    {"RefractionCopyFullWidth", SiteKind::Patch,
+     "C4 C1 F9 7E C0 C4 E3 F9 16 C2 01 C5 E8 57 D2 48 8B C2 4C 8D 4C 24 40 48 C1 E8 20 41 2B D0", 27,
+     "41 2B D0", "90 90 90"},
+    // #530: SSRWaterDome raymarch writes ReflectionTexture ([view+0x12b0], sampled by camera-lens
+    // raindrops & SSRComposite) using PixelToWorldUnproject(&view->rect) for threads [x0..x1) with
+    // zero viewport offset in SSRWaterDomeSRT, yet `sub edi, [rsp+0x40]` truncated Dispatch to
+    // [0..x1-x0), leaving View 1's [x0..x1) (u >= 0.30) unwritten; NOP so Dispatch covers [0..x1).
+    {"SSRWaterDomeFullWidth", SiteKind::Patch,
+     "2B 74 24 44 41 B9 01 00 00 00 2B 7C 24 40 48 8B CB C6 44 24 20 00", 10,
+     "2B 7C 24 40", "90 90 90 90"},
+    // #530: ForwardRefractionMip post-forward (0,0)-origin compute pass on SceneColor has no CB
+    // viewport offset; NOP `sub ecx, eax` (x1 - x0) so View 1 covers [0..x1) (1-view eax == 0).
+    {"ForwardPostComputeFullWidth", SiteKind::Patch,
+     "48 8B 9C 24 40 0B 00 00 8B 97 60 11 00 00 44 8B 87 68 11 00 00 41 3B D0 74 24 8B 87 6C 11 00 00 39 87 64 11 00 00 74 16 C5 F8 10 87 60 11 00 00 C5 F9 7E C0 C4 E3 79 16 C1 02 2B C8 EB 30", 58,
+     "2B C8", "90 90"},
     {"SsaoJob", SiteKind::Patch,
      "0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 78 62 00", 0, "0F 84 88 00 00 00", "E9 89 00 00 00 90"},
     {"SsaoMainPath", SiteKind::Patch,
@@ -127,6 +221,23 @@ inline constexpr Site kSites[] = {
      "74 36 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 84 24 9C 00 00 00 00", 0, "74 36", "EB 36"},
     {"ForwardMode", SiteKind::Patch,
      "41 0F 44 C7 89 44 24 28 48 89 7C 24 20 E8 ?? ?? ?? ??", 0, "41 0F 44 C7", "44 89 F8 90"},
+    {"ForwardSubMode", SiteKind::Patch,
+     "41 0F 44 C4 89 44 24 28 48 89 7C 24 20 E8 ?? ?? ?? ?? 4D 8B CF", 0, "41 0F 44 C4", "44 89 E0 90"},
+    {"ForwardCollectMainFlag", SiteKind::Patch,
+     "75 03 83 C8 08 44 8B 65 7F 48 8D 4E 28 8B 55 DF", 0, "75 03", "90 90"},
+    {"ForwardCollectMirrorSkipA", SiteKind::Patch,
+     "74 23 E8 ?? ?? ?? ?? 48 85 C0 74 16 E8 ?? ?? ?? ?? 45 0F B6 E4 80 78 63 00", 0,
+     "74 23", "EB 23"},
+    {"ForwardCollectMirrorSkipB", SiteKind::Patch,
+     "0F 84 91 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 83 00 00 00 E8 ?? ?? ?? ?? 80 78 63 00", 0,
+     "0F 84 91 00 00 00", "E9 92 00 00 00 90"},
+    {"ForwardRefractionMipMirrorSkip", SiteKind::Patch,
+     "74 27 E8 ?? ?? ?? ?? 48 85 C0 74 1D E8 ?? ?? ?? ?? 80 78 63 00", 0,
+     "74 27", "EB 27"},
+    {"ForwardEnvBufferAlloc", SiteKind::Patch,
+     "0F 85 ?? ?? ?? ?? 48 8B 85 30 3D 00 00 48 8B B8 90 09 00 00 48 85 FF", 0, "0F 85 D3 01 00 00", "90 90 90 90 90 90"},
+    {"ForwardMaterialPrepare", SiteKind::Patch,
+     "0F 85 ?? ?? ?? ?? 48 89 5C 24 60 49 8B 58 08 48 83 E3 F0", 0, "0F 85 DE 02 00 00", "90 90 90 90 90 90"},
     {"ForwardMaterialBind", SiteKind::Patch,
      "0F 85 ?? ?? ?? ?? 8B 17 8B C2 C1 E8 0E", 0, "0F 85 C0 00 00 00", "90 90 90 90 90 90"},
     {"OutlineDrawMode", SiteKind::Patch,
@@ -188,6 +299,15 @@ inline constexpr std::size_t kRenderSystemAaMode = 0x90;    // int32; 0 = no ant
 inline constexpr std::size_t kRenderSystemDrsOn = 0x9C8;    // uint8; 0 = dynamic resolution off
 inline constexpr std::size_t kRenderSystemDrsScale = 0x5D4;  // float; 1.0 = full resolution
 inline constexpr std::size_t kRenderSystemDrsActiveScale = 0xA14;  // float; active DRS scale
+inline constexpr std::size_t kVolCloudsHistoryOffset = 0x1750;     // VolCloudsMgr temporal history
+inline constexpr std::size_t kVolCloudsHistorySize = 0xB0;
+inline constexpr std::size_t kSsrDescWidthOffset = 0x240;          // float width in AMDSSRConstantDesc
+// PostProcessor feature bits cleared while two views are active (restored when flat):
+// - 0x00006: temporal AA / sharpen sub-passes
+// - 0x00008: full-screen lens-dirt / glare overlay (evaluates uv_norm.x in [1..2] on View 1)
+// - 0x00040: BuildTonemapCB screen-space directional gradient (cb+0x40 / cb+0x184 bit 0x20)
+// - 0x30000: radial vignette (0x10000) and chromatic aberration / lens distortion (0x20000)
+inline constexpr std::uint32_t kPostMaskStereoClearBits = 0x3004EU;
 
 /// Single-view frames to wait before passing two views. Two views from the very first scene frame
 /// hung the game (cause unknown); the live probe waited 300.
