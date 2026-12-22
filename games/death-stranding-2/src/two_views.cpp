@@ -700,8 +700,13 @@ void HookRefractionRecordView(void* mgr, std::uint64_t dl_flag, void* cmd_list,
     if (g_refract_job_two_eyes.exchange(false, std::memory_order_acq_rel) &&
         g_refract_job_views[0] != nullptr && g_refract_job_views[1] != nullptr) {
         if (BuildFullAtlasRefractionView(g_refract_job_views[0], g_refract_job_views[1])) {
+            // Stereo two-view mode: AMDSSRConstantDesc has no viewport-origin field, so
+            // running SSSR on a combined full-atlas rect with View 0's single-eye CamSnap
+            // stretches View 0's frustum 2x horizontally across both eyes. Passing dl_flag = 0
+            // selects the engine's built-in SSR fallback clear so both eyes fall back cleanly
+            // to per-eye stereo-accurate sky-dome + cubemap probe reflections (1-view neutral).
             g_in_full_atlas_refract = true;
-            g_orig_refract_record_view(mgr, dl_flag, cmd_list, g_refract_full_view,
+            g_orig_refract_record_view(mgr, 0, cmd_list, g_refract_full_view,
                                        g_refract_full_view, rs_ctx);
             g_in_full_atlas_refract = false;
             return;
