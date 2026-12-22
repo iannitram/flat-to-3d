@@ -7,9 +7,10 @@
 //
 // Every code site below is found by a masked byte pattern that must match exactly once in `.text`
 // (ruling 52). If one does not, the DLL changes nothing and the game runs flat. All sites are
-// written at process start (static load, before any game thread exists). The 56 patches are
+// written at process start (static load, before any game thread exists). The 64 patches are
 // neutral with one view: each either changes what happens when a view's index differs from the
-// main view index or removes a `sub reg, x0` where `x0 == 0` for the single view. The table and the
+// main view index, fixes a swapped x0/y0 clip add where x0 == y0 == 0, or removes a `sub reg, x0`
+// where `x0 == 0` for the single view. The table and the
 // math here are plain C++ so the host tests can read and run them (`tools/re/test_ds2_decima.py`).
 
 #pragma once
@@ -98,9 +99,9 @@ inline constexpr Site kSites[] = {
     {"AmdSpdSceneColor", SiteKind::Hook,
      "48 89 5C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 B0 FE FF FF", 0,
      "48 89 5C 24 08 55 56 57 41 54 41 55 41 56 41 57", ""},
-    // #530: Screen-space far-sun-shadow 64x64 4-quadrant tile partitioner. Computes viewport-local
-    // sun_x without adding rect.x0, then subtracts sun_x from atlas rect.x0/x1; normalized in
-    // stereo so View 1 partitions [0..w) and offsets out_srt[0..1] by (rect.x0, rect.y0).
+    // #530 / #539: Screen-space far-sun-shadow 64x64 4-quadrant tile partitioner. Computes
+    // viewport-local sun_x without adding rect.x0, then subtracts sun_x from atlas rect.x0/x1;
+    // normalized in stereo so View 1 partitions [0..w) while caller CB supplies ViewportOrigin.
     {"ScreenSpaceShadowPartition", SiteKind::Hook,
      "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B D8", 0,
      "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57", ""},
@@ -209,6 +210,35 @@ inline constexpr Site kSites[] = {
      "0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 78 62 00", 0, "0F 84 88 00 00 00", "E9 89 00 00 00 90"},
     {"SsaoMainPath", SiteKind::Patch,
      "0F 95 C3 88 5C 24 68 E8 ?? ?? ?? ?? 48 85 C0", 0, "0F 95 C3", "30 DB 90"},
+    // #539: ScreenSpaceShadows clip-rect builder adds r8 (rect.y0) to x_max and rdx (rect.x0) to
+    // y_min, causing View 1 (x0 > 0, y0 == 0) to early-exit when x0 + x_min >= y0 + x_max; swap
+    // back to rdx + x_max and r8 + y_min (1-view neutral where x0 == y0 == 0).
+    {"ScreenSpaceShadowClipX1", SiteKind::Patch,
+     "EB 05 3B C3 0F 4F C3 C5 A2 59 49 0C C5 A2 5C D1 45 8D 1C 00 C5 F8 57 C0 C5 FA 2A C6", 16,
+     "45 8D 1C 00", "44 8D 1C 02"},
+    {"ScreenSpaceShadowClipY0", SiteKind::Patch,
+     "41 8B C1 EB 05 3B C6 0F 4F C6 C5 A2 59 49 04 44 8D 0C 10 C5 A2 5C C9 C5 F2 59 C4", 15,
+     "44 8D 0C 10", "45 8D 0C 00"},
+    // #539: ScreenSpaceShadows writes `(view_index != 1) ? 1.0f : 0.0f` into CB+0xB0, forcing
+    // View 1 onto the non-primary branch; force `al = 1` (1-view neutral where r8d == 0 != 1).
+    {"ScreenSpaceShadowMainFlag", SiteKind::Patch,
+     "41 83 F8 01 C5 F8 11 94 24 20 02 00 00 0F 95 C0 C5 FA 2A C0 48 8B 84 24 88 05 00 00", 13,
+     "0F 95 C0", "B0 01 90"},
+    // #539: SSAO / XeGTAO dispatches from (0,0) with w = x1 - x0 and zero ViewportOrigin offset,
+    // leaving View 1's [x0..x1) of TI_SSAO_OUTPUT unwritten (0.0 = full occlusion, ~2x darker
+    // cast shadows); NOP the 4 `sub reg, [view+0x200]` width subtractions (1-view neutral x0 == 0).
+    {"SsaoDispatchFullWidth", SiteKind::Patch,
+     "41 8B 90 08 02 00 00 4D 8B F0 41 2B 90 00 02 00 00 41 8B 88 0C 02 00 00 41 2B 88 04 02 00 00", 10,
+     "41 2B 90 00 02 00 00", "90 90 90 90 90 90 90"},
+    {"SsaoCbFullWidth", SiteKind::Patch,
+     "C5 F0 57 C9 C5 F2 2A C8 41 8B 86 08 02 00 00 41 2B 86 00 02 00 00 80 3D ?? ?? ?? ?? 00 C5 F8 57 C0", 15,
+     "41 2B 86 00 02 00 00", "90 90 90 90 90 90 90"},
+    {"SsaoTemporalFullWidth", SiteKind::Patch,
+     "C5 E8 57 D2 C5 EA 2A D0 41 8B 86 08 02 00 00 41 2B 86 00 02 00 00 C5 FA 2A C8 41 8B 86 1C 02 00 00", 15,
+     "41 2B 86 00 02 00 00", "90 90 90 90 90 90 90"},
+    {"SsaoUpsampleFullWidth", SiteKind::Patch,
+     "0F 95 C1 66 89 84 24 98 0B 00 00 41 2B 9E 00 02 00 00 41 2B BE 04 02 00 00 D3 EB D3 EF", 11,
+     "41 2B 9E 00 02 00 00", "90 90 90 90 90 90 90"},
     {"ColorizeVolumetricFog", SiteKind::Patch,
      "74 03 44 8B F9 4C 8B AA 38 01 00 00 C4 41 78 10 B6 00 02 00 00", 0, "74 03", "EB 03"},
     {"ColorizeRealSrv", SiteKind::Patch,
