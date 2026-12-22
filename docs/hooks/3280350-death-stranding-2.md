@@ -89,11 +89,11 @@ logged (`ruling-52: two-views site ...`). Matches were counted in `.text` of the
 `VERSION.dll`). In `DllMain` (`DLL_PROCESS_ATTACH` with a non-null `lpReserved`, a static load)
 the loader is still resolving the exe's imports: the exe's entry point has not run and no game
 thread exists. Every site the DLL needs is validated first, before anything is written: the
-StreamingManager ctor and store signatures (rows 1 and 2) and the ctor prologue bytes, then all 75
+StreamingManager ctor and store signatures (rows 1 and 2) and the ctor prologue bytes, then all 76
 two-view sites; any miss writes nothing. Only then are all sites written there, so nothing else can be executing the bytes
 being written and no thread suspension is needed. The install only reads PE headers, scans
 `.text` with fixed tables (no allocation), allocates the trampoline (`VirtualAlloc`), publishes
-it, and writes the 56 patches and then the hook jumps as one transaction (`VirtualProtect`,
+it, and writes the 57 patches and then the hook jumps as one transaction (`VirtualProtect`,
 `memcpy`, `FlushInstructionCache`). Each page's original protection is recorded on its first
 unprotect and put back on success and on rollback; if it cannot be put back the whole batch is
 rolled back, so success is never reported with a page left writable. A failed write rolls back
@@ -106,7 +106,7 @@ first normal `version.dll` call. A dynamic (late) load installs nothing and says
 The hook passes the game's view set through unchanged until the ini has been read, and whenever
 `stereo_mode` is not `dual` or F9 has switched to flat.
 
-**Why the patches can be installed unconditionally (neutral with one view).** Each of the 56
+**Why the patches can be installed unconditionally (neutral with one view).** Each of the 57
 patches either changes what happens when a view's index differs from the main-view index (the
 global at `0x6266858`, written by the view builder at `0x6a6c54` as the last view, so `0` when the
 game draws one view) or NOPs a `sub reg, x0` on a `(0,0)`-origin full-width dispatch where `x0 == 0`
@@ -114,7 +114,7 @@ for a single view. The "One view" column gives, for each patch, the instruction 
 the comparison with the main-view index or `x0` offset it depends on (`[main]` = `[0x6266858]`; checked by
 disassembly of this build). With one view the view index is `0`, `x0` is `0`, and the main index is `0`, so
 every patched branch, `setcc`, `cmov` and width computation already takes the single-view path; the PrioritizeLights
-loop bound changes from the main index to the job's view count - 1, both `0`. None of the 56 is
+loop bound changes from the main index to the job's view count - 1, both `0`. None of the 57 is
 non-neutral with one view. The one case where they would change the game's own rendering is a
 frame in which the game itself sends more than one view (a planar-mirror view below the main
 one): its non-main views would then take the full-quality paths. The hook logs once if the game
@@ -161,6 +161,7 @@ ever sends more than one view on its own.
 | RefractionCopyFullWidth | Patch | `0x257a78c` | `C4 C1 F9 7E C0 C4 E3 F9 16 C2 01 C5 E8 57 D2 48 8B C2 4C 8D 4C 24 40 48 C1 E8 20 41 2B D0` | +27 | `41 2B D0` -> `90 90 90` | 1 | neutral: NOPs `sub edx, r8d`; with one view `x0 == 0` | `PostProcessor` refraction `SceneColor` copy (`0x257a5b0 -> [0x146034ba8]`) blits from `(0,0)` across `[0..x1)` (`#530`), 2026-12-20 | verified (static + live) |
 | SSRWaterDomeFullWidth | Patch | `0x257a18f` | `2B 74 24 44 41 B9 01 00 00 00 2B 7C 24 40 48 8B CB C6 44 24 20 00` | +10 | `2B 7C 24 40` -> `90 90 90 90` | 1 | neutral: NOPs `sub edi, [rsp+0x40]`; with one view `x0 == 0` | `SSRWaterDome` (`0x2579d10`) dispatches across `[0..x1)` so `ReflectionTexture` covers View 1 `[x0..x1)` (`#530`), 2026-12-21 | verified (static + live) |
 | ForwardPostComputeFullWidth | Patch | `0x25470fd` | `48 8B 9C 24 40 0B 00 00 8B 97 60 11 00 00 44 8B 87 68 11 00 00 41 3B D0 74 24 8B 87 6C 11 00 00 39 87 64 11 00 00 74 16 C5 F8 10 87 60 11 00 00 C5 F9 7E C0 C4 E3 79 16 C1 02 2B C8 EB 30` | +58 | `2B C8` -> `90 90` | 1 | neutral: NOPs `sub ecx, eax`; with one view `x0 == 0` | `ForwardRefractionMip` `(0,0)`-origin post-forward compute pass covers `[0..x1)` (`#530`), 2026-12-21 | verified (static + live) |
+| OrderFwdbgPreForwardCopy | Patch | `0x2604cd1` | `83 7C 24 74 5E 75 62 80 3D ?? ?? ?? ?? 00 74 59 48 8B 05 ?? ?? ?? ?? 48 8B D3 48 8B 88 D0 00 00 00` | +7 | `80 3D 12 D3 B9 07 00 74 59` -> `83 7C 24 70 00 74 5B 90 90` | 1 | neutral: tests `cmp dword ptr [rsp+0x70], 0; je 0x2604d33`; with one view `[rsp+0x70]` is always `0` | populates `TI[+0x098]` (`PreForwardSceneColor`) from `TI[+0x038]` (`SceneColor`) on View 1 right after Sky/Atmosphere (`0x2b8020`) and before `ORDER_FWDBG` / `FullResCustomForward` camera-lens water droplets sample it (`#530`), 2026-12-22 | verified (static + live) |
 | SsaoJob | Patch | `0x2602486` | `0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 78 62 00` | +0 | `0F 84 88 00 00 00` -> `E9 89 00 00 00 90` | 1 | neutral: `je 0x2602514` after `cmp ebp, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | SsaoMainPath | Patch | `0x25f668d` | `0F 95 C3 88 5C 24 68 E8 ?? ?? ?? ?? 48 85 C0` | +0 | `0F 95 C3` -> `30 DB 90` | 1 | neutral: `setne bl` after `cmp ecx, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | ColorizeVolumetricFog | Patch | `0x258d440` | `74 03 44 8B F9 4C 8B AA 38 01 00 00 C4 41 78 10 B6 00 02 00 00` | +0 | `74 03` -> `EB 03` | 1 | neutral: `je 0x258d445` after `cmp eax, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |

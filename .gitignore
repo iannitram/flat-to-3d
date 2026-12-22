@@ -11,5 +11,6 @@ decky/dist/
 target/
 crates/*/Cargo.lock
 
-# Local agent notes (private paths), never committed
+# Local agent notes & scratch state (private paths), never committed
 CLAUDE.local.md
+.claude/

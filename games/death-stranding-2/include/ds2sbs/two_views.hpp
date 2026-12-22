@@ -197,6 +197,14 @@ inline constexpr Site kSites[] = {
     {"ForwardPostComputeFullWidth", SiteKind::Patch,
      "48 8B 9C 24 40 0B 00 00 8B 97 60 11 00 00 44 8B 87 68 11 00 00 41 3B D0 74 24 8B 87 6C 11 00 00 39 87 64 11 00 00 74 16 C5 F8 10 87 60 11 00 00 C5 F9 7E C0 C4 E3 79 16 C1 02 2B C8 EB 30", 58,
      "2B C8", "90 90"},
+    // #530: ORDER_FWDBG pass 0x5e runs right after both eyes' Sky/Atmosphere composite into
+    // SceneColor and right before ORDER_FWDBG / FullResCustomForward refractive draws (camera-lens
+    // water droplets) sample PreForwardSceneColor. In non-override gameplay the full-atlas
+    // SceneColor -> PreForwardSceneColor copy is skipped, leaving View 1 [x0..x1) at (0,0,0);
+    // run that copy on View 1 (`[rsp+0x70] != 0`, 1-view neutral where `[rsp+0x70]` is always 0).
+    {"OrderFwdbgPreForwardCopy", SiteKind::Patch,
+     "83 7C 24 74 5E 75 62 80 3D ?? ?? ?? ?? 00 74 59 48 8B 05 ?? ?? ?? ?? 48 8B D3 48 8B 88 D0 00 00 00", 7,
+     "80 3D 12 D3 B9 07 00 74 59", "83 7C 24 70 00 74 5B 90 90"},
     {"SsaoJob", SiteKind::Patch,
      "0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 78 62 00", 0, "0F 84 88 00 00 00", "E9 89 00 00 00 90"},
     {"SsaoMainPath", SiteKind::Patch,

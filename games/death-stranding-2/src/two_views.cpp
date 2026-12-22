@@ -691,13 +691,17 @@ bool BuildFullAtlasRefractionView(const void* left_view, const void* right_view)
     }
 }
 
+thread_local bool g_in_full_atlas_refract = false;
+
 void HookRefractionRecordView(void* mgr, std::uint64_t dl_flag, void* cmd_list,
                               const void* view_r9, const void* view_s20, void* rs_ctx) {
     if (g_refract_job_two_eyes.exchange(false, std::memory_order_acq_rel) &&
         g_refract_job_views[0] != nullptr && g_refract_job_views[1] != nullptr) {
         if (BuildFullAtlasRefractionView(g_refract_job_views[0], g_refract_job_views[1])) {
+            g_in_full_atlas_refract = true;
             g_orig_refract_record_view(mgr, dl_flag, cmd_list, g_refract_full_view,
                                        g_refract_full_view, rs_ctx);
+            g_in_full_atlas_refract = false;
             return;
         }
     }
@@ -727,7 +731,7 @@ std::uint8_t HookSceneRefractionMip(void* job_self, const void* view_list) {
 
 void HookAmdSpdSceneColor(void* a1, void* ctx, void* a3, void* bundle, void* desc) {
     if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
-        desc != nullptr) {
+        !g_in_full_atlas_refract && desc != nullptr) {
         float saved_w = 0.0f;
         bool widened = false;
         auto* const bytes = static_cast<std::uint8_t*>(desc);
