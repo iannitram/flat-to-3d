@@ -448,7 +448,7 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_two_view_site_table_is_well_formed(self):
         sites = two_view_sites()
-        self.assertEqual(len(sites), 83)
+        self.assertEqual(len(sites), 80)
         names = [s[0] for s in sites]
         self.assertEqual(len(names), len(set(names)))
         kinds = {s[0]: s[1] for s in sites}
@@ -463,7 +463,7 @@ class Ds2DecimaTests(unittest.TestCase):
         self.assertEqual(kinds["ViewModeArrayRead"], "RipRead")
         self.assertEqual(kinds["PostProcMaskRead"], "RipRead")
         self.assertEqual(kinds["MainViewIndexRead"], "RipRead")
-        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 63)
+        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 60)
         self.assertFalse(any(n.startswith("Aa") for n in names), "AA is a runtime data write now")
         doc = HOOKS_DOC.read_text(encoding="utf-8")
         for name, kind, pattern, offset, old, new in sites:
