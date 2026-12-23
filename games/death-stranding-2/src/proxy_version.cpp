@@ -63,7 +63,7 @@ void LoadIniConfig() {
     const std::wstring ini_path = g_game_dir + kConfigFileName;
     FILE* f = _wfopen(ini_path.c_str(), L"rb");
     if (!f) {
-        Log("config: %ls not found; using defaults (ipd_mm=64.0, convergence_m=3.0, stereo_mode=dual, ds2_aa_off=1)",
+        Log("config: %ls not found; using defaults (ipd_mm=84.0, convergence_m=3.5, stereo_mode=dual, ds2_aa_off=1)",
             kConfigFileName);
         return;
     }

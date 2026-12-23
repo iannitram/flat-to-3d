@@ -84,6 +84,13 @@ void MarkTwoViewConfigReady() noexcept;
 /// Publishes the live UI overlay D3D12 resource for `HookedPresent` to blend into both eyes.
 void SetUiOverlayResource(ID3D12Resource* res) noexcept;
 
+/// Increments the monotonic engine composite counter each time `UiComposite` executes so
+/// `HookedPresent` can copy fresh non-stereo backbuffers without re-splitting on duplicate Present.
+void NoteEngineCompositeFrame() noexcept;
+
+/// Latest monotonic engine composite epoch recorded by `NoteEngineCompositeFrame`.
+[[nodiscard]] std::uint64_t EngineCompositeEpoch() noexcept;
+
 /// Records that `.text` could not be found at process start.
 void NoteTwoViewNoTextSection() noexcept;
 

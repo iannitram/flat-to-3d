@@ -35,8 +35,8 @@ enum class DebugViewMode : std::int8_t {
 
 /// Stereo parameters loaded from `flat3d-decima.ini`.
 struct StereoParams {
-    float ipd_mm = 64.0f;
-    float convergence_m = 3.0f;
+    float ipd_mm = 84.0f;
+    float convergence_m = 3.5f;
     std::uint32_t sbs_width = 3840;
     std::uint32_t sbs_height = 1080;
     std::uint32_t eye_width = 1920;
@@ -159,7 +159,7 @@ public:
         // Left eye (`sign = -1`) shifts frustum right (`+frustum_shift`), right eye (`sign = +1`)
         // shifts frustum left (`-frustum_shift`) so objects at `z == convergence_m` project to the
         // same NDC X coordinate in both halves.
-        const float conv = params_.convergence_m >= 0.5f ? params_.convergence_m : 3.0f;
+        const float conv = params_.convergence_m >= 0.5f ? params_.convergence_m : 3.5f;
         const float near_d = state.frustum_info.near_plane > 1e-4f
                                  ? state.frustum_info.near_plane
                                  : 0.1f;

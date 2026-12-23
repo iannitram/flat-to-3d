@@ -44,6 +44,7 @@ CreateSwapChainForHwndFn g_orig_create_swapchain_hwnd = nullptr;
 std::mutex g_dxgi_mutex;
 std::atomic<bool> g_present_hooked{false};
 std::atomic<std::uint64_t> g_present_frames{0};
+std::atomic<std::uint64_t> g_composite_epoch{0};
 ComPtr<ID3D12CommandQueue> g_cmd_queue;
 std::atomic<ID3D12Resource*> g_ui_res{nullptr};
 
@@ -59,11 +60,15 @@ DXGI_FORMAT ResolveViewFormat(DXGI_FORMAT fmt) noexcept {
 
 struct Ds2UiOverlayPass {
     static constexpr std::size_t kRingSize = 3;
+    static constexpr std::size_t kSrvHeapCount = kRingSize + 1;  // 0..2 = UI ring, 3 = mono copy
+    static constexpr std::size_t kMonoSrvSlot = kRingSize;
     static constexpr std::size_t kMaxBackBuffers = 4;
 
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12RootSignature> root_sig;
     ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12PipelineState> pso_mono_sbs;
+    ComPtr<ID3D12PipelineState> pso_mono_full;
     ComPtr<ID3D12DescriptorHeap> srv_heap;
     ComPtr<ID3D12DescriptorHeap> rtv_heap;
     UINT srv_inc = 0;
@@ -71,6 +76,13 @@ struct Ds2UiOverlayPass {
     ID3D12Resource* cached_srv_ui[kRingSize]{};
     DXGI_FORMAT cached_srv_fmt[kRingSize]{};
     ID3D12Resource* cached_rtv_bb[kMaxBackBuffers]{};
+    ComPtr<ID3D12Resource> mono_tex;
+    UINT64 mono_w = 0;
+    UINT mono_h = 0;
+    DXGI_FORMAT mono_fmt = DXGI_FORMAT_UNKNOWN;
+    bool mono_valid = false;
+    std::uint64_t last_mono_epoch = 0;
+    UINT last_mono_bb_idx = UINT_MAX;
     ComPtr<ID3D12CommandAllocator> allocators[kRingSize];
     ComPtr<ID3D12GraphicsCommandList> cmd_list;
     ComPtr<ID3D12Fence> fence;
@@ -81,11 +93,17 @@ struct Ds2UiOverlayPass {
     DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
     bool failed = false;
     bool logged_draw = false;
+    bool logged_mono = false;
+
+    void InvalidateMonoCache() noexcept {
+        mono_valid = false;
+        last_mono_bb_idx = UINT_MAX;
+    }
 
     bool EnsureInit(ID3D12CommandQueue* queue, DXGI_FORMAT bb_fmt) noexcept {
         if (failed) return false;
         const DXGI_FORMAT resolved_rtv = ResolveViewFormat(bb_fmt);
-        if (pso && rtv_format == resolved_rtv) return true;
+        if (pso && pso_mono_sbs && pso_mono_full && rtv_format == resolved_rtv) return true;
 
         if (!device) {
             if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
@@ -95,7 +113,7 @@ struct Ds2UiOverlayPass {
         }
         if (!srv_heap) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
-            hd.NumDescriptors = static_cast<UINT>(kRingSize);
+            hd.NumDescriptors = static_cast<UINT>(kSrvHeapCount);
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap)))) {
@@ -205,12 +223,24 @@ struct Ds2UiOverlayPass {
             "    float4 c = ui_tex.Sample(samp_lin, float2(0.25 + i.uv.x * 0.5, i.uv.y));\n"
             "    if (c.a < (1.0 / 255.0)) discard;\n"
             "    return c;\n"
+            "}\n"
+            "float4 ps_mono_sbs(VSOut i) : SV_Target {\n"
+            "    float4 c = ui_tex.Sample(samp_lin, float2(0.25 + i.uv.x * 0.5, i.uv.y));\n"
+            "    return float4(c.rgb, 1.0);\n"
+            "}\n"
+            "float4 ps_mono_full(VSOut i) : SV_Target {\n"
+            "    float4 c = ui_tex.Sample(samp_lin, i.uv);\n"
+            "    return float4(c.rgb, 1.0);\n"
             "}\n";
-        ComPtr<ID3DBlob> vs, ps, err;
+        ComPtr<ID3DBlob> vs, ps, ps_mono_center, ps_mono_all, err;
         if (FAILED(compile_fn(kHlsl, sizeof(kHlsl) - 1, nullptr, nullptr, nullptr, "vs_main",
                               "vs_5_0", 0, 0, &vs, &err)) ||
             FAILED(compile_fn(kHlsl, sizeof(kHlsl) - 1, nullptr, nullptr, nullptr, "ps_main",
-                              "ps_5_0", 0, 0, &ps, &err))) {
+                              "ps_5_0", 0, 0, &ps, &err)) ||
+            FAILED(compile_fn(kHlsl, sizeof(kHlsl) - 1, nullptr, nullptr, nullptr, "ps_mono_sbs",
+                              "ps_5_0", 0, 0, &ps_mono_center, &err)) ||
+            FAILED(compile_fn(kHlsl, sizeof(kHlsl) - 1, nullptr, nullptr, nullptr, "ps_mono_full",
+                              "ps_5_0", 0, 0, &ps_mono_all, &err))) {
             Log("ui: shader compile failed");
             failed = true;
             return false;
@@ -241,8 +271,211 @@ struct Ds2UiOverlayPass {
             failed = true;
             return false;
         }
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC mpd = pd;
+        mpd.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        mpd.PS = {ps_mono_center->GetBufferPointer(), ps_mono_center->GetBufferSize()};
+        if (FAILED(device->CreateGraphicsPipelineState(&mpd, IID_PPV_ARGS(&pso_mono_sbs)))) {
+            Log("ui: CreateGraphicsPipelineState(pso_mono_sbs) failed");
+            failed = true;
+            return false;
+        }
+        mpd.PS = {ps_mono_all->GetBufferPointer(), ps_mono_all->GetBufferSize()};
+        if (FAILED(device->CreateGraphicsPipelineState(&mpd, IID_PPV_ARGS(&pso_mono_full)))) {
+            Log("ui: CreateGraphicsPipelineState(pso_mono_full) failed");
+            failed = true;
+            return false;
+        }
         rtv_format = resolved_rtv;
         return true;
+    }
+
+    bool EnsureMonoTexture(const D3D12_RESOURCE_DESC& bb_desc) noexcept {
+        if (mono_tex && mono_w == bb_desc.Width && mono_h == bb_desc.Height &&
+            mono_fmt == bb_desc.Format) {
+            return true;
+        }
+        if (mono_tex && fence && next_fence > 1) {
+            const UINT64 latest = next_fence - 1;
+            if (fence->GetCompletedValue() < latest) {
+                fence->SetEventOnCompletion(latest, fence_event);
+                WaitForSingleObject(fence_event, 200);
+            }
+        }
+        mono_tex.Reset();
+        InvalidateMonoCache();
+
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = bb_desc.Width;
+        td.Height = bb_desc.Height;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = bb_desc.Format;
+        td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        td.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                   nullptr, IID_PPV_ARGS(&mono_tex))) ||
+            !mono_tex) {
+            return false;
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap->GetCPUDescriptorHandleForHeapStart();
+        srv_cpu.ptr += static_cast<SIZE_T>(kMonoSrvSlot) * srv_inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = ResolveViewFormat(bb_desc.Format);
+        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(mono_tex.Get(), &srvd, srv_cpu);
+
+        mono_w = bb_desc.Width;
+        mono_h = bb_desc.Height;
+        mono_fmt = bb_desc.Format;
+        return true;
+    }
+
+    // #549: Copies a single-view non-stereo frame (boot logos, warmup, menus, loading screens, and
+    // pre-rendered Bink video cutscenes) into `mono_tex` once per engine composite epoch and draws
+    // it identically into `[0..W/2)` and `[W/2..W)` at zero disparity.
+    void DrawMonoSbs(IDXGISwapChain* sc, ID3D12CommandQueue* queue) noexcept {
+        ComPtr<IDXGISwapChain3> sc3;
+        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
+        const UINT bb_idx = sc3->GetCurrentBackBufferIndex();
+        ComPtr<ID3D12Resource> bb;
+        if (FAILED(sc3->GetBuffer(bb_idx, IID_PPV_ARGS(&bb))) || !bb) return;
+
+        const D3D12_RESOURCE_DESC bb_desc = bb->GetDesc();
+        if (bb_desc.Width < 128 || bb_desc.Height < 64) return;
+        if (!EnsureInit(queue, bb_desc.Format)) return;
+        if (!EnsureMonoTexture(bb_desc)) return;
+
+        if (fence_values[slot] != 0 && fence->GetCompletedValue() < fence_values[slot]) {
+            fence->SetEventOnCompletion(fence_values[slot], fence_event);
+            WaitForSingleObject(fence_event, 200);
+        }
+
+        // On a 32:9 Full-SBS swapchain (aspect >= 24:9), Decima centers 16:9 menus, splash logos,
+        // Bink video, and the center 16:9 FOV of single-view 3D scenes in `u in [0.25, 0.75]`.
+        const bool is_sbs_wide = (bb_desc.Width * 9ULL) >= (static_cast<UINT64>(bb_desc.Height) * 24ULL);
+        ID3D12PipelineState* const active_pso =
+            is_sbs_wide ? pso_mono_sbs.Get() : pso_mono_full.Get();
+        if (FAILED(allocators[slot]->Reset())) return;
+        if (FAILED(cmd_list->Reset(allocators[slot].Get(), active_pso))) return;
+
+        const UINT rtv_slot = bb_idx % static_cast<UINT>(kMaxBackBuffers);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += static_cast<SIZE_T>(rtv_slot) * rtv_inc;
+        if (cached_rtv_bb[rtv_slot] != bb.Get()) {
+            D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+            rtvd.Format = rtv_format;
+            rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device->CreateRenderTargetView(bb.Get(), &rtvd, rtv);
+            cached_rtv_bb[rtv_slot] = bb.Get();
+        }
+
+        const std::uint64_t epoch = EngineCompositeEpoch();
+        const bool fresh_frame =
+            !mono_valid || (epoch > 0 ? (epoch != last_mono_epoch) : (bb_idx != last_mono_bb_idx));
+        if (fresh_frame) {
+            D3D12_RESOURCE_BARRIER to_copy[2]{};
+            to_copy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_copy[0].Transition.pResource = bb.Get();
+            to_copy[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_copy[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            to_copy[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+            to_copy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_copy[1].Transition.pResource = mono_tex.Get();
+            to_copy[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_copy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            to_copy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmd_list->ResourceBarrier(2, to_copy);
+
+            cmd_list->CopyResource(mono_tex.Get(), bb.Get());
+
+            D3D12_RESOURCE_BARRIER to_draw[2]{};
+            to_draw[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_draw[0].Transition.pResource = bb.Get();
+            to_draw[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_draw[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            to_draw[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+            to_draw[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_draw[1].Transition.pResource = mono_tex.Get();
+            to_draw[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_draw[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            to_draw[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            cmd_list->ResourceBarrier(2, to_draw);
+
+            mono_valid = true;
+            last_mono_epoch = epoch;
+            last_mono_bb_idx = bb_idx;
+        } else {
+            D3D12_RESOURCE_BARRIER to_rt{};
+            to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_rt.Transition.pResource = bb.Get();
+            to_rt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_rt.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            to_rt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            cmd_list->ResourceBarrier(1, &to_rt);
+        }
+
+        ID3D12DescriptorHeap* heaps[] = {srv_heap.Get()};
+        cmd_list->SetDescriptorHeaps(1, heaps);
+        cmd_list->SetGraphicsRootSignature(root_sig.Get());
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap->GetGPUDescriptorHandleForHeapStart();
+        srv_gpu.ptr += static_cast<UINT64>(kMonoSrvSlot) * srv_inc;
+        cmd_list->SetGraphicsRootDescriptorTable(0, srv_gpu);
+        cmd_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        const LONG half_w = static_cast<LONG>(bb_desc.Width / 2);
+        const LONG full_w = static_cast<LONG>(bb_desc.Width);
+        const LONG full_h = static_cast<LONG>(bb_desc.Height);
+
+        const D3D12_VIEWPORT vp_l{0.0f, 0.0f, static_cast<float>(half_w),
+                                  static_cast<float>(full_h), 0.0f, 1.0f};
+        const D3D12_RECT sc_l{0, 0, half_w, full_h};
+        cmd_list->RSSetViewports(1, &vp_l);
+        cmd_list->RSSetScissorRects(1, &sc_l);
+        cmd_list->DrawInstanced(3, 1, 0, 0);
+
+        const D3D12_VIEWPORT vp_r{static_cast<float>(half_w), 0.0f,
+                                  static_cast<float>(full_w - half_w),
+                                  static_cast<float>(full_h), 0.0f, 1.0f};
+        const D3D12_RECT sc_r{half_w, 0, full_w, full_h};
+        cmd_list->RSSetViewports(1, &vp_r);
+        cmd_list->RSSetScissorRects(1, &sc_r);
+        cmd_list->DrawInstanced(3, 1, 0, 0);
+
+        D3D12_RESOURCE_BARRIER to_present{};
+        to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to_present.Transition.pResource = bb.Get();
+        to_present.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        to_present.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        to_present.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        cmd_list->ResourceBarrier(1, &to_present);
+
+        if (SUCCEEDED(cmd_list->Close())) {
+            ID3D12CommandList* lists[] = {cmd_list.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            const UINT64 fv = next_fence++;
+            if (SUCCEEDED(queue->Signal(fence.Get(), fv))) {
+                fence_values[slot] = fv;
+            }
+            slot = (slot + 1) % kRingSize;
+            if (!logged_mono) {
+                logged_mono = true;
+                Log("mono-sbs: presenting non-stereo frame side-by-side bb=%llux%u fmt=%u wide=%d",
+                    static_cast<unsigned long long>(bb_desc.Width), bb_desc.Height,
+                    static_cast<unsigned>(bb_desc.Format), is_sbs_wide ? 1 : 0);
+            }
+        }
     }
 
     void Draw(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* ui) noexcept {
@@ -465,10 +698,19 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_in
         }
     }
 
-    if ((flags & DXGI_PRESENT_TEST) == 0 && TwoViewsActive()) {
-        ID3D12Resource* const ui = g_ui_res.load(std::memory_order_acquire);
-        if (ui && g_cmd_queue) {
-            g_ui_pass.Draw(swap_chain, g_cmd_queue.Get(), ui);
+    if ((flags & DXGI_PRESENT_TEST) == 0) {
+        if (TwoViewsActive()) {
+            g_ui_pass.InvalidateMonoCache();
+            ID3D12Resource* const ui = g_ui_res.load(std::memory_order_acquire);
+            if (ui && g_cmd_queue) {
+                g_ui_pass.Draw(swap_chain, g_cmd_queue.Get(), ui);
+            }
+        } else if (rig.Mode() == stereo::DebugViewMode::StereoSbs) {
+            if (g_cmd_queue) {
+                g_ui_pass.DrawMonoSbs(swap_chain, g_cmd_queue.Get());
+            }
+        } else {
+            g_ui_pass.InvalidateMonoCache();
         }
     }
 
@@ -526,6 +768,14 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
 
 void SetUiOverlayResource(ID3D12Resource* res) noexcept {
     g_ui_res.store(res, std::memory_order_release);
+}
+
+void NoteEngineCompositeFrame() noexcept {
+    g_composite_epoch.fetch_add(1, std::memory_order_release);
+}
+
+std::uint64_t EngineCompositeEpoch() noexcept {
+    return g_composite_epoch.load(std::memory_order_acquire);
 }
 
 void PollStereoHotkeys() {

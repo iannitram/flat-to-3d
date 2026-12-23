@@ -33,6 +33,7 @@ using two_views::Site;
 using two_views::SiteKind;
 
 using SourceSetFn = std::uint64_t (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+using CreateOrResizeTargetsFn = void (*)(void*, const void*);
 using UiCompositeFn = void (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 using FinalTonemapFn = void (*)(void*, void*, void*, void*, void*);
@@ -48,14 +49,21 @@ using SceneRefractionMipFn = std::uint8_t (*)(void*, const void*);
 using RefractionRecordViewFn = void (*)(void*, std::uint64_t, void*, const void*, const void*,
                                         void*);
 using AmdSpdSceneColorFn = void (*)(void*, void*, void*, void*, void*);
+using ScreenSpaceShadowsFn = void* (*)(void*, void*, const void*, void*, void*, void*, void*,
+                                       const void*, void*, const void*);
 using ScreenSpaceShadowPartitionFn = void* (*)(float*, const float*, std::uint64_t,
                                                const two_views::ViewRect*, std::uint64_t);
+using ScreenSpaceShadowCamMatrixFn = void* (*)(void*, const void*, std::uint64_t, std::uint64_t);
 using BuildPerViewCbFn = void (*)(void*, const void*, const two_views::ViewRect*, const void*,
                                   std::uint64_t, std::uint64_t);
+using StencilHighlightRenderFn = void (*)(void*, void*, const void*);
+using StencilHighlightBlitFn = void (*)(void*, void*, const float*, const float*, const float*,
+                                        std::uint64_t, const float*);
 using SetFromFrustumFn = bool (*)(decima::CameraState*, const decima::ViewFrustumInfo*);
 using RecordFromCameraFn = void (*)(void*, const void*, const void*);
 
 SourceSetFn g_orig_source_set = nullptr;
+CreateOrResizeTargetsFn g_orig_create_or_resize_targets = nullptr;
 UiCompositeFn g_orig_ui_composite = nullptr;
 FinalTonemapFn g_orig_final_tonemap = nullptr;
 AutoExposureFn g_orig_auto_exposure = nullptr;
@@ -67,8 +75,12 @@ VolCloudsRecordViewFn g_orig_volclouds_record_view = nullptr;
 SceneRefractionMipFn g_orig_scene_refraction_mip = nullptr;
 RefractionRecordViewFn g_orig_refract_record_view = nullptr;
 AmdSpdSceneColorFn g_orig_amd_spd_scene_color = nullptr;
+ScreenSpaceShadowsFn g_orig_screen_space_shadows = nullptr;
 ScreenSpaceShadowPartitionFn g_orig_ss_shadow_partition = nullptr;
+ScreenSpaceShadowCamMatrixFn g_orig_ss_shadow_cam_matrix = nullptr;
 BuildPerViewCbFn g_orig_build_per_view_cb = nullptr;
+StencilHighlightRenderFn g_orig_stencil_highlight_render = nullptr;
+StencilHighlightBlitFn g_orig_stencil_highlight_blit = nullptr;
 SetFromFrustumFn g_set_from_frustum = nullptr;      // the game's own function (not hooked)
 RecordFromCameraFn g_record_from_camera = nullptr;  // the game's own function (not hooked)
 std::uint8_t* const* g_view_mode_array = nullptr;   // global pointer to a per-view mode byte array
@@ -85,6 +97,7 @@ std::atomic<std::uint32_t> g_vcjob_hits{0};
 std::atomic<std::uint32_t> g_refract_hits{0};
 std::atomic<std::uint32_t> g_spd_hits{0};
 std::atomic<std::uint32_t> g_ssp_hits{0};
+std::atomic<std::uint32_t> g_shl_hits{0};
 std::atomic<float> g_two_eye_width{0.0f};
 const void* g_fog_job_views[2]{};
 std::atomic<bool> g_fog_job_two_eyes{false};
@@ -147,6 +160,9 @@ struct InstallRecord {
     std::uint8_t hook_jump[64]{};
     std::uint8_t* trampoline = nullptr;
     std::size_t hook_index = 0;
+    std::uint8_t crt_hook_jump[64]{};
+    std::uint8_t* crt_trampoline = nullptr;
+    std::size_t crt_hook_index = 0;
     std::uint8_t ui_hook_jump[64]{};
     std::uint8_t* ui_trampoline = nullptr;
     std::size_t ui_hook_index = 0;
@@ -179,12 +195,24 @@ struct InstallRecord {
     std::uint8_t spd_hook_jump[64]{};
     std::uint8_t* spd_trampoline = nullptr;
     std::size_t spd_hook_index = 0;
+    std::uint8_t sss_hook_jump[64]{};
+    std::uint8_t* sss_trampoline = nullptr;
+    std::size_t sss_hook_index = 0;
     std::uint8_t ssp_hook_jump[64]{};
     std::uint8_t* ssp_trampoline = nullptr;
     std::size_t ssp_hook_index = 0;
+    std::uint8_t ssc_hook_jump[64]{};
+    std::uint8_t* ssc_trampoline = nullptr;
+    std::size_t ssc_hook_index = 0;
     std::uint8_t bvc_hook_jump[64]{};
     std::uint8_t* bvc_trampoline = nullptr;
     std::size_t bvc_hook_index = 0;
+    std::uint8_t sh_hook_jump[64]{};
+    std::uint8_t* sh_trampoline = nullptr;
+    std::size_t sh_hook_index = 0;
+    std::uint8_t shb_hook_jump[64]{};
+    std::uint8_t* shb_trampoline = nullptr;
+    std::size_t shb_hook_index = 0;
     std::size_t patch_count = 0;
     const char* blocked_reason = nullptr;
 };
@@ -278,16 +306,24 @@ bool BuildTwoViews(const two_views::ViewSet* game, double half_ipd_m, double con
 // RenderSystem the consumer receives, each frame before the original runs.
 void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
     __try {
+        std::int32_t cur_aa = 0;
+        std::memcpy(&cur_aa, rs + two_views::kRenderSystemAaMode, 4);
         if (!g_saved_render.saved) {
-            std::memcpy(&g_saved_render.aa_mode, rs + two_views::kRenderSystemAaMode, 4);
+            g_saved_render.aa_mode = cur_aa;
             g_saved_render.drs_on = rs[two_views::kRenderSystemDrsOn];
             std::memcpy(&g_saved_render.drs_scale, rs + two_views::kRenderSystemDrsScale, 4);
             std::memcpy(&g_saved_render.drs_active_scale,
                         rs + two_views::kRenderSystemDrsActiveScale, 4);
+            if (g_saved_render.drs_scale <= 0.0f) g_saved_render.drs_scale = 1.0f;
+            if (g_saved_render.drs_active_scale <= 0.0f) g_saved_render.drs_active_scale = 1.0f;
             if (g_post_mask != nullptr) {
                 g_saved_render.post_mask = *g_post_mask;
             }
             g_saved_render.saved = true;
+        } else if (cur_aa != 0) {
+            // Capture user AA changes made through the live graphics settings applier so F9
+            // restores the latest user choice when switching back to flat.
+            g_saved_render.aa_mode = cur_aa;
         }
         const std::int32_t aa_off = 0;
         const float render_scale = GlobalRig().Params().render_scale;
@@ -295,7 +331,14 @@ void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
         rs[two_views::kRenderSystemDrsOn] = 0;
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &render_scale, 4);
         std::memcpy(rs + two_views::kRenderSystemDrsActiveScale, &render_scale, 4);
+        if (cur_aa != 0) {
+            rs[two_views::kRenderSystemTargetsDirty] = 1;
+        }
         if (g_post_mask != nullptr) {
+            const std::uint32_t cur_mask = *g_post_mask;
+            if (cur_mask != (g_saved_render.post_mask & ~two_views::kPostMaskStereoClearBits)) {
+                g_saved_render.post_mask = cur_mask;
+            }
             *g_post_mask = g_saved_render.post_mask & ~two_views::kPostMaskStereoClearBits;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -310,12 +353,30 @@ void RestoreAntiAliasing(std::uint8_t* rs) noexcept {
         std::memcpy(rs + two_views::kRenderSystemDrsScale, &g_saved_render.drs_scale, 4);
         std::memcpy(rs + two_views::kRenderSystemDrsActiveScale,
                     &g_saved_render.drs_active_scale, 4);
+        if (g_saved_render.aa_mode != 0) {
+            rs[two_views::kRenderSystemTargetsDirty] = 1;
+        }
         if (g_post_mask != nullptr) {
             *g_post_mask = g_saved_render.post_mask;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     g_saved_render.saved = false;
+}
+
+void HookCreateOrResizeTargets(void* rs, const void* cfg) {
+    if (g_hook_live.load(std::memory_order_acquire) &&
+        g_config_ready.load(std::memory_order_acquire) && rs != nullptr) {
+        auto& rig = GlobalRig();
+        if (rig.Params().two_views && rig.Mode() == stereo::DebugViewMode::StereoSbs) {
+            auto* const rs_bytes = static_cast<std::uint8_t*>(rs);
+            ForceAntiAliasingOff(rs_bytes);
+            g_orig_create_or_resize_targets(rs, cfg);
+            ForceAntiAliasingOff(rs_bytes);
+            return;
+        }
+    }
+    g_orig_create_or_resize_targets(rs, cfg);
 }
 
 std::int32_t ReadViewCount(const void* set) noexcept {
@@ -402,14 +463,15 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
             float active_scale = 0.0f;
             ReadRectAndDrs(set, rs, full, active_scale);
             Log("two-views: steady full=%dx%d active_drs=%.2f (volfog=%u clouds=%u cjob=%u "
-                "refract=%u spd=%u ssp=%u saved_mask=0x%08X)",
+                "refract=%u spd=%u ssp=%u shl=%u saved_mask=0x%08X)",
                 full.x1 - full.x0, full.y1 - full.y0, active_scale,
                 g_volfog_hits.load(std::memory_order_relaxed),
                 g_vclouds_hits.load(std::memory_order_relaxed),
                 g_vcjob_hits.load(std::memory_order_relaxed),
                 g_refract_hits.load(std::memory_order_relaxed),
                 g_spd_hits.load(std::memory_order_relaxed),
-                g_ssp_hits.load(std::memory_order_relaxed), g_saved_render.post_mask);
+                g_ssp_hits.load(std::memory_order_relaxed),
+                g_shl_hits.load(std::memory_order_relaxed), g_saved_render.post_mask);
         }
         return g_orig_source_set(rs, &g_two_set, a3, a4, a5, a6, a7, a8);
     }
@@ -445,6 +507,9 @@ bool ExtractUiOverlayInfo(std::uint64_t rs, std::uint64_t ui, ID3D12Resource** o
 
 void HookUiComposite(std::uint64_t rs, std::uint64_t ctx, std::uint64_t scene, std::uint64_t ui,
                      std::uint64_t mode, std::uint64_t scaled, std::uint64_t aa, std::uint64_t flag) {
+    if (g_hook_live.load(std::memory_order_acquire)) {
+        NoteEngineCompositeFrame();
+    }
     if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
         rs != 0 && ui != 0) {
         ID3D12Resource* ui_res = nullptr;
@@ -772,28 +837,105 @@ void HookAmdSpdSceneColor(void* a1, void* ctx, void* a3, void* bundle, void* des
     g_orig_amd_spd_scene_color(a1, ctx, a3, bundle, desc);
 }
 
+struct SssOriginContext {
+    bool active = false;
+    bool c4_patched = false;
+    const void* view = nullptr;
+    std::int32_t ox = 0;
+    std::int32_t oy = 0;
+};
+thread_local SssOriginContext g_tls_sss{};
+
+void* HookScreenSpaceShadows(void* bundle, void* cmd_ctx, const void* view, void* cam, void* light,
+                             void* res_owner, void* a7, const void* depth_bounds, void* res_arg,
+                             const void* clip_norm) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        view != nullptr) {
+        two_views::ViewRect vr{};
+        bool shifted = false;
+        __try {
+            std::memcpy(&vr, static_cast<const std::uint8_t*>(view) + two_views::kRecordRect,
+                        sizeof(vr));
+            shifted = (vr.x0 != 0 || vr.y0 != 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            shifted = false;
+        }
+        if (shifted) {
+            const SssOriginContext prev = g_tls_sss;
+            g_tls_sss = SssOriginContext{true, false, view, vr.x0, vr.y0};
+            void* const ret =
+                g_orig_screen_space_shadows(bundle, cmd_ctx, view, cam, light, res_owner, a7,
+                                            depth_bounds, res_arg, clip_norm);
+            g_tls_sss = prev;
+            return ret;
+        }
+    }
+    return g_orig_screen_space_shadows(bundle, cmd_ctx, view, cam, light, res_owner, a7,
+                                       depth_bounds, res_arg, clip_norm);
+}
+
 void* HookScreenSpaceShadowPartition(float* out_srt, const float* sun_clip,
                                      std::uint64_t wh_packed, const two_views::ViewRect* rect,
                                      std::uint64_t tile_arg) {
     if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
         out_srt != nullptr && rect != nullptr) {
         two_views::ViewRect src{};
+        std::int32_t ox = 0;
+        std::int32_t oy = 0;
         bool shifted = false;
         __try {
             src = *rect;
-            shifted = (src.x0 != 0 || src.y0 != 0);
+            ox = g_tls_sss.active ? g_tls_sss.ox : src.x0;
+            oy = g_tls_sss.active ? g_tls_sss.oy : src.y0;
+            shifted = (ox != 0 || oy != 0);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             shifted = false;
         }
         if (shifted) {
-            // #539: Caller already populates ViewportOrigin = {rect.x0, rect.y0} and local
-            // clamp {0.5, 0.5, w-0.5, h-0.5} in its CB; keep out_srt[0..1] viewport-local.
+            // #548: Bend ScreenSpaceShadows writes floor(P) directly from L.xy + WaveOffset with
+            // no ViewportOrigin added in the shader. Subtract full-view (ox, oy) from the clipped
+            // rect so quadrant/diagonal splits partition locally, then translate only L.xy
+            // (out_srt[0..1]) into atlas coordinates while keeping WaveOffset relative.
             g_ssp_hits.fetch_add(1, std::memory_order_relaxed);
-            const two_views::ViewRect local{0, 0, src.x1 - src.x0, src.y1 - src.y0};
-            return g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, &local, tile_arg);
+            const two_views::ViewRect local{src.x0 - ox, src.y0 - oy, src.x1 - ox, src.y1 - oy};
+            void* const ret =
+                g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, &local, tile_arg);
+            __try {
+                out_srt[0] += static_cast<float>(ox);
+                out_srt[1] += static_cast<float>(oy);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            return ret;
         }
     }
     return g_orig_ss_shadow_partition(out_srt, sun_clip, wh_packed, rect, tile_arg);
+}
+
+void* HookScreenSpaceShadowCamMatrix(void* out_mat, const void* cam_src, std::uint64_t mode,
+                                     std::uint64_t a4) {
+    void* const ret = g_orig_ss_shadow_cam_matrix(out_mat, cam_src, mode, a4);
+    if (g_tls_sss.active && !g_tls_sss.c4_patched && out_mat != nullptr &&
+        g_tls_sss.view != nullptr) {
+        const auto* const expected_cam =
+            static_cast<const std::uint8_t*>(g_tls_sss.view) +
+            two_views::kScreenSpaceShadowViewCamOffset;
+        if (cam_src == expected_cam) {
+            __try {
+                auto* const c4 = reinterpret_cast<float*>(
+                    static_cast<std::uint8_t*>(out_mat) +
+                    two_views::kScreenSpaceShadowC4FromMatOffset);
+                const float ox = static_cast<float>(g_tls_sss.ox);
+                const float oy = static_cast<float>(g_tls_sss.oy);
+                c4[0] += ox;
+                c4[1] += oy;
+                c4[2] += ox;
+                c4[3] += oy;
+                g_tls_sss.c4_patched = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    return ret;
 }
 
 void HookBuildPerViewCb(void* out_cb, const void* view_rec, const two_views::ViewRect* rect,
@@ -811,6 +953,68 @@ void HookBuildPerViewCb(void* out_cb, const void* view_rec, const two_views::Vie
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
+}
+
+struct StencilHighlightTls {
+    bool active = false;
+    bool applied = false;
+    float uv[4]{};
+};
+thread_local StencilHighlightTls g_tls_stencil{};
+
+void HookStencilHighlightRender(void* self, void* ctx, const void* view_rec) {
+    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+        self != nullptr && view_rec != nullptr) {
+        float uv[4]{};
+        bool shifted = false;
+        __try {
+            two_views::ViewRect vr{};
+            std::int32_t wa = 0;
+            std::int32_t ha = 0;
+            std::memcpy(&vr, static_cast<const std::uint8_t*>(view_rec) + two_views::kRecordRect,
+                        sizeof(vr));
+            std::memcpy(&wa,
+                        static_cast<const std::uint8_t*>(self) +
+                            two_views::kStencilHighlightAtlasWidthOffset,
+                        sizeof(wa));
+            std::memcpy(&ha,
+                        static_cast<const std::uint8_t*>(self) +
+                            two_views::kStencilHighlightAtlasHeightOffset,
+                        sizeof(ha));
+            if ((vr.x0 != 0 || vr.y0 != 0) && two_views::StencilHighlightAtlasUv(vr, wa, ha, uv)) {
+                shifted = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            shifted = false;
+        }
+        if (shifted) {
+            const StencilHighlightTls prev = g_tls_stencil;
+            g_tls_stencil = StencilHighlightTls{true, false, {uv[0], uv[1], uv[2], uv[3]}};
+            g_orig_stencil_highlight_render(self, ctx, view_rec);
+            g_tls_stencil = prev;
+            return;
+        }
+    }
+    g_orig_stencil_highlight_render(self, ctx, view_rec);
+}
+
+void HookStencilHighlightBlit(void* ctx, void* src_tex, const float* uv_r8, const float* clamp_r9,
+                              const float* dst_rect, std::uint64_t filter_flag,
+                              const float* color) {
+    if (g_tls_stencil.active && !g_tls_stencil.applied && uv_r8 != nullptr && uv_r8 == clamp_r9) {
+        g_tls_stencil.applied = true;
+        g_shl_hits.fetch_add(1, std::memory_order_relaxed);
+        const float patched_uv[4] = {
+            g_tls_stencil.uv[0],
+            g_tls_stencil.uv[1],
+            g_tls_stencil.uv[2],
+            g_tls_stencil.uv[3],
+        };
+        g_orig_stencil_highlight_blit(ctx, src_tex, patched_uv, patched_uv, dst_rect, filter_flag,
+                                      color);
+        return;
+    }
+    g_orig_stencil_highlight_blit(ctx, src_tex, uv_r8, clamp_r9, dst_rect, filter_flag, color);
 }
 
 const char* KindName(SiteKind kind) {
@@ -875,6 +1079,7 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
 
     // Resolve the calls and the view-mode array pointer.
     FoundSite* hook = nullptr;
+    FoundSite* crt_hook = nullptr;
     FoundSite* ui_hook = nullptr;
     FoundSite* tm_hook = nullptr;
     FoundSite* ae_hook = nullptr;
@@ -886,14 +1091,20 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
     FoundSite* srm_hook = nullptr;
     FoundSite* rrv_hook = nullptr;
     FoundSite* spd_hook = nullptr;
+    FoundSite* sss_hook = nullptr;
     FoundSite* ssp_hook = nullptr;
+    FoundSite* ssc_hook = nullptr;
     FoundSite* bvc_hook = nullptr;
+    FoundSite* sh_hook = nullptr;
+    FoundSite* shb_hook = nullptr;
     for (std::size_t i = 0; i < kSiteCount; ++i) {
         const Site& site = kSites[i];
         FoundSite& f = rec.sites[i];
         const std::string_view name = site.name;
         if (name == "SourceSetConsumer") {
             hook = &f;
+        } else if (name == "CreateOrResizeTargets") {
+            crt_hook = &f;
         } else if (name == "UiComposite") {
             ui_hook = &f;
         } else if (name == "FinalTonemap") {
@@ -916,10 +1127,18 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             rrv_hook = &f;
         } else if (name == "AmdSpdSceneColor") {
             spd_hook = &f;
+        } else if (name == "ScreenSpaceShadows") {
+            sss_hook = &f;
         } else if (name == "ScreenSpaceShadowPartition") {
             ssp_hook = &f;
+        } else if (name == "ScreenSpaceShadowCamMatrix") {
+            ssc_hook = &f;
         } else if (name == "BuildPerViewCb") {
             bvc_hook = &f;
+        } else if (name == "StencilHighlightRender") {
+            sh_hook = &f;
+        } else if (name == "StencilHighlightBlit") {
+            shb_hook = &f;
         } else if (name == "VolumetricCloudsCompute") {
             g_volclouds_compute = reinterpret_cast<VolumetricCloudsComputeFn>(f.at);
         } else if (name == "CameraStateSetFromFrustum") {
@@ -948,25 +1167,32 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
             }
         }
     }
-    if (hook == nullptr || ui_hook == nullptr || tm_hook == nullptr || ae_hook == nullptr ||
-        vf_hook == nullptr || vfr_hook == nullptr || vc_hook == nullptr || vcj_hook == nullptr ||
-        vcr_hook == nullptr || srm_hook == nullptr || rrv_hook == nullptr || spd_hook == nullptr ||
-        ssp_hook == nullptr || bvc_hook == nullptr || g_volclouds_compute == nullptr || g_set_from_frustum == nullptr ||
+    if (hook == nullptr || crt_hook == nullptr || ui_hook == nullptr || tm_hook == nullptr ||
+        ae_hook == nullptr || vf_hook == nullptr || vfr_hook == nullptr || vc_hook == nullptr ||
+        vcj_hook == nullptr || vcr_hook == nullptr || srm_hook == nullptr || rrv_hook == nullptr ||
+        spd_hook == nullptr || sss_hook == nullptr || ssp_hook == nullptr || ssc_hook == nullptr ||
+        bvc_hook == nullptr || sh_hook == nullptr || shb_hook == nullptr ||
+        g_volclouds_compute == nullptr || g_set_from_frustum == nullptr ||
         g_record_from_camera == nullptr || g_view_mode_array == nullptr ||
         g_main_view_index == nullptr || hook->len > sizeof(rec.hook_jump) ||
+        crt_hook->len > sizeof(rec.crt_hook_jump) ||
         ui_hook->len > sizeof(rec.ui_hook_jump) || tm_hook->len > sizeof(rec.tm_hook_jump) ||
         ae_hook->len > sizeof(rec.ae_hook_jump) || vf_hook->len > sizeof(rec.vf_hook_jump) ||
         vfr_hook->len > sizeof(rec.vfr_hook_jump) || vc_hook->len > sizeof(rec.vc_hook_jump) ||
         vcj_hook->len > sizeof(rec.vcj_hook_jump) || vcr_hook->len > sizeof(rec.vcr_hook_jump) ||
         srm_hook->len > sizeof(rec.srm_hook_jump) || rrv_hook->len > sizeof(rec.rrv_hook_jump) ||
-        spd_hook->len > sizeof(rec.spd_hook_jump) || ssp_hook->len > sizeof(rec.ssp_hook_jump) ||
-        bvc_hook->len > sizeof(rec.bvc_hook_jump)) {
+        spd_hook->len > sizeof(rec.spd_hook_jump) || sss_hook->len > sizeof(rec.sss_hook_jump) ||
+        ssp_hook->len > sizeof(rec.ssp_hook_jump) || ssc_hook->len > sizeof(rec.ssc_hook_jump) ||
+        bvc_hook->len > sizeof(rec.bvc_hook_jump) || sh_hook->len > sizeof(rec.sh_hook_jump) ||
+        shb_hook->len > sizeof(rec.shb_hook_jump)) {
         rec.state = InstallState::NotResolved;
         return false;
     }
 
     // Build (do not publish) the trampolines and the batch; nothing is written here.
     rec.trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(hook->at), hook->len);
+    rec.crt_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(crt_hook->at), crt_hook->len);
     rec.ui_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(ui_hook->at), ui_hook->len);
     rec.tm_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(tm_hook->at), tm_hook->len);
     rec.ae_trampoline = BuildTrampoline(reinterpret_cast<std::uintptr_t>(ae_hook->at), ae_hook->len);
@@ -982,17 +1208,30 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
         BuildTrampoline(reinterpret_cast<std::uintptr_t>(rrv_hook->at), rrv_hook->len);
     rec.spd_trampoline =
         BuildTrampoline(reinterpret_cast<std::uintptr_t>(spd_hook->at), spd_hook->len);
+    rec.sss_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(sss_hook->at), sss_hook->len);
     rec.ssp_trampoline =
         BuildTrampoline(reinterpret_cast<std::uintptr_t>(ssp_hook->at), ssp_hook->len);
+    rec.ssc_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(ssc_hook->at), ssc_hook->len);
     rec.bvc_trampoline =
         BuildTrampoline(reinterpret_cast<std::uintptr_t>(bvc_hook->at), bvc_hook->len);
-    if (rec.trampoline == nullptr || rec.ui_trampoline == nullptr || rec.tm_trampoline == nullptr ||
+    rec.sh_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(sh_hook->at), sh_hook->len);
+    rec.shb_trampoline =
+        BuildTrampoline(reinterpret_cast<std::uintptr_t>(shb_hook->at), shb_hook->len);
+    if (rec.trampoline == nullptr || rec.crt_trampoline == nullptr ||
+        rec.ui_trampoline == nullptr || rec.tm_trampoline == nullptr ||
         rec.ae_trampoline == nullptr || rec.vf_trampoline == nullptr ||
         rec.vfr_trampoline == nullptr || rec.vc_trampoline == nullptr ||
         rec.vcr_trampoline == nullptr || rec.srm_trampoline == nullptr ||
         rec.rrv_trampoline == nullptr || rec.spd_trampoline == nullptr ||
-        rec.ssp_trampoline == nullptr || rec.bvc_trampoline == nullptr ||
+        rec.sss_trampoline == nullptr || rec.ssp_trampoline == nullptr ||
+        rec.ssc_trampoline == nullptr || rec.bvc_trampoline == nullptr ||
+        rec.sh_trampoline == nullptr || rec.shb_trampoline == nullptr ||
         !MakeHookJump(reinterpret_cast<void*>(&HookSourceSet), hook->len, rec.hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookCreateOrResizeTargets), crt_hook->len,
+                      rec.crt_hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookUiComposite), ui_hook->len, rec.ui_hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookFinalTonemap), tm_hook->len, rec.tm_hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookAutoExposure), ae_hook->len, rec.ae_hook_jump) ||
@@ -1012,11 +1251,20 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
                       rec.rrv_hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookAmdSpdSceneColor), spd_hook->len,
                       rec.spd_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookScreenSpaceShadows), sss_hook->len,
+                      rec.sss_hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookScreenSpaceShadowPartition), ssp_hook->len,
                       rec.ssp_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookScreenSpaceShadowCamMatrix), ssc_hook->len,
+                      rec.ssc_hook_jump) ||
         !MakeHookJump(reinterpret_cast<void*>(&HookBuildPerViewCb), bvc_hook->len,
-                      rec.bvc_hook_jump)) {
+                      rec.bvc_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookStencilHighlightRender), sh_hook->len,
+                      rec.sh_hook_jump) ||
+        !MakeHookJump(reinterpret_cast<void*>(&HookStencilHighlightBlit), shb_hook->len,
+                      rec.shb_hook_jump)) {
         if (rec.trampoline != nullptr) VirtualFree(rec.trampoline, 0, MEM_RELEASE);
+        if (rec.crt_trampoline != nullptr) VirtualFree(rec.crt_trampoline, 0, MEM_RELEASE);
         if (rec.ui_trampoline != nullptr) VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
         if (rec.tm_trampoline != nullptr) VirtualFree(rec.tm_trampoline, 0, MEM_RELEASE);
         if (rec.ae_trampoline != nullptr) VirtualFree(rec.ae_trampoline, 0, MEM_RELEASE);
@@ -1027,9 +1275,14 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
         if (rec.srm_trampoline != nullptr) VirtualFree(rec.srm_trampoline, 0, MEM_RELEASE);
         if (rec.rrv_trampoline != nullptr) VirtualFree(rec.rrv_trampoline, 0, MEM_RELEASE);
         if (rec.spd_trampoline != nullptr) VirtualFree(rec.spd_trampoline, 0, MEM_RELEASE);
+        if (rec.sss_trampoline != nullptr) VirtualFree(rec.sss_trampoline, 0, MEM_RELEASE);
         if (rec.ssp_trampoline != nullptr) VirtualFree(rec.ssp_trampoline, 0, MEM_RELEASE);
+        if (rec.ssc_trampoline != nullptr) VirtualFree(rec.ssc_trampoline, 0, MEM_RELEASE);
         if (rec.bvc_trampoline != nullptr) VirtualFree(rec.bvc_trampoline, 0, MEM_RELEASE);
+        if (rec.sh_trampoline != nullptr) VirtualFree(rec.sh_trampoline, 0, MEM_RELEASE);
+        if (rec.shb_trampoline != nullptr) VirtualFree(rec.shb_trampoline, 0, MEM_RELEASE);
         rec.trampoline = nullptr;
+        rec.crt_trampoline = nullptr;
         rec.ui_trampoline = nullptr;
         rec.tm_trampoline = nullptr;
         rec.ae_trampoline = nullptr;
@@ -1040,12 +1293,17 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
         rec.srm_trampoline = nullptr;
         rec.rrv_trampoline = nullptr;
         rec.spd_trampoline = nullptr;
+        rec.sss_trampoline = nullptr;
         rec.ssp_trampoline = nullptr;
+        rec.ssc_trampoline = nullptr;
         rec.bvc_trampoline = nullptr;
+        rec.sh_trampoline = nullptr;
+        rec.shb_trampoline = nullptr;
         rec.state = InstallState::TrampolineFailed;
         return false;
     }
     rec.hook_index = static_cast<std::size_t>(hook - rec.sites);
+    rec.crt_hook_index = static_cast<std::size_t>(crt_hook - rec.sites);
     rec.ui_hook_index = static_cast<std::size_t>(ui_hook - rec.sites);
     rec.tm_hook_index = static_cast<std::size_t>(tm_hook - rec.sites);
     rec.ae_hook_index = static_cast<std::size_t>(ae_hook - rec.sites);
@@ -1057,8 +1315,12 @@ bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module
     rec.srm_hook_index = static_cast<std::size_t>(srm_hook - rec.sites);
     rec.rrv_hook_index = static_cast<std::size_t>(rrv_hook - rec.sites);
     rec.spd_hook_index = static_cast<std::size_t>(spd_hook - rec.sites);
+    rec.sss_hook_index = static_cast<std::size_t>(sss_hook - rec.sites);
     rec.ssp_hook_index = static_cast<std::size_t>(ssp_hook - rec.sites);
+    rec.ssc_hook_index = static_cast<std::size_t>(ssc_hook - rec.sites);
     rec.bvc_hook_index = static_cast<std::size_t>(bvc_hook - rec.sites);
+    rec.sh_hook_index = static_cast<std::size_t>(sh_hook - rec.sites);
+    rec.shb_hook_index = static_cast<std::size_t>(shb_hook - rec.sites);
     rec.state = InstallState::Prepared;
     return true;
 }
@@ -1069,6 +1331,7 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
         return CommitOutcome::NotPrepared;
     }
     const FoundSite& hook = rec.sites[rec.hook_index];
+    const FoundSite& crt_hook = rec.sites[rec.crt_hook_index];
     const FoundSite& ui_hook = rec.sites[rec.ui_hook_index];
     const FoundSite& tm_hook = rec.sites[rec.tm_hook_index];
     const FoundSite& ae_hook = rec.sites[rec.ae_hook_index];
@@ -1080,8 +1343,12 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
     const FoundSite& srm_hook = rec.sites[rec.srm_hook_index];
     const FoundSite& rrv_hook = rec.sites[rec.rrv_hook_index];
     const FoundSite& spd_hook = rec.sites[rec.spd_hook_index];
+    const FoundSite& sss_hook = rec.sites[rec.sss_hook_index];
     const FoundSite& ssp_hook = rec.sites[rec.ssp_hook_index];
+    const FoundSite& ssc_hook = rec.sites[rec.ssc_hook_index];
     const FoundSite& bvc_hook = rec.sites[rec.bvc_hook_index];
+    const FoundSite& sh_hook = rec.sites[rec.sh_hook_index];
+    const FoundSite& shb_hook = rec.sites[rec.shb_hook_index];
     rec.write_count = 0;
     for (std::size_t i = 0; i < n_extra; ++i) {
         rec.writes[rec.write_count++] = extra[i];
@@ -1096,6 +1363,9 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
     rec.patch_count = rec.write_count - n_extra;
     rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.hook_index].name, hook.at,
                                                      rec.hook_jump, hook.old_bytes, hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.crt_hook_index].name, crt_hook.at, rec.crt_hook_jump, crt_hook.old_bytes,
+        crt_hook.len};
     rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.ui_hook_index].name, ui_hook.at,
                                                      rec.ui_hook_jump, ui_hook.old_bytes, ui_hook.len};
     rec.writes[rec.write_count++] = patch::CodeWrite{kSites[rec.tm_hook_index].name, tm_hook.at,
@@ -1125,15 +1395,29 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
         kSites[rec.spd_hook_index].name, spd_hook.at, rec.spd_hook_jump, spd_hook.old_bytes,
         spd_hook.len};
     rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.sss_hook_index].name, sss_hook.at, rec.sss_hook_jump, sss_hook.old_bytes,
+        sss_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
         kSites[rec.ssp_hook_index].name, ssp_hook.at, rec.ssp_hook_jump, ssp_hook.old_bytes,
         ssp_hook.len};
     rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.ssc_hook_index].name, ssc_hook.at, rec.ssc_hook_jump, ssc_hook.old_bytes,
+        ssc_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
         kSites[rec.bvc_hook_index].name, bvc_hook.at, rec.bvc_hook_jump, bvc_hook.old_bytes,
         bvc_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.sh_hook_index].name, sh_hook.at, rec.sh_hook_jump, sh_hook.old_bytes,
+        sh_hook.len};
+    rec.writes[rec.write_count++] = patch::CodeWrite{
+        kSites[rec.shb_hook_index].name, shb_hook.at, rec.shb_hook_jump, shb_hook.old_bytes,
+        shb_hook.len};
 
     // Publish the trampolines before their jumps can exist. The hooks still do nothing but pass
     // through until `g_hook_live` is set below, after the whole batch succeeded.
     g_orig_source_set = reinterpret_cast<SourceSetFn>(rec.trampoline);
+    g_orig_create_or_resize_targets =
+        reinterpret_cast<CreateOrResizeTargetsFn>(rec.crt_trampoline);
     g_orig_ui_composite = reinterpret_cast<UiCompositeFn>(rec.ui_trampoline);
     g_orig_final_tonemap = reinterpret_cast<FinalTonemapFn>(rec.tm_trampoline);
     g_orig_auto_exposure = reinterpret_cast<AutoExposureFn>(rec.ae_trampoline);
@@ -1144,9 +1428,16 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
     g_orig_scene_refraction_mip = reinterpret_cast<SceneRefractionMipFn>(rec.srm_trampoline);
     g_orig_refract_record_view = reinterpret_cast<RefractionRecordViewFn>(rec.rrv_trampoline);
     g_orig_amd_spd_scene_color = reinterpret_cast<AmdSpdSceneColorFn>(rec.spd_trampoline);
+    g_orig_screen_space_shadows = reinterpret_cast<ScreenSpaceShadowsFn>(rec.sss_trampoline);
     g_orig_ss_shadow_partition =
         reinterpret_cast<ScreenSpaceShadowPartitionFn>(rec.ssp_trampoline);
+    g_orig_ss_shadow_cam_matrix =
+        reinterpret_cast<ScreenSpaceShadowCamMatrixFn>(rec.ssc_trampoline);
     g_orig_build_per_view_cb = reinterpret_cast<BuildPerViewCbFn>(rec.bvc_trampoline);
+    g_orig_stencil_highlight_render =
+        reinterpret_cast<StencilHighlightRenderFn>(rec.sh_trampoline);
+    g_orig_stencil_highlight_blit =
+        reinterpret_cast<StencilHighlightBlitFn>(rec.shb_trampoline);
     MemoryBarrier();
 
     rec.apply = ApplyCodeWrites(rec.writes, rec.write_count);
@@ -1155,6 +1446,7 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
         if (rec.apply.rollback_failures() == 0) {
             // Nothing is left changed: the jumps are not in place and the trampolines are unused.
             g_orig_source_set = nullptr;
+            g_orig_create_or_resize_targets = nullptr;
             g_orig_ui_composite = nullptr;
             g_orig_final_tonemap = nullptr;
             g_orig_auto_exposure = nullptr;
@@ -1165,9 +1457,14 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
             g_orig_scene_refraction_mip = nullptr;
             g_orig_refract_record_view = nullptr;
             g_orig_amd_spd_scene_color = nullptr;
+            g_orig_screen_space_shadows = nullptr;
             g_orig_ss_shadow_partition = nullptr;
+            g_orig_ss_shadow_cam_matrix = nullptr;
             g_orig_build_per_view_cb = nullptr;
+            g_orig_stencil_highlight_render = nullptr;
+            g_orig_stencil_highlight_blit = nullptr;
             VirtualFree(rec.trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.crt_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.ui_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.tm_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.ae_trampoline, 0, MEM_RELEASE);
@@ -1178,9 +1475,14 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
             VirtualFree(rec.srm_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.rrv_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.spd_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.sss_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.ssp_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.ssc_trampoline, 0, MEM_RELEASE);
             VirtualFree(rec.bvc_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.sh_trampoline, 0, MEM_RELEASE);
+            VirtualFree(rec.shb_trampoline, 0, MEM_RELEASE);
             rec.trampoline = nullptr;
+            rec.crt_trampoline = nullptr;
             rec.ui_trampoline = nullptr;
             rec.tm_trampoline = nullptr;
             rec.ae_trampoline = nullptr;
@@ -1191,8 +1493,12 @@ CommitOutcome CommitTwoViewRoute(const patch::CodeWrite* extra, std::size_t n_ex
             rec.srm_trampoline = nullptr;
             rec.rrv_trampoline = nullptr;
             rec.spd_trampoline = nullptr;
+            rec.sss_trampoline = nullptr;
             rec.ssp_trampoline = nullptr;
+            rec.ssc_trampoline = nullptr;
             rec.bvc_trampoline = nullptr;
+            rec.sh_trampoline = nullptr;
+            rec.shb_trampoline = nullptr;
             return CommitOutcome::FailedNothingLeft;
         }
         // Something could not be put back (possibly the jump): the trampolines stay published,

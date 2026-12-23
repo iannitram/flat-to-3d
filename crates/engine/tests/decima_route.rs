@@ -203,8 +203,8 @@ fn decima_ensure_applied_and_undo_restore_fake_game_folder_byte_for_byte() {
     assert!(game.install_dir.join(".flat3d-decima").is_file());
     let ini = fs::read_to_string(game.install_dir.join("flat3d-decima.ini")).unwrap();
     for expected in [
-        "ipd_mm=64.0",
-        "convergence_m=3.0",
+        "ipd_mm=84.0",
+        "convergence_m=3.5",
         "stereo_mode=dual",
         "sbs_width=3840",
         "sbs_height=1080",
@@ -342,7 +342,7 @@ fn decima_route_settings_validate_ranges_modes_and_unknown_keys() {
         .pins_to_fetch(&RouteSettings::new())
         .is_empty());
 
-    // Empty settings use defaults (64.0 mm, 3.0 m, dual).
+    // Empty settings use defaults (84.0 mm, 3.5 m, dual).
     assert_eq!(
         check_route_settings(Some("decima"), &RouteSettings::new()),
         Ok(())

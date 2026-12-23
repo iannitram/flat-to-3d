@@ -49,8 +49,8 @@ pub const DECIMA_KEYS: [&str; 3] = [
     "decima-stereo-mode",
 ];
 
-/// Default interpupillary eye separation in millimetres (`64.0` mm, valid range `40.0..=85.0`).
-pub const DEFAULT_IPD_MM: f32 = 64.0;
+/// Default interpupillary eye separation in millimetres (`84.0` mm, valid range `40.0..=85.0`).
+pub const DEFAULT_IPD_MM: f32 = 84.0;
 
 /// Minimum allowed `decima-ipd-mm` setting in millimetres.
 pub const MIN_IPD_MM: f32 = 40.0;
@@ -58,9 +58,9 @@ pub const MIN_IPD_MM: f32 = 40.0;
 /// Maximum allowed `decima-ipd-mm` setting in millimetres.
 pub const MAX_IPD_MM: f32 = 85.0;
 
-/// Default zero-parallax frustum convergence plane distance in metres (`3.0` m, valid range
+/// Default zero-parallax frustum convergence plane distance in metres (`3.5` m, valid range
 /// `0.5..=25.0`).
-pub const DEFAULT_CONVERGENCE_M: f32 = 3.0;
+pub const DEFAULT_CONVERGENCE_M: f32 = 3.5;
 
 /// Minimum allowed `decima-convergence-m` setting in metres.
 pub const MIN_CONVERGENCE_M: f32 = 0.5;
