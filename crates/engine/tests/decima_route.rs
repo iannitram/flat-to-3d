@@ -115,11 +115,10 @@ fn ds2_works_now_recipe() -> Recipe {
     let (_, text) = find_recipe(&[repo_root().join("recipes")], &StoreKey::Steam(DS2_APPID))
         .unwrap()
         .expect("shipped 3280350-death-stranding-2.recipe");
-    let mut rec = parse_recipe(DS2_APPID, &text).unwrap();
+    let rec = parse_recipe(DS2_APPID, &text).unwrap();
     check_recipe(&rec).unwrap();
     assert_eq!(rec.route_id.as_deref(), Some("decima"));
-    assert_eq!(rec.status, "build");
-    rec.status = "works-now".into();
+    assert_eq!(rec.status, "works-now");
     rec
 }
 
@@ -127,11 +126,11 @@ fn ds2_works_now_recipe() -> Recipe {
 fn cli_list_and_rows_show_death_stranding_2_with_its_decima_recipe() {
     let (_root, paths, _game) = setup_scene("cli-list", true);
 
-    // Verify shipped recipe keeps `stereo-status: build` until D5 (#449) passes, while wiring `route: decima`.
+    // Verify shipped recipe carries `stereo-status: works-now` and wires `route: decima`.
     let shipped = load_recipes(&repo_root().join("recipes")).unwrap();
     let ds2 = shipped.get(&DS2_APPID).expect("3280350 recipe loaded");
     assert_eq!(ds2.name, "DEATH STRANDING 2: ON THE BEACH");
-    assert_eq!(ds2.status, "build");
+    assert_eq!(ds2.status, "works-now");
     assert_eq!(ds2.route_id.as_deref(), Some("decima"));
     assert_eq!(ds2.engine, "decima");
     assert_eq!(ds2.api, "dx12");
@@ -155,7 +154,7 @@ fn cli_list_and_rows_show_death_stranding_2_with_its_decima_recipe() {
     assert_eq!(arr[0]["appid"], DS2_APPID);
     assert_eq!(arr[0]["store_key"], "steam:3280350");
     assert_eq!(arr[0]["name"], "DEATH STRANDING 2: ON THE BEACH");
-    assert_eq!(arr[0]["status"], "build");
+    assert_eq!(arr[0]["status"], "works-now");
     assert_eq!(arr[0]["has_recipe"], true);
 
     // `flat3d-inject rows --filter all --json`
@@ -177,7 +176,7 @@ fn cli_list_and_rows_show_death_stranding_2_with_its_decima_recipe() {
     assert_eq!(rows_arr.len(), 1);
     assert_eq!(rows_arr[0]["appid"], DS2_APPID);
     assert_eq!(rows_arr[0]["name"], "DEATH STRANDING 2: ON THE BEACH");
-    assert_eq!(rows_arr[0]["status"], "build");
+    assert_eq!(rows_arr[0]["status"], "works-now");
     assert_eq!(rows_arr[0]["plays_3d"], false);
 }
 
