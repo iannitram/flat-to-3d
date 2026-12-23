@@ -41,15 +41,15 @@
 #     fight, cutscene, pause) passes on Xreal One Pro glasses at the ruling 66 bar (M38)
 
 name: DEATH STRANDING 2: ON THE BEACH
-stereo-status: build
+stereo-status: works-now
 route: decima
-stereo-route: build: decima camera hook, full sbs 3840x1080
+stereo-route: works-now: decima two-view stereo hook + per-eye HUD, full sbs 3840x1080
 stereo-engine: decima
 stereo-api: dx12
 stereo-mod: none
 stereo-free: yes
 stereo-safe: yes
-stereo-checked: 2026-12-16
+stereo-checked: 2026-12-22
 # Live depth slider (3DS style; 0 is flat) for the per-game control record (M41, ruling 79)
 depth-min: 0
 depth-max: 100
