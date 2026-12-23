@@ -1,6 +1,6 @@
 # DEATH STRANDING 2: ON THE BEACH: hook-point map (DR, #444)
 
-Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; rulings 52, 64, 66, 71, 78; ruling 44 is superseded by 78). The exe identity below was read from the installed `DS2.exe` on 2026-12-15. Rows 1 and 2 and all 83 rows of the "Two real views" table are `verified`; every other row of the main map still carries status `lead` from audited `GPL-3.0` / `MIT` peer sources ([third_party/ds2-decima/README.md](../../third_party/ds2-decima/README.md) and [third_party/threshold-sbs/README.md](../../third_party/threshold-sbs/README.md)) as a Ruling-52 verification checklist until confirmed on the installed `DS2.exe`. No runtime code in [games/death-stranding-2/README.md](../../games/death-stranding-2/README.md) uses a hardcoded RVA.
+Ruling 52 hook-point preparation for `steam:3280350` (`SPEC.md` M36, M37, M38; rulings 52, 64, 66, 71, 78; ruling 44 is superseded by 78). The exe identity below was read from the installed `DS2.exe` on 2026-12-15. Rows 1 and 2 and all 82 rows of the "Two real views" table are `verified`; every other row of the main map still carries status `lead` from audited `GPL-3.0` / `MIT` peer sources ([third_party/ds2-decima/README.md](../../third_party/ds2-decima/README.md) and [third_party/threshold-sbs/README.md](../../third_party/threshold-sbs/README.md)) as a Ruling-52 verification checklist until confirmed on the installed `DS2.exe`. No runtime code in [games/death-stranding-2/README.md](../../games/death-stranding-2/README.md) uses a hardcoded RVA.
 
 | Header | Value |
 |---|---|
@@ -89,11 +89,11 @@ logged (`ruling-52: two-views site ...`). Matches were counted in `.text` of the
 `VERSION.dll`). In `DllMain` (`DLL_PROCESS_ATTACH` with a non-null `lpReserved`, a static load)
 the loader is still resolving the exe's imports: the exe's entry point has not run and no game
 thread exists. Every site the DLL needs is validated first, before anything is written: the
-StreamingManager ctor and store signatures (rows 1 and 2) and the ctor prologue bytes, then all 83
+StreamingManager ctor and store signatures (rows 1 and 2) and the ctor prologue bytes, then all 82
 two-view sites; any miss writes nothing. Only then are all sites written there, so nothing else can be executing the bytes
 being written and no thread suspension is needed. The install only reads PE headers, scans
 `.text` with fixed tables (no allocation), allocates the trampoline (`VirtualAlloc`), publishes
-it, and writes the 64 patches and then the hook jumps as one transaction (`VirtualProtect`,
+it, and writes the 63 patches and then the hook jumps as one transaction (`VirtualProtect`,
 `memcpy`, `FlushInstructionCache`). Each page's original protection is recorded on its first
 unprotect and put back on success and on rollback; if it cannot be put back the whole batch is
 rolled back, so success is never reported with a page left writable. A failed write rolls back
@@ -106,7 +106,7 @@ first normal `version.dll` call. A dynamic (late) load installs nothing and says
 The hook passes the game's view set through unchanged until the ini has been read, and whenever
 `stereo_mode` is not `dual` or F9 has switched to flat.
 
-**Why the patches can be installed unconditionally (neutral with one view).** Each of the 64
+**Why the patches can be installed unconditionally (neutral with one view).** Each of the 63
 patches either changes what happens when a view's index differs from the main-view index (the
 global at `0x6266858`, written by the view builder at `0x6a6c54` as the last view, so `0` when the
 game draws one view), fixes a swapped `x0`/`y0` clip add where `x0 == y0 == 0`, or NOPs a `sub reg, x0` on a `(0,0)`-origin full-width dispatch where `x0 == 0`
@@ -178,7 +178,6 @@ ever sends more than one view on its own.
 | ComposeSubPass | Patch | `0x255d53d` | `75 0B 48 8B D6 49 8B CE E8 ?? ?? ?? ?? 41 B9 C6 D3 D7 59` | +0 | `75 0B` -> `90 90` | 1 | neutral: `jne 0x255d54a` after `mov eax, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | ComposeRealTexture | Patch | `0x255d5e3` | `75 14 48 8B 0D ?? ?? ?? ?? 4C 8D 84 24 E0 06 00 00 E8 ?? ?? ?? ??` | +0 | `75 14` -> `90 90` | 1 | neutral: `jne 0x255d5f9` after `mov eax, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | DdgiSampling | Patch | `0x2598a94` | `75 25 41 0F B7 50 04 BE 01 00 00 00 0F B6 C2` | +0 | `75 25` -> `90 90` | 1 | neutral: `jne 0x2598abb` after `mov eax, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
-| ForwardDrawMainPath | Patch | `0x2545614` | `75 39 8B 53 20 8D 0C 89 48 8B 05 ?? ?? ?? ??` | +0 | `75 39` -> `90 90` | 1 | neutral: `jne 0x254564f` after `mov eax, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | ForwardRealSrv | Patch | `0x2543e3e` | `74 36 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 84 24 9C 00 00 00 00` | +0 | `74 36` -> `EB 36` | 1 | neutral: `je 0x2543e76` after `mov eax, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | ForwardMode | Patch | `0x2542ffa` | `41 0F 44 C7 89 44 24 28 48 89 7C 24 20 E8 ?? ?? ?? ??` | +0 | `41 0F 44 C7` -> `44 89 F8 90` | 1 | neutral: `cmove eax, r15d` after `cmp ecx, dword ptr [main]`; differs only when view != main | full-quality gate report (byte-checked probe patch), 2026-12-15 | verified (static + live) |
 | ForwardSubMode | Patch | `0x24ca668` | `41 0F 44 C4 89 44 24 28 48 89 7C 24 20 E8 ?? ?? ?? ?? 4D 8B CF` | +0 | `41 0F 44 C4` -> `44 89 E0 90` | 1 | neutral: `cmove eax, r12d` after `cmp ecx, dword ptr [main]`; differs only when view != main | forward sub-mode pass parity on View 1 (`#530`), 2026-12-20 | verified (static + live) |

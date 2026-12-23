@@ -253,8 +253,6 @@ inline constexpr Site kSites[] = {
      "75 14 48 8B 0D ?? ?? ?? ?? 4C 8D 84 24 E0 06 00 00 E8 ?? ?? ?? ??", 0, "75 14", "90 90"},
     {"DdgiSampling", SiteKind::Patch,
      "75 25 41 0F B7 50 04 BE 01 00 00 00 0F B6 C2", 0, "75 25", "90 90"},
-    {"ForwardDrawMainPath", SiteKind::Patch,
-     "75 39 8B 53 20 8D 0C 89 48 8B 05 ?? ?? ?? ??", 0, "75 39", "90 90"},
     {"ForwardRealSrv", SiteKind::Patch,
      "74 36 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C6 84 24 9C 00 00 00 00", 0, "74 36", "EB 36"},
     {"ForwardMode", SiteKind::Patch,
