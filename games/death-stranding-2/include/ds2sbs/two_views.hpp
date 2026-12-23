@@ -105,6 +105,13 @@ inline constexpr Site kSites[] = {
     {"ScreenSpaceShadowPartition", SiteKind::Hook,
      "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B D8", 0,
      "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57", ""},
+    // #540: Per-view CB builder. Refractive materials (camera-lens water droplets) read C3[51].z
+    // (CB+0x338) as the mirror-fold bound D.x = C3[50].x * texSize.x * C3[51].z while sky/cloud
+    // shaders require C3[51].x (CB+0x330) = 1/view_w. Overwriting only CB+0x338 = float(rect.x1)
+    // when rect.x0 != 0 fixes View-1 droplet refraction without perturbing CB+0x330 (1-view neutral).
+    {"BuildPerViewCb", SiteKind::Hook,
+     "48 8B C4 53 56 57 41 56 41 57 48 81 EC 40 05 00 00 C5 FC 10 82 30 04 00 00", 0,
+     "48 8B C4 53 56 57 41 56 41 57 48 81 EC 40 05 00 00", ""},
     // #530: Compute volumetric clouds & sky pass called by VolumetricCloudsJob(view_list).
     {"VolumetricCloudsCompute", SiteKind::Function,
      "40 53 55 41 57 48 83 EC 70 48 8B 05 ?? ?? ?? ?? 4C 8B F9 48 8B 98 20 09 00 00", 0,
