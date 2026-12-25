@@ -793,9 +793,9 @@ prio = 2
 sm2 = "0x2db5e90"
 sig = "488bc44889581855565741544155415641574881ecd0000000c5f82970b8488db968050000"
 conf = "own analysis"
-how = "tools/xmatch/probe.py (dis, callers, pattern): the function that references the string TimeScaleSystem Update; not a TimeScaleSystem vtable slot"
-status = "lead"
-date = "2026-11-16"
+how = "tools/xmatch/probe.py + objdump (0x2db5e90..0x2db64ce): references TimeScaleSystem Update; writes float [this+0x10] at 0x2db6134 and widens to double [0xc323720] at 0x2db613d plus pause latch [this+0x2bc] at 0x2db6469; 37-byte prologue unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-24"
 unique = true
 spidy = "agrees"
 
@@ -881,11 +881,13 @@ name = "frame game time (pause gate)"
 rem_rva = "0x7a7fbd8"
 kind = "data"
 prio = 2
-sm2 = ""
-sig = ""
-conf = "pending"
-how = ""
-status = "pending"
+sm2 = "0xc323720"
+sig = "488bc44889581855565741544155415641574881ecd0000000c5f82970b8488db968050000"
+conf = "own analysis"
+how = "objdump of TimeScaleSystem::Update (0x2db5e90): vmovss [rbx+0x10],xmm0; vcvtss2sd xmm0,xmm0,xmm0; vmovsd [rip+0x956d5db],xmm0 at 0x2db6134..0x2db6144 stores simulation time-scale double (1.0 normal, 0.025 wheel slow-mo; stays 1.0 in Pause/Phone — UI mode enum is queried via 0xcac280); pattern is the referencing function at 0x2db5e90"
+status = "verified"
+date = "2026-12-25"
+unique = true
 
 [[item]]
 name = "clock 0x7a7fbf0"
@@ -1064,6 +1066,110 @@ conf = "own analysis"
 how = "objdump + exact .text unique byte match (1 hit): initializes ViewContext+0x1c78 occlusion query pool; called from create_offscreen_view at 0x2c98a62 where kind==2 caps edx at 0x100"
 status = "verified"
 date = "2026-12-14"
+unique = true
+
+[[item]]
+name = "PrepareSrgbOverlay (cmd 0xaf)"
+rem_rva = "0x2"
+kind = "check"
+prio = 2
+sm2 = "0x2c36a30"
+sig = "40574881ec80000000488b3d????????4885ff0f84df010000488d0d????????48899c2490000000e8????????488bd8"
+conf = "own analysis"
+how = "render command table 0x2c83840 (registered at 0x2c84a1a as cmd 0xaf PrepareSrgbOverlay): loads active view [0xc2c6af0] and Coherent UI overlay manager 0xc2c7c10 (lea rcx at 0x2c36a49), then calls 0x2c892e0; 48-byte masked prologue unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-24"
+unique = true
+
+[[item]]
+name = "get Coherent UI texture wrapper"
+rem_rva = "0x3"
+kind = "call"
+prio = 2
+sm2 = "0x2c892e0"
+sig = "33d2488d81f80100003991c8030000480f44c2c3"
+conf = "own analysis"
+how = "objdump of 0x2c892e0 (called by PrepareSrgbOverlay 0x2c36a30, ToneMap 0x2c37545, and tone 0x2c33493 on rcx=0xc2c7c10): returns Coherent Gameface 0x1e8-byte TextureResource wrapper at rcx+0x1f8 when [rcx+0x3c8] != 0; 20-byte body unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-24"
+unique = true
+
+[[item]]
+name = "Coherent UI overlay manager"
+rem_rva = "0x4"
+kind = "data"
+prio = 2
+sm2 = "0xc2c7c10"
+sig = "40574881ec80000000488b3d????????4885ff0f84df010000488d0d????????48899c2490000000e8????????488bd8"
+conf = "own analysis"
+how = "lea rcx,[rip+0x96911c0] at 0x2c36a49 in PrepareSrgbOverlay (0x2c36a30) and 0x2c3348c in tone (0x2c32a70), constructed by 0x2c89300: holds live 1920x1080 Coherent Gameface 'Srgb Overlay Target' 0x1e8-byte TextureResource wrapper at +0x1f8 (width at +0x3c8, ID3D12Resource* at +0x88 -> +0x38 -> +0x08); pattern is the referencing function at 0x2c36a30"
+status = "verified"
+date = "2026-12-25"
+unique = true
+
+[[item]]
+name = "submit render pass (Job Hi spawner)"
+rem_rva = "0x5"
+kind = "hook"
+prio = 2
+sm2 = "0x2c828b0"
+sig = "48895c240848896c24104889742418574883ec204863f2498bf8baa0000000"
+conf = "own analysis"
+how = "objdump of 0x2d03240..0x2d03950 (called from SubmitScene 0x2d023e4): 0x2c828b0 allocates 0xa0-byte pass jobs and spawns per-view 3D Job Hi 0..15 render passes (pass IDs 5, 9, 0xa..0x16); 31-byte prologue unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-25"
+unique = true
+
+[[item]]
+name = "ClearRenderTarget (1-quad shader clear)"
+rem_rva = "0x6"
+kind = "check"
+prio = 2
+sm2 = "0x2cd0930"
+sig = "488bc4415441564881ece80000004c8bf1448be2488b89700500004885c9"
+conf = "own analysis"
+how = "objdump of 0x2cd0930..0x2cd0d00 (called from PrepareSrgbOverlay 0x2c36a30 at 0x2c36bd6/0x2c36c01) + live D3D12 draw probe: dispatches backend vtable +0x160/+0x168/+0x190/+0x1a8 to execute a 1-quad indexed clear shader (idx_draws == 1); 30-byte prologue unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-25"
+unique = true
+
+[[item]]
+name = "query UI mode enum"
+rem_rva = "0x7"
+kind = "call"
+prio = 2
+sm2 = "0xcac280"
+sig = "4883ec28488d0d????????e8????????4885c0747a488b80080100004885c0"
+conf = "own analysis"
+how = "objdump of 0xcabd60..0xcac500: queries UI singleton 0xb0f1170 via 0xc69750 ([singleton+0x108]->[+0x78]) and returns authoritative UI mode enum (1=Title, 2=Gameplay HUD, 3=Pause Menu, 4=Modal, -1=uninit); 31-byte masked prologue unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-25"
+unique = true
+
+[[item]]
+name = "UI mode singleton root"
+rem_rva = "0x8"
+kind = "data"
+prio = 2
+sm2 = "0xb0f1170"
+sig = "4883ec28488d0d????????e8????????4885c0747a488b80080100004885c0"
+conf = "own analysis"
+how = "lea rcx,[rip+0xa444ee5] at 0xcac284 in query UI mode (0xcac280): root UI manager singleton holding active UI mode (+0x108 -> +0x78) and modal flags (+0xc8 -> +0x24dd & 0x10); pattern is the referencing function at 0xcac280"
+status = "verified"
+date = "2026-12-25"
+unique = true
+
+[[item]]
+name = "PauseMapDisplayer init"
+rem_rva = "0x9"
+kind = "check"
+prio = 2
+sm2 = "0xd36460"
+sig = "48895c2408574883ec604c8b05????????488d05????????c644244800488bfa"
+conf = "own analysis"
+how = "objdump of 0xd36460..0xd36780 (paired with per-frame update 0xd3a0e0, active byte [0x9bc9171], overlay registry 0xbce6e20): creates PauseMapDisplayer kind=3 ([view+0x1daf0]=3, [view+0x1daec]=0x77ff) offscreen view sized from [0xc2cae78] and sets look ID 0x970d43801cb614dc; 32-byte masked prologue unique in 2.810.0.0"
+status = "verified"
+date = "2026-12-25"
 unique = true
 
 [[herovr]]

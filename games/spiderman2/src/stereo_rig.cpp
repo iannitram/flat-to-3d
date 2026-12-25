@@ -45,6 +45,7 @@ using ViewSubmitFn      = void (*)(void* view_ctx, const Descriptor*);
 using DisplaySetupFn          = void (*)(void* view_ctx, void* arg1, void* view_desc,
                                          uint32_t flags, uint64_t arg4);
 using OcclusionQueryPoolInitFn = bool (*)(void* pool, int32_t max_queries, void* view_ctx);
+using GetUiTextureWrapperFn    = void* (*)(void* ui_overlay_mgr);
 
 // Struct offsets inside Spider-Man 2's 0x1dbb0-byte ViewContext allocation.
 constexpr uintptr_t kViewOccPoolOffset       = 0x1c78;
@@ -62,6 +63,7 @@ std::atomic<bool> g_stopping{false};
 std::atomic<uint64_t> g_frame_counter{0};
 std::atomic<void*> g_eye_views[2]{nullptr, nullptr};
 std::atomic<ID3D12Resource*> g_eye_resources[2]{nullptr, nullptr};
+std::atomic<ID3D12Resource*> g_coherent_ui_resource{nullptr};
 bool g_attempted_create = false;
 bool g_has_prev_pose = false;
 float g_prev_pose[16]{};
@@ -69,6 +71,8 @@ uint32_t g_static_pose_frames = 0;
 bool g_ever_moved = false;
 bool g_last_auto_2d = true;
 bool g_logged_auto_2d_init = false;
+bool g_last_game_paused = false;
+uint32_t g_paused_frames = 0;
 
 RingCreateFn             g_orig_ring_create        = nullptr;
 ViewMaintainFn           g_orig_view_maintenance   = nullptr;
@@ -114,21 +118,22 @@ bool is_owned_offscreen_view(const void* eye_view) noexcept {
     return false;
 }
 
-/**
- * @brief Probes `*(view + 0x1e28) + 0x40 -> *[+0x38] + 8` and verifies via COM `QueryInterface`
- *        that the unwrapped pointer is a live `ID3D12Resource` matching `eye_width x eye_height`
- *        (requires zero hardcoded vtable RVAs, preserving strict Ruling 52 compliance).
- */
-ID3D12Resource* try_unwrap_eye_d3d12_resource(uintptr_t view_addr) noexcept {
-    const uintptr_t tex_slot = read_ptr(view_addr + kViewTextureSlotOffset);
-    if (!tex_slot) return nullptr;
-    const uintptr_t wrapper = read_ptr(tex_slot + 0x40);
-    if (!wrapper) return nullptr;
-    const uintptr_t inner = read_ptr(wrapper + 0x38);
-    if (!inner) return nullptr;
-    const uintptr_t raw_res = read_ptr(inner + 0x08);
-    if (!raw_res) return nullptr;
+bool is_non_module_heap_ptr(uintptr_t candidate) noexcept {
+    if (candidate < 65536u) {
+        return false;
+    }
+    if (g_addrs.module_base && g_addrs.image_size &&
+        candidate >= g_addrs.module_base &&
+        candidate < g_addrs.module_base + g_addrs.image_size) {
+        return false;
+    }
+    return true;
+}
 
+ID3D12Resource* verify_d3d12_tex2d_candidate(uintptr_t raw_res) noexcept {
+    if (!is_non_module_heap_ptr(raw_res)) {
+        return nullptr;
+    }
     ID3D12Resource* verified = nullptr;
     auto probe_qi = [](uintptr_t candidate, ID3D12Resource** out) noexcept -> bool {
         __try {
@@ -148,6 +153,91 @@ ID3D12Resource* try_unwrap_eye_d3d12_resource(uintptr_t view_addr) noexcept {
         return nullptr;
     }
     return reinterpret_cast<ID3D12Resource*>(raw_res);
+}
+
+/**
+ * @brief Unwraps an engine `0x1e8`-byte `TextureResource` wrapper (either outer `TextureResource*`
+ *        such as `0xc2c7c10 + 0x1f8` `"Srgb Overlay Target"` via `+0x88 -> +0x38 -> +0x08`, or
+ *        `*(view + 0x1e28) + 0x40` == `TextureResource + 0x88` via `*(slot) + 0x38 -> +0x08`)
+ *        and verifies via COM `QueryInterface` that it yields a live 2D `ID3D12Resource*`.
+ */
+ID3D12Resource* try_unwrap_texture_wrapper_d3d12_resource(uintptr_t wrapper_or_slot_addr) noexcept {
+    if (wrapper_or_slot_addr < 65536u) {
+        return nullptr;
+    }
+    // 1. Outer `0x1e8`-byte TextureResource (`*( *( *(wrapper + 0x88) + 0x38 ) + 0x08 )`, live-verified #552/#555).
+    if (const uintptr_t gpu_tex = read_ptr(wrapper_or_slot_addr + 0x88); is_non_module_heap_ptr(gpu_tex)) {
+        if (const uintptr_t inner = read_ptr(gpu_tex + 0x38); is_non_module_heap_ptr(inner)) {
+            if (ID3D12Resource* res = verify_d3d12_tex2d_candidate(read_ptr(inner + 0x08))) {
+                return res;
+            }
+            if (ID3D12Resource* res = verify_d3d12_tex2d_candidate(inner)) {
+                return res;
+            }
+        }
+    }
+    // 2. Direct inner GpuTexture (`wrapper + 0x38 -> inner + 0x08 -> ID3D12Resource*`).
+    if (const uintptr_t inner = read_ptr(wrapper_or_slot_addr + 0x38); is_non_module_heap_ptr(inner)) {
+        if (ID3D12Resource* res = verify_d3d12_tex2d_candidate(read_ptr(inner + 0x08))) {
+            return res;
+        }
+        if (ID3D12Resource* res = verify_d3d12_tex2d_candidate(inner)) {
+            return res;
+        }
+    }
+    // 3. Pointer-to-GpuTexture slot (`*(slot) -> gpu_tex + 0x38 -> inner + 0x08 -> ID3D12Resource*`, e.g. `*(view+0x1e28)+0x40`).
+    if (const uintptr_t wrapper = read_ptr(wrapper_or_slot_addr); is_non_module_heap_ptr(wrapper)) {
+        if (const uintptr_t inner = read_ptr(wrapper + 0x38); is_non_module_heap_ptr(inner)) {
+            if (ID3D12Resource* res = verify_d3d12_tex2d_candidate(read_ptr(inner + 0x08))) {
+                return res;
+            }
+            if (ID3D12Resource* res = verify_d3d12_tex2d_candidate(inner)) {
+                return res;
+            }
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @brief Probes `*(view + 0x1e28) + 0x40 -> *[+0x38] + 8` and verifies via COM `QueryInterface`
+ *        that the unwrapped pointer is a live `ID3D12Resource` matching `eye_width x eye_height`
+ *        (requires zero hardcoded vtable RVAs, preserving strict Ruling 52 compliance).
+ */
+ID3D12Resource* try_unwrap_eye_d3d12_resource(uintptr_t view_addr) noexcept {
+    const uintptr_t tex_slot = read_ptr(view_addr + kViewTextureSlotOffset);
+    if (!tex_slot) return nullptr;
+    return try_unwrap_texture_wrapper_d3d12_resource(tex_slot + 0x40);
+}
+
+/**
+ * @brief Polls the verified Coherent Gameface UI Overlay Manager (`0xc2c7c10`) via
+ *        `get_ui_texture_wrapper` (`0x2c892e0` -> `0xc2c7c10 + 0x1f8` when `[+0x3c8] != 0`)
+ *        and registers its live `1920x1080` `ID3D12Resource*` with `SbsCompositor` (#552).
+ */
+void poll_coherent_ui_resource() noexcept {
+    if (!g_addrs.ui_overlay_manager_global || !g_addrs.get_ui_texture_wrapper) {
+        return;
+    }
+    uint32_t ui_w = 0;
+    if (!rva::safe_read_bytes(g_addrs.ui_overlay_manager_global + 0x3c8, &ui_w, sizeof(ui_w)) || ui_w < 64u) {
+        return;
+    }
+    auto get_wrapper = reinterpret_cast<GetUiTextureWrapperFn>(g_addrs.get_ui_texture_wrapper);
+    void* wrapper = nullptr;
+    __try {
+        wrapper = get_wrapper(reinterpret_cast<void*>(g_addrs.ui_overlay_manager_global));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        wrapper = nullptr;
+    }
+    if (!wrapper) {
+        return;
+    }
+    if (ID3D12Resource* res = try_unwrap_texture_wrapper_d3d12_resource(reinterpret_cast<uintptr_t>(wrapper))) {
+        if (g_coherent_ui_resource.exchange(res, std::memory_order_acq_rel) != res) {
+            SbsCompositor::instance().register_coherent_ui_texture(res);
+        }
+    }
 }
 
 /**
@@ -241,6 +331,7 @@ void rest_game_view(uintptr_t primary, bool rest) noexcept {
         write_byte_safe(primary + kViewRendersOff, 0)) {
         g_rested.store(primary, std::memory_order_release);
     }
+    SbsCompositor::instance().set_primary_rested(g_rested.load(std::memory_order_acquire) != 0);
 }
 
 bool is_eye_or_eye_copy(uintptr_t view) noexcept {
@@ -556,10 +647,25 @@ bool hk_occlusion_query_pool_init(void* pool, int32_t max_queries, void* view_ct
 constexpr float kMapCameraMinHeightM = 1500.0f;
 constexpr float kMapCameraMaxForwardY = -0.7f;
 
+/** @brief Reads `TimeScaleSystem` `frame_game_time_global` (`double` time-scale; note UI pause mode is queried via `0xcac280` in #555). */
+bool is_game_simulation_paused(double& out_dt) noexcept {
+    out_dt = -1.0;
+    if (!g_addrs.frame_game_time_global) {
+        return false;
+    }
+    double dt = 0.0;
+    if (!rva::safe_read_bytes(g_addrs.frame_game_time_global, &dt, sizeof(dt)) || !std::isfinite(dt)) {
+        return false;
+    }
+    out_dt = dt;
+    return dt <= 1.0e-7;
+}
+
 void place_eyes() noexcept {
     if (!g_running.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) {
         return;
     }
+    poll_coherent_ui_resource();
     const uintptr_t primary_view = read_ptr(g_addrs.view_context_manager_global);
     Descriptor main_desc{};
     if (!primary_view || !rva::safe_read_bytes(primary_view, &main_desc, sizeof(main_desc)) ||
@@ -595,10 +701,23 @@ void place_eyes() noexcept {
         if ((++vd % 120u) == 0u) dump_views(primary_view);
     }
     const bool map_camera = cur_pose[13] > kMapCameraMinHeightM && cur_pose[9] < kMapCameraMaxForwardY;
-    const bool auto_2d = !g_ever_moved || map_camera;
+    double game_dt = -1.0;
+    const bool raw_paused = g_ever_moved && is_game_simulation_paused(game_dt);
+    // Require 2 consecutive zero-dt frames before latching pause so single-frame hitches never flicker 2D/3D,
+    // and un-latch immediately on the first non-zero gameplay frame.
+    if (raw_paused) {
+        if (g_paused_frames < 1000u) ++g_paused_frames;
+    } else {
+        g_paused_frames = 0;
+    }
+    const bool game_paused = g_paused_frames >= 2u;
+    const bool auto_2d = !g_ever_moved || map_camera || game_paused;
     SbsCompositor::instance().set_auto_2d(auto_2d);
     if (g_cfg.rest_main_view) {
-        rest_game_view(primary_view, !SbsCompositor::instance().showing_2d());
+        // Never rest primary while paused (even if F8 force-3D is active) so Coherent Gameface
+        // Pause / Suit / Skills / System menus always update and render cleanly in both eyes (#552).
+        const bool want_rest = !SbsCompositor::instance().showing_2d() && !raw_paused && !game_paused;
+        rest_game_view(primary_view, want_rest);
         if (const uintptr_t resting = g_rested.load(std::memory_order_acquire);
             resting && (!g_cfg.rest_main_view_marks || clear_drawn(resting))) {
             g_rested_frames.fetch_add(1, std::memory_order_relaxed);
@@ -606,21 +725,28 @@ void place_eyes() noexcept {
         static uint32_t rl = 0;
         if ((++rl % 600u) == 1u) {
             Logger::instance().write(
-                "[flat3d-sm2] rest main view: resting=%d marks=%d ui=%d rested_frames=%llu skipped=%llu ui_enq=%llu",
+                "[flat3d-sm2] rest main view: resting=%d paused=%d dt=%.5f marks=%d ui=%d rested_frames=%llu skipped=%llu ui_enq=%llu",
                 g_rested.load(std::memory_order_relaxed) ? 1 : 0,
+                game_paused ? 1 : 0,
+                game_dt,
                 g_cfg.rest_main_view_marks ? 1 : 0,
                 g_cfg.rest_main_view_ui ? 1 : 0,
                 static_cast<unsigned long long>(g_rested_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_rest_pass_skipped.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_rest_ui_enqueued.load(std::memory_order_relaxed)));
         }
+    } else {
+        SbsCompositor::instance().set_primary_rested(false);
     }
-    if (!g_logged_auto_2d_init || auto_2d != g_last_auto_2d) {
+    if (!g_logged_auto_2d_init || auto_2d != g_last_auto_2d || game_paused != g_last_game_paused) {
         g_last_auto_2d = auto_2d;
+        g_last_game_paused = game_paused;
         g_logged_auto_2d_init = true;
         Logger::instance().write(
-            "[flat3d-sm2] auto_2d=%d static_frames=%u ever_moved=%d map_camera=%d pos=(%.2f,%.2f,%.2f)",
+            "[flat3d-sm2] auto_2d=%d paused=%d dt=%.5f static_frames=%u ever_moved=%d map_camera=%d pos=(%.2f,%.2f,%.2f)",
             auto_2d ? 1 : 0,
+            game_paused ? 1 : 0,
+            game_dt,
             g_static_pose_frames,
             g_ever_moved ? 1 : 0,
             map_camera ? 1 : 0,
@@ -850,6 +976,7 @@ void hk_view_maintenance(void* manager) noexcept {
             }
         }
     }
+    poll_coherent_ui_resource();
 }
 
 } // namespace
@@ -976,6 +1103,7 @@ bool StereoRig::start(const Config& cfg, const rva::ResolvedAddresses& addrs) no
 
 void StereoRig::stop() noexcept {
     rest_game_view(0, false);
+    g_coherent_ui_resource.store(nullptr, std::memory_order_release);
     g_stopping.store(true, std::memory_order_release);
     reset_eye_map_look();
     g_running.store(false, std::memory_order_release);

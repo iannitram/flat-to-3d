@@ -81,9 +81,19 @@ inline constexpr uint32_t kRolloverCallSite         = 0x2c77d24;
 inline constexpr uint32_t kRenderAllocGlobal        = 0xc15d780;
 inline constexpr uint32_t kOcclusionBuilder         = 0x2c9b8e0;
 inline constexpr uint32_t kOcclusionQueryPoolInit   = 0x2c8a810;
+inline constexpr uint32_t kTimeScaleSystemUpdate    = 0x2db5e90;
+inline constexpr uint32_t kFrameGameTimeGlobal      = 0xc323720;
+inline constexpr uint32_t kPrepareSrgbOverlay       = 0x2c36a30;
+inline constexpr uint32_t kGetUiTextureWrapper      = 0x2c892e0;
+inline constexpr uint32_t kUiOverlayManagerGlobal   = 0xc2c7c10;
+inline constexpr uint32_t kSubmitRenderPass         = 0x2c828b0;
+inline constexpr uint32_t kClearRenderTarget        = 0x2cd0930;
+inline constexpr uint32_t kQueryUiMode              = 0xcac280;
+inline constexpr uint32_t kUiSingletonGlobal        = 0xb0f1170;
+inline constexpr uint32_t kPauseMapDisplayerInit    = 0xd36460;
 
 /** @brief Exhaustive table of verified RVAs and exact `map.toml` masked byte signatures. */
-inline constexpr std::array<VerifiedEntry, 24> kVerifiedEntries = {{
+inline constexpr std::array<VerifiedEntry, 34> kVerifiedEntries = {{
     {"view_descriptor_submit", kViewDescriptorSubmit, EntryKind::Hook,
      "483bd10f84????????488bc141b808000000", kViewDescriptorSubmit},
     {"lens_ctor_12", kLensCtor12, EntryKind::Call,
@@ -132,6 +142,26 @@ inline constexpr std::array<VerifiedEntry, 24> kVerifiedEntries = {{
      "48895c24104889742418574883ec40488bf94883b9001a000000", kOcclusionBuilder},
     {"occlusion_query_pool_init", kOcclusionQueryPoolInit, EntryKind::Hook,
      "405341564883ec5833c04c89411048894118488bd9488901", kOcclusionQueryPoolInit},
+    {"time_scale_system_update", kTimeScaleSystemUpdate, EntryKind::Hook,
+     "488bc44889581855565741544155415641574881ecd0000000c5f82970b8488db968050000", kTimeScaleSystemUpdate},
+    {"frame_game_time_global", kFrameGameTimeGlobal, EntryKind::Data,
+     "488bc44889581855565741544155415641574881ecd0000000c5f82970b8488db968050000", kTimeScaleSystemUpdate},
+    {"prepare_srgb_overlay", kPrepareSrgbOverlay, EntryKind::Check,
+     "40574881ec80000000488b3d????????4885ff0f84df010000488d0d????????48899c2490000000e8????????488bd8", kPrepareSrgbOverlay},
+    {"get_ui_texture_wrapper", kGetUiTextureWrapper, EntryKind::Call,
+     "33d2488d81f80100003991c8030000480f44c2c3", kGetUiTextureWrapper},
+    {"ui_overlay_manager_global", kUiOverlayManagerGlobal, EntryKind::Data,
+     "40574881ec80000000488b3d????????4885ff0f84df010000488d0d????????48899c2490000000e8????????488bd8", kPrepareSrgbOverlay},
+    {"submit_render_pass", kSubmitRenderPass, EntryKind::Hook,
+     "48895c240848896c24104889742418574883ec204863f2498bf8baa0000000", kSubmitRenderPass},
+    {"clear_render_target", kClearRenderTarget, EntryKind::Check,
+     "488bc4415441564881ece80000004c8bf1448be2488b89700500004885c9", kClearRenderTarget},
+    {"query_ui_mode", kQueryUiMode, EntryKind::Call,
+     "4883ec28488d0d????????e8????????4885c0747a488b80080100004885c0", kQueryUiMode},
+    {"ui_singleton_global", kUiSingletonGlobal, EntryKind::Data,
+     "4883ec28488d0d????????e8????????4885c0747a488b80080100004885c0", kQueryUiMode},
+    {"pause_map_displayer_init", kPauseMapDisplayerInit, EntryKind::Check,
+     "48895c2408574883ec604c8b05????????488d05????????c644244800488bfa", kPauseMapDisplayerInit},
 }};
 
 /** @brief Resolved runtime virtual addresses for active Spider-Man 2 hooks, calls, and globals. */
@@ -156,6 +186,16 @@ struct ResolvedAddresses {
     uintptr_t render_alloc_global{};
     uintptr_t occlusion_builder{};
     uintptr_t occlusion_query_pool_init{};
+    uintptr_t time_scale_system_update{};
+    uintptr_t frame_game_time_global{};
+    uintptr_t prepare_srgb_overlay{};
+    uintptr_t get_ui_texture_wrapper{};
+    uintptr_t ui_overlay_manager_global{};
+    uintptr_t submit_render_pass{};
+    uintptr_t clear_render_target{};
+    uintptr_t query_ui_mode{};
+    uintptr_t ui_singleton_global{};
+    uintptr_t pause_map_displayer_init{};
     uint32_t pattern_fallbacks_used{};
 };
 
@@ -356,6 +396,56 @@ inline bool resolve_verified_addresses(
         else if (entry.rva == kRenderAllocRollover)      out.render_alloc_rollover = resolved;
         else if (entry.rva == kOcclusionBuilder)         out.occlusion_builder = resolved;
         else if (entry.rva == kOcclusionQueryPoolInit)   out.occlusion_query_pool_init = resolved;
+        else if (entry.rva == kTimeScaleSystemUpdate)    out.time_scale_system_update = resolved;
+        else if (entry.rva == kFrameGameTimeGlobal)      out.frame_game_time_global = resolved;
+        else if (entry.rva == kPrepareSrgbOverlay)       out.prepare_srgb_overlay = resolved;
+        else if (entry.rva == kGetUiTextureWrapper)      out.get_ui_texture_wrapper = resolved;
+        else if (entry.rva == kUiOverlayManagerGlobal)   out.ui_overlay_manager_global = resolved;
+        else if (entry.rva == kSubmitRenderPass)         out.submit_render_pass = resolved;
+        else if (entry.rva == kClearRenderTarget)        out.clear_render_target = resolved;
+        else if (entry.rva == kQueryUiMode)              out.query_ui_mode = resolved;
+        else if (entry.rva == kUiSingletonGlobal)        out.ui_singleton_global = resolved;
+        else if (entry.rva == kPauseMapDisplayerInit)    out.pause_map_displayer_init = resolved;
+    }
+
+    // Dynamic RIP-relative decode for `ui_singleton_global` (`0xb0f1170`) at `query_ui_mode + 0x04`
+    // (`48 8d 0d <disp32>` -> `lea rcx, [rip + disp32]`).
+    if (out.query_ui_mode != 0) {
+        uint8_t op[3]{};
+        int32_t disp = 0;
+        if (safe_read_bytes(out.query_ui_mode + 0x04, op, sizeof(op)) &&
+            op[0] == 0x48 && op[1] == 0x8d && op[2] == 0x0d &&
+            safe_read_bytes(out.query_ui_mode + 0x07, &disp, sizeof(disp))) {
+            out.ui_singleton_global = static_cast<uintptr_t>(
+                static_cast<intptr_t>(out.query_ui_mode + 0x0b) + static_cast<intptr_t>(disp));
+        }
+    }
+
+    // Dynamic RIP-relative fallback for `frame_game_time_global` inside `TimeScaleSystem::Update`:
+    // `vmovss [rbx+0x10],xmm0; vcvtss2sd xmm0,xmm0,xmm0; vmovsd [rip+disp32],xmm0` (17 bytes).
+    if (out.time_scale_system_update != 0) {
+        MaskedPattern write_pat{};
+        if (parse_masked_sig("c5fa114310c5fa5ac0c5fb1105????????", write_pat)) {
+            const uintptr_t hit = scan_unique_pattern(out.time_scale_system_update, 0x600, write_pat);
+            int32_t disp = 0;
+            if (hit != 0 && safe_read_bytes(hit + 13, &disp, sizeof(disp))) {
+                out.frame_game_time_global = static_cast<uintptr_t>(
+                    static_cast<intptr_t>(hit + 17) + static_cast<intptr_t>(disp));
+            }
+        }
+    }
+
+    // Dynamic RIP-relative decode for `ui_overlay_manager_global` at `prepare_srgb_overlay + 0x19`
+    // (`48 8d 0d <disp32>` -> `lea rcx, [rip + disp32]`).
+    if (out.prepare_srgb_overlay != 0) {
+        uint8_t op[3]{};
+        int32_t disp = 0;
+        if (safe_read_bytes(out.prepare_srgb_overlay + 0x19, op, sizeof(op)) &&
+            op[0] == 0x48 && op[1] == 0x8d && op[2] == 0x0d &&
+            safe_read_bytes(out.prepare_srgb_overlay + 0x1c, &disp, sizeof(disp))) {
+            out.ui_overlay_manager_global = static_cast<uintptr_t>(
+                static_cast<intptr_t>(out.prepare_srgb_overlay + 0x20) + static_cast<intptr_t>(disp));
+        }
     }
 
     // Bind RenderAlloc global anchor (0xc15d780, paired with call sites 0x2c77d24 and 0x2c857b8).

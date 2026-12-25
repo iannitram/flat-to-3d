@@ -147,7 +147,9 @@ fn sm2vr_apply_and_undo_restore_clean_game_folder_byte_for_byte() {
     assert!(ini.contains("eye_width = 1920"), "{ini}");
     assert!(ini.contains("eye_height = 1080"), "{ini}");
     assert!(ini.contains("ray_tracing_eyes = false"), "{ini}");
-    assert!(ini.contains("rest_main_view = false"), "{ini}");
+    assert!(ini.contains("rest_main_view = true"), "{ini}");
+    assert!(ini.contains("compositor_fxaa = false"), "{ini}");
+    assert!(ini.contains("cap_sbs_swapchain = false"), "{ini}");
     assert!(game_dir.join(".flat3d-sm2vr-sbs").is_file());
 
     undo::undo_game(&paths.data, APPID).unwrap();

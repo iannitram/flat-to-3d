@@ -205,6 +205,16 @@ class SpiderMan2SbsTests(unittest.TestCase):
             0xC2CA250,  # offscreen slots
             0x2D016D0,  # display setup
             0x2C6C110,  # RenderAlloc ring create
+            0x2DB5E90,  # TimeScaleSystem::Update
+            0xC323720,  # frame game time (pause gate)
+            0x2C36A30,  # PrepareSrgbOverlay (cmd 0xaf)
+            0x2C892E0,  # get Coherent UI texture wrapper
+            0xC2C7C10,  # Coherent UI overlay manager
+            0x2C828B0,  # submit render pass (Job Hi spawner)
+            0x2CD0930,  # ClearRenderTarget (1-quad shader clear)
+            0xCAC280,   # query UI mode enum
+            0xB0F1170,  # UI mode singleton root
+            0xD36460,   # PauseMapDisplayer init
         }
         self.assertTrue(required.issubset(seen_verified))
 

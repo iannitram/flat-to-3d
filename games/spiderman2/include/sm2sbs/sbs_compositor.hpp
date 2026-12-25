@@ -43,6 +43,12 @@ public:
     /** @brief Registers or updates the engine-owned `ID3D12Resource*` color texture for `eye_index`. */
     void register_eye_texture(unsigned eye_index, ID3D12Resource* resource) noexcept;
 
+    /** @brief Registers the live Coherent Gameface UI `ID3D12Resource*` unwrapped from `0xc2c7c10 + 0x1f8`. */
+    void register_coherent_ui_texture(ID3D12Resource* resource) noexcept;
+
+    /** @brief Notifies the compositor whether `primary + 0x13f8 == 0` (`eye[1]` already bakes `1x` Coherent UI). */
+    void set_primary_rested(bool rested) noexcept;
+
     /** @brief Marks that both left and right eye views were submitted for `frame_number`. */
     void notify_stereo_pair_submitted(uint64_t frame_number) noexcept;
 

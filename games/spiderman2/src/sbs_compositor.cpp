@@ -38,10 +38,22 @@ using Microsoft::WRL::ComPtr;
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+using ClResetFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+using DrawInstancedFn = void(STDMETHODCALLTYPE*)(
+    ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
+using DrawIndexedInstancedFn = void(STDMETHODCALLTYPE*)(
+    ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
+using ClearRtvFn = void(STDMETHODCALLTYPE*)(
+    ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT[4], UINT, const D3D12_RECT*);
 
 PresentFn g_orig_present = nullptr;
 ExecuteFn g_orig_execute = nullptr;
 BarrierFn g_orig_barrier = nullptr;
+ClResetFn g_orig_cl_reset = nullptr;
+DrawInstancedFn g_orig_draw_instanced = nullptr;
+DrawIndexedInstancedFn g_orig_draw_indexed_instanced = nullptr;
+ClearRtvFn g_orig_clear_rtv = nullptr;
 
 Config g_cfg{};
 uintptr_t g_game_base = 0;
@@ -54,6 +66,7 @@ std::atomic<bool> g_force_2d{false};
 std::atomic<bool> g_force_3d{false};
 std::atomic<bool> g_prev_toggle_down{false};
 std::atomic<bool> g_bb_full_sbs{true};
+std::atomic<bool> g_primary_rested{false};
 std::atomic<uint64_t> g_latest_pair_frame{0};
 std::atomic<uint64_t> g_composited_frames{0};
 
@@ -221,11 +234,14 @@ D3D12_RESOURCE_STATES g_eye_state[2]{
 };
 bool g_eye_state_known[2]{false, false};
 
+ComPtr<ID3D12Resource> g_coherent_ui_tex;
 ComPtr<ID3D12Resource> g_ui_tex;
 D3D12_RESOURCE_STATES g_ui_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+bool g_ui_state_known = false;
 uint64_t g_ui_last_touch_frame = 0;
 ComPtr<ID3D12Resource> g_mono_tex;
 D3D12_RESOURCE_STATES g_mono_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+uint64_t g_mono_last_touch_frame = 0;
 
 std::atomic<ID3D12Resource*> g_eye_ptr[2]{nullptr, nullptr};
 std::atomic<D3D12_RESOURCE_STATES> g_eye_state_a[2]{
@@ -235,10 +251,63 @@ std::atomic<D3D12_RESOURCE_STATES> g_eye_state_a[2]{
 std::atomic<bool> g_eye_state_known_a[2]{false, false};
 std::atomic<ID3D12Resource*> g_ui_ptr{nullptr};
 std::atomic<D3D12_RESOURCE_STATES> g_ui_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+std::atomic<bool> g_ui_state_known_a{false};
 std::atomic<uint64_t> g_ui_touch_a{0};
 std::atomic<ID3D12Resource*> g_mono_ptr{nullptr};
 std::atomic<D3D12_RESOURCE_STATES> g_mono_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+std::atomic<uint64_t> g_mono_touch_a{0};
 std::atomic<bool> g_all_tracked{false};
+bool g_coherent_diag_logged = false;
+
+// Lock-free per-command-list draw counter + pre-clear Coherent UI GPU snapshot (#552).
+// Live probe #1 proved Coherent Renoir renders into 3 triple-buffered 1920x1080 RGBA8 render targets
+// transitioning RENDER_TARGET -> GENERIC_READ (0xac3), and ClearRenderTarget wipes them to (0,0,0,0)
+// after ToneMap(eye[1]) and before IDXGISwapChain::Present. Snapshotting via CopyResource on the
+// RENDER_TARGET -> GENERIC_READ transition when draws_since_clear > 0 preserves the live UI frame.
+struct ClDrawSlot {
+    std::atomic<ID3D12GraphicsCommandList*> cl{nullptr};
+    std::atomic<uint32_t> indexed_draws{0};
+    std::atomic<uint32_t> instanced_draws{0};
+};
+constexpr size_t kClTrackSlots = 256;
+ClDrawSlot g_cl_slots[kClTrackSlots]{};
+
+ClDrawSlot* find_or_insert_cl_slot(ID3D12GraphicsCommandList* cl) noexcept {
+    if (!cl) return nullptr;
+    const size_t base = (reinterpret_cast<uintptr_t>(cl) >> 5) & (kClTrackSlots - 1u);
+    for (size_t step = 0; step < 32; ++step) {
+        ClDrawSlot& slot = g_cl_slots[(base + step) & (kClTrackSlots - 1u)];
+        ID3D12GraphicsCommandList* cur = slot.cl.load(std::memory_order_acquire);
+        if (cur == cl) {
+            return &slot;
+        }
+        if (cur == nullptr) {
+            ID3D12GraphicsCommandList* expected = nullptr;
+            if (slot.cl.compare_exchange_strong(
+                    expected, cl, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return &slot;
+            }
+            if (expected == cl) {
+                return &slot;
+            }
+        }
+    }
+    return nullptr;
+}
+
+SRWLOCK g_snap_lock = SRWLOCK_INIT;
+ComPtr<ID3D12Resource> g_ui_snap_tex;
+uint32_t g_ui_snap_w = 0;
+uint32_t g_ui_snap_h = 0;
+DXGI_FORMAT g_ui_snap_fmt = DXGI_FORMAT_UNKNOWN;
+std::atomic<uint64_t> g_ui_snap_frame{0};
+std::atomic<uint64_t> g_ui_snap_count{0};
+std::atomic<ID3D12Resource*> g_ui_snap_last_src{nullptr};
+std::atomic<ID3D12Resource*> g_ui_snap_rejected{nullptr};
+std::atomic<bool> g_ui_snap_verified_a{false};
+bool g_ui_snap_verified = false;
+uint64_t g_menu_2d_enter_frame = 0;
+bool g_prev_menu_2d = true;
 
 struct ReacquireCand {
     ComPtr<ID3D12Resource> res;
@@ -379,7 +448,10 @@ DXGI_FORMAT unorm_view_format(DXGI_FORMAT fmt) noexcept {
 
 struct UiBlendPass {
     ComPtr<ID3D12RootSignature> root_sig;
-    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12PipelineState> pso_fast;
+    ComPtr<ID3D12PipelineState> pso_fast_no_ui;
+    ComPtr<ID3D12PipelineState> pso_fxaa;
+    ComPtr<ID3D12PipelineState> pso_fxaa_no_ui;
     ComPtr<ID3D12DescriptorHeap> rtv_heap;
     ComPtr<ID3D12DescriptorHeap> srv_heap;
     UINT rtv_inc{0};
@@ -394,7 +466,10 @@ struct UiBlendPass {
     bool failed{false};
 
     void reset() noexcept {
-        pso.Reset();
+        pso_fast.Reset();
+        pso_fast_no_ui.Reset();
+        pso_fxaa.Reset();
+        pso_fxaa_no_ui.Reset();
         root_sig.Reset();
         rtv_heap.Reset();
         srv_heap.Reset();
@@ -534,17 +609,31 @@ struct UiBlendPass {
             "    if ( horzSpan) posM.y += pixelOffsetSubpix * lengthSign;\n"
             "    return eye_tex.SampleLevel(samp_lin, posM, 0).rgb;\n"
             "}\n"
-            "float4 ps_main(VSOut i) : SV_Target {\n"
+            "float4 ps_fast(VSOut i) : SV_Target {\n"
+            "    float3 rgb = eye_tex.SampleLevel(samp_lin, i.uv, 0).rgb;\n"
+            "    float4 u = ui_tex.SampleLevel(samp_pt, i.uv, 0);\n"
+            "    return float4(rgb * (1.0 - u.a) + u.rgb, 1.0);\n"
+            "}\n"
+            "float4 ps_fast_no_ui(VSOut i) : SV_Target {\n"
+            "    return float4(eye_tex.SampleLevel(samp_lin, i.uv, 0).rgb, 1.0);\n"
+            "}\n"
+            "float4 ps_fxaa(VSOut i) : SV_Target {\n"
             "    uint w = 1, h = 1;\n"
             "    eye_tex.GetDimensions(w, h);\n"
             "    float3 aa_rgb = fxaa311(i.uv, float2(1.0 / max(w, 1u), 1.0 / max(h, 1u)));\n"
             "    float4 u = ui_tex.SampleLevel(samp_pt, i.uv, 0);\n"
             "    return float4(aa_rgb * (1.0 - u.a) + u.rgb, 1.0);\n"
+            "}\n"
+            "float4 ps_fxaa_no_ui(VSOut i) : SV_Target {\n"
+            "    uint w = 1, h = 1;\n"
+            "    eye_tex.GetDimensions(w, h);\n"
+            "    float3 aa_rgb = fxaa311(i.uv, float2(1.0 / max(w, 1u), 1.0 / max(h, 1u)));\n"
+            "    return float4(aa_rgb, 1.0);\n"
             "}\n";
 
-        ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
+        ComPtr<ID3DBlob> vs_blob, ps_fast_blob, ps_fast_noui_blob, ps_fxaa_blob, ps_fxaa_noui_blob, err_blob;
         HRESULT hr = D3DCompile(kHlsl, sizeof(kHlsl) - 1, "ui_blend.hlsl", nullptr, nullptr,
-                                "vs_main", "vs_5_0", 0, 0, &vs_blob, &err_blob);
+                                "vs_main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_blob, &err_blob);
         if (FAILED(hr)) {
             Logger::instance().write("[flat3d-sm2] ui-blend: D3DCompile VS failed hr=0x%08x msg=%s",
                                      static_cast<unsigned>(hr),
@@ -552,12 +641,22 @@ struct UiBlendPass {
             failed = true;
             return false;
         }
-        hr = D3DCompile(kHlsl, sizeof(kHlsl) - 1, "ui_blend.hlsl", nullptr, nullptr,
-                        "ps_main", "ps_5_0", 0, 0, &ps_blob, &err_blob);
-        if (FAILED(hr)) {
-            Logger::instance().write("[flat3d-sm2] ui-blend: D3DCompile PS failed hr=0x%08x msg=%s",
-                                     static_cast<unsigned>(hr),
-                                     err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+        auto compile_ps = [&](const char* entry, ComPtr<ID3DBlob>& out_blob) -> bool {
+            err_blob.Reset();
+            const HRESULT phr = D3DCompile(kHlsl, sizeof(kHlsl) - 1, "ui_blend.hlsl", nullptr, nullptr,
+                                           entry, "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out_blob, &err_blob);
+            if (FAILED(phr)) {
+                Logger::instance().write("[flat3d-sm2] ui-blend: D3DCompile %s failed hr=0x%08x msg=%s",
+                                         entry, static_cast<unsigned>(phr),
+                                         err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+                return false;
+            }
+            return true;
+        };
+        if (!compile_ps("ps_fast", ps_fast_blob) ||
+            !compile_ps("ps_fast_no_ui", ps_fast_noui_blob) ||
+            !compile_ps("ps_fxaa", ps_fxaa_blob) ||
+            !compile_ps("ps_fxaa_no_ui", ps_fxaa_noui_blob)) {
             failed = true;
             return false;
         }
@@ -615,7 +714,6 @@ struct UiBlendPass {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature = root_sig.Get();
         pd.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
-        pd.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
         pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         pd.SampleMask = UINT_MAX;
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -625,10 +723,16 @@ struct UiBlendPass {
         pd.RTVFormats[0] = target_fmt;
         pd.SampleDesc.Count = 1;
 
-        hr = dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
-        if (FAILED(hr)) {
-            Logger::instance().write("[flat3d-sm2] ui-blend: CreateGraphicsPipelineState failed hr=0x%08x fmt=%u",
-                                     static_cast<unsigned>(hr), static_cast<unsigned>(target_fmt));
+        auto make_pso = [&](ID3DBlob* ps, ComPtr<ID3D12PipelineState>& out_pso) -> bool {
+            pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+            return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&out_pso)));
+        };
+        if (!make_pso(ps_fast_blob.Get(), pso_fast) ||
+            !make_pso(ps_fast_noui_blob.Get(), pso_fast_no_ui) ||
+            !make_pso(ps_fxaa_blob.Get(), pso_fxaa) ||
+            !make_pso(ps_fxaa_noui_blob.Get(), pso_fxaa_no_ui)) {
+            Logger::instance().write("[flat3d-sm2] ui-blend: CreateGraphicsPipelineState failed fmt=%u",
+                                     static_cast<unsigned>(target_fmt));
             failed = true;
             return false;
         }
@@ -652,8 +756,9 @@ struct UiBlendPass {
         }
         srv_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         ready = true;
-        Logger::instance().write("[flat3d-sm2] ui-blend + FXAA 3.11 pipeline ready fmt=%u",
-                                 static_cast<unsigned>(target_fmt));
+        Logger::instance().write("[flat3d-sm2] ui-blend pipeline ready fmt=%u fxaa=%d",
+                                 static_cast<unsigned>(target_fmt),
+                                 g_cfg.compositor_fxaa ? 1 : 0);
         return true;
     }
 } g_ui_blend;
@@ -1108,8 +1213,13 @@ bool sbs_monitor_size_for_hwnd(HWND hwnd, UINT& out_w, UINT& out_h) noexcept {
     const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
     const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
     if (is_sbs_monitor_dims(mon_w, mon_h)) {
-        out_w = static_cast<UINT>(mon_w);
-        out_h = static_cast<UINT>(mon_h);
+        if (g_cfg.cap_sbs_swapchain) {
+            out_w = g_cfg.sbs_width;
+            out_h = g_cfg.sbs_height;
+        } else {
+            out_w = static_cast<UINT>(mon_w);
+            out_h = static_cast<UINT>(mon_h);
+        }
         return true;
     }
     return false;
@@ -1319,11 +1429,175 @@ void attach_window_spoof(IDXGISwapChain* swap) noexcept {
 
 // ---- D3D12 resource barrier, queue, and swapchain Present hooks ----
 
+bool ensure_ui_snap_tex(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) noexcept {
+    if (!dev || w == 0 || h == 0) {
+        return false;
+    }
+    const DXGI_FORMAT target_fmt = unorm_view_format(fmt);
+    if (g_ui_snap_tex && g_ui_snap_w == w && g_ui_snap_h == h && g_ui_snap_fmt == target_fmt) {
+        return true;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = target_fmt;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    g_ui_snap_tex.Reset();
+    if (FAILED(dev->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            nullptr, IID_PPV_ARGS(&g_ui_snap_tex)))) {
+        return false;
+    }
+    g_ui_snap_w = w;
+    g_ui_snap_h = h;
+    g_ui_snap_fmt = target_fmt;
+    g_ui_snap_verified = false;
+    g_ui_snap_verified_a.store(false, std::memory_order_release);
+    return true;
+}
+
+HRESULT STDMETHODCALLTYPE hk_cl_reset(
+    ID3D12GraphicsCommandList* cl,
+    ID3D12CommandAllocator* alloc,
+    ID3D12PipelineState* pso) noexcept {
+    const HRESULT hr = g_orig_cl_reset(cl, alloc, pso);
+    if (SUCCEEDED(hr) && g_active.load(std::memory_order_relaxed)) {
+        if (ClDrawSlot* slot = find_or_insert_cl_slot(cl)) {
+            slot->indexed_draws.store(0, std::memory_order_relaxed);
+            slot->instanced_draws.store(0, std::memory_order_relaxed);
+        }
+    }
+    return hr;
+}
+
+void STDMETHODCALLTYPE hk_draw_instanced(
+    ID3D12GraphicsCommandList* cl,
+    UINT vtx_count,
+    UINT inst_count,
+    UINT start_vtx,
+    UINT start_inst) noexcept {
+    if (g_active.load(std::memory_order_relaxed)) {
+        if (ClDrawSlot* slot = find_or_insert_cl_slot(cl)) {
+            slot->instanced_draws.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    g_orig_draw_instanced(cl, vtx_count, inst_count, start_vtx, start_inst);
+}
+
+void STDMETHODCALLTYPE hk_draw_indexed_instanced(
+    ID3D12GraphicsCommandList* cl,
+    UINT idx_count,
+    UINT inst_count,
+    UINT start_idx,
+    INT base_vtx,
+    UINT start_inst) noexcept {
+    if (g_active.load(std::memory_order_relaxed)) {
+        if (ClDrawSlot* slot = find_or_insert_cl_slot(cl)) {
+            slot->indexed_draws.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    g_orig_draw_indexed_instanced(cl, idx_count, inst_count, start_idx, base_vtx, start_inst);
+}
+
+void STDMETHODCALLTYPE hk_clear_rtv(
+    ID3D12GraphicsCommandList* cl,
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+    const FLOAT rgba[4],
+    UINT num_rects,
+    const D3D12_RECT* rects) noexcept {
+    g_orig_clear_rtv(cl, rtv, rgba, num_rects, rects);
+    if (g_active.load(std::memory_order_relaxed)) {
+        const bool full_clear =
+            num_rects == 0 || !rects ||
+            ((rects[0].right - rects[0].left) >= static_cast<LONG>(g_cfg.eye_width) &&
+             (rects[0].bottom - rects[0].top) >= static_cast<LONG>(g_cfg.eye_height));
+        if (full_clear) {
+            if (ClDrawSlot* slot = find_or_insert_cl_slot(cl)) {
+                slot->indexed_draws.store(0, std::memory_order_relaxed);
+                slot->instanced_draws.store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
 void STDMETHODCALLTYPE hk_resource_barrier(
     ID3D12GraphicsCommandList* cl,
     UINT count,
     const D3D12_RESOURCE_BARRIER* barriers) noexcept {
+    ID3D12Resource* snap_src = nullptr;
+    D3D12_RESOURCE_STATES snap_after = D3D12_RESOURCE_STATE_COMMON;
+    DXGI_FORMAT snap_fmt = DXGI_FORMAT_UNKNOWN;
+    uint32_t snap_idx_draws = 0;
+    uint32_t snap_inst_draws = 0;
+
     if (g_active.load(std::memory_order_relaxed) && barriers) {
+        if (cl) {
+            ID3D12Resource* const e0 = g_eye_ptr[0].load(std::memory_order_relaxed);
+            ID3D12Resource* const e1 = g_eye_ptr[1].load(std::memory_order_relaxed);
+            ID3D12Resource* const mo = g_mono_ptr.load(std::memory_order_relaxed);
+            ID3D12Resource* const rej = g_ui_snap_rejected.load(std::memory_order_relaxed);
+            for (UINT i = 0; i < count; ++i) {
+                if (barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                    continue;
+                }
+                const auto& t = barriers[i].Transition;
+                if (!t.pResource || t.pResource == e0 || t.pResource == e1 ||
+                    t.pResource == mo || t.pResource == rej) {
+                    continue;
+                }
+                if (t.StateAfter == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    SpoofBypassGuard bypass;
+                    const D3D12_RESOURCE_DESC d = t.pResource->GetDesc();
+                    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        d.Width == g_cfg.eye_width && d.Height == g_cfg.eye_height &&
+                        is_rgba8_like_fmt(d.Format)) {
+                        if (ClDrawSlot* slot = find_or_insert_cl_slot(cl)) {
+                            slot->indexed_draws.store(0, std::memory_order_relaxed);
+                            slot->instanced_draws.store(0, std::memory_order_relaxed);
+                        }
+                    }
+                } else if (t.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                           t.StateAfter == D3D12_RESOURCE_STATE_GENERIC_READ) {
+                    SpoofBypassGuard bypass;
+                    const D3D12_RESOURCE_DESC d = t.pResource->GetDesc();
+                    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        d.Width == g_cfg.eye_width && d.Height == g_cfg.eye_height &&
+                        is_rgba8_like_fmt(d.Format)) {
+                        ClDrawSlot* const slot = find_or_insert_cl_slot(cl);
+                        const uint32_t idx_d = slot ? slot->indexed_draws.load(std::memory_order_relaxed) : 0;
+                        const uint32_t inst_d = slot ? slot->instanced_draws.load(std::memory_order_relaxed) : 0;
+                        static std::atomic<uint32_t> g_rt_gen_logs{0};
+                        uint32_t log_n = g_rt_gen_logs.load(std::memory_order_relaxed);
+                        if (log_n < 12 &&
+                            g_rt_gen_logs.compare_exchange_weak(log_n, log_n + 1, std::memory_order_relaxed)) {
+                            Logger::instance().write(
+                                "[flat3d-sm2] ui-barrier #%u: cl=%p res=%p fmt=%u idx_draws=%u inst_draws=%u",
+                                log_n + 1, cl, t.pResource, static_cast<unsigned>(d.Format), idx_d, inst_d);
+                        }
+                        // Filter out `ClearRenderTarget` (`0x2cd0930`), which executes a 1-quad indexed
+                        // clear shader (`idx_draws == 1, inst_draws == 0`) rather than ClearRenderTargetView (#555).
+                        if (idx_d >= 4 || inst_d >= 2) {
+                            snap_src = t.pResource;
+                            snap_after = t.StateAfter;
+                            snap_fmt = d.Format;
+                            snap_idx_draws = idx_d;
+                            snap_inst_draws = inst_d;
+                            if (slot) {
+                                slot->indexed_draws.store(0, std::memory_order_relaxed);
+                                slot->instanced_draws.store(0, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (g_all_tracked.load(std::memory_order_acquire) &&
             !g_probe_active_a.load(std::memory_order_acquire)) {
             ID3D12Resource* const e0 = g_eye_ptr[0].load(std::memory_order_relaxed);
@@ -1341,9 +1615,11 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                         g_eye_state_known_a[1].store(true, std::memory_order_relaxed);
                     } else if (ui && t.pResource == ui) {
                         g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                        g_ui_state_known_a.store(true, std::memory_order_relaxed);
                         g_ui_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
                     } else if (mo && t.pResource == mo) {
                         g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                        g_mono_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
                     }
                 }
             }
@@ -1394,13 +1670,17 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                         t.pResource != g_eye_tex[1].Get()) {
                         if (g_ui_tex && t.pResource == g_ui_tex.Get()) {
                             g_ui_state = t.StateAfter;
+                            g_ui_state_known = true;
                             g_ui_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                             g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                            g_ui_state_known_a.store(true, std::memory_order_relaxed);
                             g_ui_touch_a.store(g_ui_last_touch_frame, std::memory_order_relaxed);
                         }
                         if (g_mono_tex && t.pResource == g_mono_tex.Get()) {
                             g_mono_state = t.StateAfter;
+                            g_mono_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                             g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                            g_mono_touch_a.store(g_mono_last_touch_frame, std::memory_order_relaxed);
                         }
                         if (g_reacquire_ui) {
                             const bool is_rt_to_coherent =
@@ -1450,6 +1730,51 @@ void STDMETHODCALLTYPE hk_resource_barrier(
         }
     }
     g_orig_barrier(cl, count, barriers);
+
+    if (snap_src && cl && cl->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        SpoofBypassGuard bypass;
+        AcquireSRWLockExclusive(&g_snap_lock);
+        ID3D12Device* dev = g_device;
+        ComPtr<ID3D12Device> cl_dev;
+        if (!dev && SUCCEEDED(cl->GetDevice(IID_PPV_ARGS(&cl_dev)))) {
+            dev = cl_dev.Get();
+        }
+        if (dev && snap_src != g_ui_snap_tex.Get() &&
+            ensure_ui_snap_tex(dev, g_cfg.eye_width, g_cfg.eye_height, snap_fmt)) {
+            emit_transition(
+                cl, g_ui_snap_tex.Get(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST);
+            const bool need_src_barrier = (snap_after & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+            if (need_src_barrier) {
+                emit_transition(cl, snap_src, snap_after, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            cl->CopyResource(g_ui_snap_tex.Get(), snap_src);
+            if (need_src_barrier) {
+                emit_transition(cl, snap_src, D3D12_RESOURCE_STATE_COPY_SOURCE, snap_after);
+            }
+            emit_transition(
+                cl, g_ui_snap_tex.Get(),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+            const uint64_t f = g_latest_pair_frame.load(std::memory_order_relaxed);
+            g_ui_snap_frame.store(f, std::memory_order_release);
+            g_ui_snap_last_src.store(snap_src, std::memory_order_relaxed);
+            const uint64_t sc = g_ui_snap_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (sc <= 6) {
+                Logger::instance().write(
+                    "[flat3d-sm2] ui-snap #%llu: copied src=%p -> snap=%p idx_draws=%u inst_draws=%u frame=%llu",
+                    static_cast<unsigned long long>(sc),
+                    snap_src,
+                    g_ui_snap_tex.Get(),
+                    snap_idx_draws,
+                    snap_inst_draws,
+                    static_cast<unsigned long long>(f));
+            }
+        }
+        ReleaseSRWLockExclusive(&g_snap_lock);
+    }
 }
 
 void STDMETHODCALLTYPE hk_execute_command_lists(
@@ -1571,7 +1896,8 @@ bool draw_sbs_scaled(
     ID3D12Resource* right_tex,
     D3D12_RESOURCE_STATES st_r,
     ID3D12Resource* ui_tex,
-    D3D12_RESOURCE_STATES st_ui) noexcept {
+    D3D12_RESOURCE_STATES st_ui,
+    bool right_eye_has_baked_ui = false) noexcept {
     if (!dev || !queue || !backbuffer || !left_tex || !right_tex || half_w == 0 || bb_desc.Height == 0) {
         return false;
     }
@@ -1630,9 +1956,19 @@ bool draw_sbs_scaled(
     emit_transition(cl, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
     ID3D12DescriptorHeap* heaps[] = {g_ui_blend.srv_heap.Get()};
+    const bool blend_ui_left = (ui_tex != nullptr);
+    const bool blend_ui_right = (ui_tex != nullptr) && !right_eye_has_baked_ui;
+    auto pick_pso = [&](bool with_ui) -> ID3D12PipelineState* {
+        if (g_cfg.compositor_fxaa) {
+            return with_ui ? g_ui_blend.pso_fxaa.Get() : g_ui_blend.pso_fxaa_no_ui.Get();
+        }
+        return with_ui ? g_ui_blend.pso_fast.Get() : g_ui_blend.pso_fast_no_ui.Get();
+    };
+    ID3D12PipelineState* const pso_l = pick_pso(blend_ui_left);
+    ID3D12PipelineState* const pso_r = pick_pso(blend_ui_right);
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetGraphicsRootSignature(g_ui_blend.root_sig.Get());
-    cl->SetPipelineState(g_ui_blend.pso.Get());
+    cl->SetPipelineState(pso_l);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->OMSetRenderTargets(1, &rtv_cpu, FALSE, nullptr);
 
@@ -1645,13 +1981,15 @@ bool draw_sbs_scaled(
     cl->SetGraphicsRootDescriptorTable(0, srv_gpu);
     cl->DrawInstanced(3, 1, 0, 0);
 
+    if (pso_r != pso_l) {
+        cl->SetPipelineState(pso_r);
+    }
     D3D12_VIEWPORT vp_r{static_cast<float>(half_w), 0.0f, static_cast<float>(half_w), static_cast<float>(bb_desc.Height), 0.0f, 1.0f};
     D3D12_RECT sc_r{static_cast<LONG>(half_w), 0, static_cast<LONG>(half_w * 2), static_cast<LONG>(bb_desc.Height)};
     cl->RSSetViewports(1, &vp_r);
     cl->RSSetScissorRects(1, &sc_r);
     D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_r = srv_gpu;
     srv_gpu_r.ptr += static_cast<UINT64>(2) * g_ui_blend.srv_inc;
-    cl->SetDescriptorHeaps(1, heaps);
     cl->SetGraphicsRootDescriptorTable(0, srv_gpu_r);
     cl->DrawInstanced(3, 1, 0, 0);
 
@@ -1742,15 +2080,30 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
         D3D12_RESOURCE_STATES st_mono = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
         AcquireSRWLockExclusive(&g_gpu_lock);
+        const bool has_coherent_tex = (g_coherent_ui_tex != nullptr);
         const uint64_t cur_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
         const uint64_t last_touch = g_all_tracked.load(std::memory_order_relaxed)
             ? g_ui_touch_a.load(std::memory_order_relaxed)
             : g_ui_last_touch_frame;
+        const uint64_t last_mono_touch = g_all_tracked.load(std::memory_order_relaxed)
+            ? g_mono_touch_a.load(std::memory_order_relaxed)
+            : g_mono_last_touch_frame;
         static uint32_t g_ui_rescan_tick = 0;
         ++g_ui_rescan_tick;
-        const bool stale_ui = g_ui_tex && cur_frame > last_touch + 60;
-        const bool want_initial_ui = (!g_ui_tex || !g_mono_tex) && (g_ui_rescan_tick % 30u) == 1u;
-        const bool upgrade_scan = (g_ui_tex && !g_ui_is_root) && (g_ui_rescan_tick % 120u) == 0u;
+        if (menu_2d && !g_prev_menu_2d) {
+            g_menu_2d_enter_frame = cur_frame;
+        }
+        g_prev_menu_2d = menu_2d;
+        const uint64_t mono_ref_frame = std::max(last_mono_touch, g_menu_2d_enter_frame);
+        if (menu_2d && g_mono_tex && cur_frame > mono_ref_frame + 30) {
+            g_mono_tex.Reset();
+            g_mono_ptr.store(nullptr, std::memory_order_relaxed);
+            refresh_all_tracked();
+        }
+        const bool snap_ready = g_ui_snap_verified_a.load(std::memory_order_acquire);
+        const bool stale_ui = !has_coherent_tex && !snap_ready && g_ui_tex && cur_frame > last_touch + 60;
+        const bool want_initial_ui = ((!g_ui_tex && !snap_ready) || !g_mono_tex) && (g_ui_rescan_tick % 30u) == 1u;
+        const bool upgrade_scan = (!has_coherent_tex && !snap_ready && g_ui_tex && !g_ui_is_root) && (g_ui_rescan_tick % 120u) == 0u;
         if (!g_reacquire_ui && (stale_ui || want_initial_ui || upgrade_scan)) {
             g_reacquire_ui = true;
             g_reacquire_was_stale = stale_ui;
@@ -1764,6 +2117,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
             }
         }
         bool ui_validated = g_ui_validated;
+        bool ui_state_known = false;
         bool reacquire_was_stale = g_reacquire_was_stale;
         bool do_reacquire_scan = false;
         ReacquireCand snap_cands[16]{};
@@ -1806,12 +2160,21 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
             if (g_eye_state_known_a[0].load(std::memory_order_relaxed)) st_l = g_eye_state_a[0].load(std::memory_order_relaxed);
             if (g_eye_state_known_a[1].load(std::memory_order_relaxed)) st_r = g_eye_state_a[1].load(std::memory_order_relaxed);
             st_ui = g_ui_state_a.load(std::memory_order_relaxed);
+            ui_state_known = g_ui_state_known_a.load(std::memory_order_relaxed);
             st_mono = g_mono_state_a.load(std::memory_order_relaxed);
         } else {
             if (g_eye_state_known[0]) st_l = g_eye_state[0];
             if (g_eye_state_known[1]) st_r = g_eye_state[1];
             st_ui = g_ui_state;
+            ui_state_known = g_ui_state_known;
             st_mono = g_mono_state;
+        }
+        const bool need_coherent_diag =
+            has_coherent_tex && !g_coherent_diag_logged && ui_state_known &&
+            g_primary_rested.load(std::memory_order_relaxed) &&
+            g_composited_frames.load(std::memory_order_relaxed) >= 60;
+        if (need_coherent_diag) {
+            g_coherent_diag_logged = true;
         }
         ReleaseSRWLockExclusive(&g_gpu_lock);
 
@@ -1820,6 +2183,49 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
             if (SUCCEEDED(swap3->GetDevice(IID_PPV_ARGS(&swap_dev))) && swap_dev.Get() == dev) {
                 if (!g_ring.ready) {
                     g_ring.init(dev);
+                }
+                ComPtr<ID3D12Resource> ui_snap;
+                uint64_t ui_snap_frame = 0;
+                uint64_t ui_snap_count = 0;
+                ID3D12Resource* ui_snap_src = nullptr;
+                bool ui_snap_verified = false;
+                {
+                    AcquireSRWLockShared(&g_snap_lock);
+                    ui_snap = g_ui_snap_tex;
+                    ui_snap_frame = g_ui_snap_frame.load(std::memory_order_relaxed);
+                    ui_snap_count = g_ui_snap_count.load(std::memory_order_relaxed);
+                    ui_snap_src = g_ui_snap_last_src.load(std::memory_order_relaxed);
+                    ui_snap_verified = g_ui_snap_verified;
+                    ReleaseSRWLockShared(&g_snap_lock);
+                }
+                if (g_ring.ready && ui_snap && ui_snap_count > 0 && !ui_snap_verified) {
+                    uint32_t nonopaque = 0, nb = 0;
+                    if (inspect_ui_alpha(
+                            dev, queue, ui_snap.Get(),
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nonopaque, nb)) {
+                        if (nonopaque >= 16) {
+                            AcquireSRWLockExclusive(&g_snap_lock);
+                            if (g_ui_snap_tex.Get() == ui_snap.Get()) {
+                                g_ui_snap_verified = true;
+                                g_ui_snap_verified_a.store(true, std::memory_order_release);
+                                ui_snap_verified = true;
+                            }
+                            ReleaseSRWLockExclusive(&g_snap_lock);
+                            Logger::instance().write(
+                                "[flat3d-sm2] ui-snap verified: snap=%p src=%p nonopaque=%u nb=%u snaps=%llu",
+                                ui_snap.Get(), ui_snap_src, nonopaque, nb,
+                                static_cast<unsigned long long>(ui_snap_count));
+                        } else if (ui_snap_src) {
+                            g_ui_snap_rejected.store(ui_snap_src, std::memory_order_relaxed);
+                            AcquireSRWLockExclusive(&g_snap_lock);
+                            g_ui_snap_count.store(0, std::memory_order_release);
+                            ReleaseSRWLockExclusive(&g_snap_lock);
+                            ui_snap_count = 0;
+                            Logger::instance().write(
+                                "[flat3d-sm2] ui-snap rejected opaque target src=%p (nonopaque=%u nb=%u)",
+                                ui_snap_src, nonopaque, nb);
+                        }
+                    }
                 }
                 if (g_ring.ready && do_reacquire_scan) {
                     ID3D12Resource* winner = nullptr;
@@ -1843,14 +2249,16 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                 cur_ui_nb = nb;
                                 cur_ui_seq = snap_cands[k].last_rt_seq;
                             }
-                            if (snap_cands[k].saw_mono_psr && !snap_cands[k].saw_coherent_generic) {
-                                if (!g_mono_tex && nonopaque == 0 && nb > 4000) {
+                            if (snap_cands[k].saw_mono_psr && !snap_cands[k].saw_coherent_generic && nonopaque == 0 && nb > 4000) {
+                                if (!g_mono_tex) {
                                     AcquireSRWLockExclusive(&g_gpu_lock);
                                     if (!g_mono_tex) {
                                         g_mono_tex = snap_cands[k].res;
                                         g_mono_state = snap_cands[k].state;
+                                        g_mono_last_touch_frame = cur_frame;
                                         g_mono_ptr.store(snap_cands[k].res.Get(), std::memory_order_relaxed);
                                         g_mono_state_a.store(snap_cands[k].state, std::memory_order_relaxed);
+                                        g_mono_touch_a.store(cur_frame, std::memory_order_relaxed);
                                         mono_tex = g_mono_tex;
                                         st_mono = snap_cands[k].state;
                                         Logger::instance().write(
@@ -1859,7 +2267,8 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                     }
                                     ReleaseSRWLockExclusive(&g_gpu_lock);
                                 }
-                            } else if (snap_cands[k].saw_coherent_generic && nonopaque >= 16 && nb >= 4) {
+                            } else if ((snap_cands[k].saw_coherent_generic || snap_cands[k].saw_mono_psr) &&
+                                       nonopaque >= 16 && nb >= 4) {
                                 if (nb > win_nb || (nb == win_nb && snap_cands[k].last_rt_seq > win_seq)) {
                                     winner = snap_cands[k].res.Get();
                                     winner_st = snap_cands[k].state;
@@ -1872,6 +2281,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                     }
                     AcquireSRWLockExclusive(&g_gpu_lock);
                     const bool allow_adopt =
+                        !g_coherent_ui_tex &&
                         winner != nullptr &&
                         (!g_ui_tex ||
                          reacquire_was_stale ||
@@ -1888,9 +2298,12 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                             g_ui_is_root = true;
                         }
                         g_ui_state = winner_st;
+                        g_ui_state_known = true;
                         g_ui_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                         g_ui_ptr.store(winner, std::memory_order_relaxed);
                         g_ui_state_a.store(winner_st, std::memory_order_relaxed);
+                        g_ui_state_known_a.store(true, std::memory_order_relaxed);
+                        ui_state_known = true;
                         g_ui_touch_a.store(g_ui_last_touch_frame, std::memory_order_relaxed);
                         g_reacquire_ui = false;
                         g_reacquire_was_stale = false;
@@ -1943,6 +2356,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                             ++dump_count;
                         };
                         add_dump(eye0.Get(), st_l);
+                        add_dump(ui_snap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         add_dump(ui_tex.Get(), st_ui);
                         add_dump(backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT);
                         for (size_t k = 0; k < snap_probe_count; ++k) {
@@ -1977,6 +2391,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                             const char* tag = "";
                             if (res == eye0.Get()) tag = "[eye0]";
                             else if (res == eye1.Get()) tag = "[eye1]";
+                            else if (res == ui_snap.Get()) tag = "[ui_snap]";
                             else if (res == ui_tex.Get()) tag = "[ui]";
                             else if (res == mono_tex.Get()) tag = "[mono]";
                             else if (res == backbuffer.Get()) tag = "[bb]";
@@ -2054,7 +2469,19 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                         }
                     }
 
-                    if (bb_full_sbs && ui_tex && !ui_validated) {
+                    if (need_coherent_diag && g_ring.ready && ui_tex && ui_state_known) {
+                        uint32_t nonopaque = 0, nb = 0;
+                        if (inspect_ui_alpha(dev, queue, ui_tex.Get(), st_ui, nonopaque, nb)) {
+                            Logger::instance().write(
+                                "[flat3d-sm2] coherent-ui check: res=%p state=0x%x nonopaque=%u nb=%u rested=%d",
+                                ui_tex.Get(),
+                                static_cast<unsigned>(st_ui),
+                                nonopaque,
+                                nb,
+                                g_primary_rested.load(std::memory_order_relaxed) ? 1 : 0);
+                        }
+                    }
+                    if (bb_full_sbs && ui_tex && ui_state_known && !ui_validated) {
                         uint32_t nonopaque = 0, nb = 0;
                         if (inspect_ui_alpha(dev, queue, ui_tex.Get(), st_ui, nonopaque, nb) && nonopaque >= 16 && nb >= 4) {
                             AcquireSRWLockExclusive(&g_gpu_lock);
@@ -2101,45 +2528,59 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                 }
                             }
                         }
-                    } else if (menu_2d && bb_desc.Width >= 2 * half_w && half_w > 0 && bb_desc.Height > 0 &&
-                        ensure_menu_copy_tex(dev, half_w, static_cast<UINT>(bb_desc.Height), bb_desc.Format)) {
-                        static uint64_t g_last_menu_frame = UINT64_MAX;
-                        static UINT g_last_menu_bb_idx = UINT32_MAX;
-                        static uint32_t g_menu_dup_skips = 0;
-                        static uint32_t g_menu_blit_logs = 0;
-                        const uint64_t cur_frame = g_latest_pair_frame.load(std::memory_order_acquire);
-                        if (cur_frame > 0 && cur_frame == g_last_menu_frame && bb_idx == g_last_menu_bb_idx) {
-                            if (g_menu_dup_skips < 5) {
-                                ++g_menu_dup_skips;
-                                Logger::instance().write(
-                                    "[flat3d-sm2] menu_2d: skipped duplicate Present frame=%llu bb=%u",
-                                    static_cast<unsigned long long>(cur_frame),
-                                    bb_idx);
+                    } else if (menu_2d && bb_desc.Width >= 2 * half_w && half_w > 0 && bb_desc.Height > 0) {
+                        const UINT src_w = std::min<UINT>(g_cfg.eye_width, static_cast<UINT>(bb_desc.Width));
+                        const UINT src_h = std::min<UINT>(g_cfg.eye_height, static_cast<UINT>(bb_desc.Height));
+                        if (src_w > 0 && src_h > 0 && ensure_menu_copy_tex(dev, src_w, src_h, bb_desc.Format)) {
+                            static uint64_t g_last_menu_frame = UINT64_MAX;
+                            static UINT g_last_menu_bb_idx = UINT32_MAX;
+                            static uint32_t g_menu_dup_skips = 0;
+                            static uint32_t g_menu_blit_logs = 0;
+                            const uint64_t cur_frame = g_latest_pair_frame.load(std::memory_order_acquire);
+                            if (cur_frame > 0 && cur_frame == g_last_menu_frame && bb_idx == g_last_menu_bb_idx) {
+                                if (g_menu_dup_skips < 5) {
+                                    ++g_menu_dup_skips;
+                                    Logger::instance().write(
+                                        "[flat3d-sm2] menu_2d: skipped duplicate Present frame=%llu bb=%u",
+                                        static_cast<unsigned long long>(cur_frame),
+                                        bb_idx);
+                                }
+                            } else {
+                                g_last_menu_frame = cur_frame;
+                                g_last_menu_bb_idx = bb_idx;
+                                // When backbuffer == 3840x1080 without resource-desc spoofing, game centers 1920x1080;
+                                // when backbuffer == 5760x1620 with 1920x1080 resource-desc spoofing, game renders at (0,0).
+                                const UINT src_x = (bb_desc.Height == g_cfg.sbs_height && bb_desc.Width > src_w)
+                                    ? static_cast<UINT>((bb_desc.Width - src_w) / 2)
+                                    : 0u;
+                                if (g_menu_blit_logs < 5) {
+                                    ++g_menu_blit_logs;
+                                    Logger::instance().write(
+                                        "[flat3d-sm2] menu_2d: blit frame=%llu bb=%u src=(%u,0,%ux%u) swap=%p",
+                                        static_cast<unsigned long long>(cur_frame),
+                                        bb_idx,
+                                        src_x,
+                                        src_w,
+                                        src_h,
+                                        swap);
+                                }
+                                bool copied = false;
+                                if (auto* cl = g_ring.begin()) {
+                                    emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                    copy_subrect(cl, g_menu_copy_tex.Get(), 0, 0, backbuffer.Get(), src_x, 0, src_w, src_h);
+                                    emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+                                    g_ring.submit(queue);
+                                    copied = true;
+                                }
+                                if (copied) {
+                                    draw_sbs_scaled(
+                                        dev, queue, backbuffer.Get(), bb_idx, bb_desc, half_w,
+                                        g_menu_copy_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                        g_menu_copy_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                        nullptr, st_ui);
+                                    g_ring.wait(g_ring.next_fence);
+                                }
                             }
-                        } else if (auto* cl = g_ring.begin()) {
-                            g_last_menu_frame = cur_frame;
-                            g_last_menu_bb_idx = bb_idx;
-                            const UINT src_x = (static_cast<UINT>(bb_desc.Width) - half_w) / 2;
-                            const UINT h = static_cast<UINT>(bb_desc.Height);
-                            if (g_menu_blit_logs < 5) {
-                                ++g_menu_blit_logs;
-                                Logger::instance().write(
-                                    "[flat3d-sm2] menu_2d: blit frame=%llu bb=%u src_x=%u swap=%p",
-                                    static_cast<unsigned long long>(cur_frame),
-                                    bb_idx,
-                                    src_x,
-                                    swap);
-                            }
-                            emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                            copy_subrect(cl, g_menu_copy_tex.Get(), 0, 0, backbuffer.Get(), src_x, 0, half_w, h);
-                            emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                            emit_transition(cl, g_menu_copy_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                            copy_region(cl, backbuffer.Get(), 0, 0, g_menu_copy_tex.Get(), half_w, h);
-                            copy_region(cl, backbuffer.Get(), half_w, 0, g_menu_copy_tex.Get(), half_w, h);
-                            emit_transition(cl, g_menu_copy_tex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-                            emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-                            g_ring.submit(queue);
-                            g_ring.wait(g_ring.next_fence);
                         }
                     } else if (!menu_2d && eye0 && eye1) {
                     const D3D12_RESOURCE_DESC l_desc = eye0->GetDesc();
@@ -2157,19 +2598,30 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                     });
 
                     if (copy_w > 0 && copy_h > 0 && bb_desc.Width >= 2 * copy_w) {
+                        const bool primary_rested = g_primary_rested.load(std::memory_order_acquire);
+                        const bool use_snap =
+                            ui_snap_verified && ui_snap != nullptr && ui_snap_count > 0 &&
+                            cur_frame <= ui_snap_frame + 4;
+                        ID3D12Resource* const active_ui = use_snap
+                            ? ui_snap.Get()
+                            : ((ui_validated && ui_state_known) ? ui_tex.Get() : nullptr);
+                        const D3D12_RESOURCE_STATES active_ui_st = use_snap
+                            ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                            : st_ui;
                         if (draw_sbs_scaled(dev, queue, backbuffer.Get(), bb_idx, bb_desc, half_w,
                                             eye0.Get(), st_l, eye1.Get(), st_r,
-                                            ui_validated ? ui_tex.Get() : nullptr, st_ui)) {
+                                            active_ui, active_ui_st, primary_rested)) {
                             const uint64_t comp = g_composited_frames.fetch_add(1, std::memory_order_relaxed) + 1;
                             if (comp == 1) {
                                 Logger::instance().write(
-                                    "[flat3d-sm2] compositor: first 3D+UI SBS frame composited bb=%llux%u copy=%ux%u half_w=%u ui=%p",
+                                    "[flat3d-sm2] compositor: first 3D+UI SBS frame composited bb=%llux%u copy=%ux%u half_w=%u ui=%p snap=%d",
                                     static_cast<unsigned long long>(bb_desc.Width),
                                     static_cast<unsigned>(bb_desc.Height),
                                     copy_w,
                                     copy_h,
                                     half_w,
-                                    ui_tex.Get());
+                                    active_ui,
+                                    use_snap ? 1 : 0);
                             }
                             static LARGE_INTEGER perf_freq{};
                             static LARGE_INTEGER last_qpc{};
@@ -2389,8 +2841,16 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
         }
     }
 
+    g_orig_cl_reset = reinterpret_cast<ClResetFn>(
+        detour::hook_vtable_slot(probe_cl.Get(), 10, reinterpret_cast<void*>(&hk_cl_reset)));
+    g_orig_draw_instanced = reinterpret_cast<DrawInstancedFn>(
+        detour::hook_vtable_slot(probe_cl.Get(), 12, reinterpret_cast<void*>(&hk_draw_instanced)));
+    g_orig_draw_indexed_instanced = reinterpret_cast<DrawIndexedInstancedFn>(
+        detour::hook_vtable_slot(probe_cl.Get(), 13, reinterpret_cast<void*>(&hk_draw_indexed_instanced)));
     g_orig_barrier = reinterpret_cast<BarrierFn>(
         detour::hook_vtable_slot(probe_cl.Get(), 26, reinterpret_cast<void*>(&hk_resource_barrier)));
+    g_orig_clear_rtv = reinterpret_cast<ClearRtvFn>(
+        detour::hook_vtable_slot(probe_cl.Get(), 48, reinterpret_cast<void*>(&hk_clear_rtv)));
     g_orig_execute = reinterpret_cast<ExecuteFn>(
         detour::hook_vtable_slot(probe_q.Get(), 10, reinterpret_cast<void*>(&hk_execute_command_lists)));
     g_orig_present = reinterpret_cast<PresentFn>(
@@ -2434,7 +2894,8 @@ bool SbsCompositor::start(const Config& cfg, uintptr_t game_base, size_t game_im
         DestroyWindow(dummy_hwnd);
     }
 
-    if (!g_orig_present || !g_orig_execute || !g_orig_barrier) {
+    if (!g_orig_present || !g_orig_execute || !g_orig_barrier ||
+        !g_orig_cl_reset || !g_orig_draw_instanced || !g_orig_draw_indexed_instanced || !g_orig_clear_rtv) {
         Logger::instance().write("[flat3d-sm2] compositor: failed to hook D3D12/DXGI vtables");
         return false;
     }
@@ -2467,6 +2928,36 @@ void SbsCompositor::register_eye_texture(unsigned eye_index, ID3D12Resource* res
     ReleaseSRWLockExclusive(&g_gpu_lock);
 }
 
+void SbsCompositor::register_coherent_ui_texture(ID3D12Resource* resource) noexcept {
+    AcquireSRWLockExclusive(&g_gpu_lock);
+    if (g_coherent_ui_tex.Get() != resource) {
+        g_coherent_ui_tex = resource;
+        g_ui_tex = resource;
+        g_ui_validated = (resource != nullptr);
+        g_ui_is_root = (resource != nullptr);
+        g_ui_state_known = false;
+        g_ui_ptr.store(resource, std::memory_order_relaxed);
+        g_ui_state_known_a.store(false, std::memory_order_relaxed);
+        g_coherent_diag_logged = false;
+        if (resource) {
+            SpoofBypassGuard bypass;
+            const D3D12_RESOURCE_DESC d = resource->GetDesc();
+            Logger::instance().write(
+                "[flat3d-sm2] registered Coherent UI TextureResource res=%p (%llux%u fmt=%u)",
+                resource,
+                static_cast<unsigned long long>(d.Width),
+                static_cast<unsigned>(d.Height),
+                static_cast<unsigned>(d.Format));
+        }
+        refresh_all_tracked();
+    }
+    ReleaseSRWLockExclusive(&g_gpu_lock);
+}
+
+void SbsCompositor::set_primary_rested(bool rested) noexcept {
+    g_primary_rested.store(rested, std::memory_order_release);
+}
+
 void SbsCompositor::notify_stereo_pair_submitted(uint64_t frame_number) noexcept {
     g_latest_pair_frame.store(frame_number, std::memory_order_release);
 }
@@ -2488,13 +2979,35 @@ void SbsCompositor::stop() noexcept {
         SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_prev_wndproc));
         g_prev_wndproc = nullptr;
     }
+    AcquireSRWLockExclusive(&g_snap_lock);
+    g_ui_snap_tex.Reset();
+    g_ui_snap_w = 0;
+    g_ui_snap_h = 0;
+    g_ui_snap_fmt = DXGI_FORMAT_UNKNOWN;
+    g_ui_snap_frame.store(0, std::memory_order_relaxed);
+    g_ui_snap_count.store(0, std::memory_order_relaxed);
+    g_ui_snap_last_src.store(nullptr, std::memory_order_relaxed);
+    g_ui_snap_rejected.store(nullptr, std::memory_order_relaxed);
+    g_ui_snap_verified = false;
+    g_ui_snap_verified_a.store(false, std::memory_order_relaxed);
+    for (auto& s : g_cl_slots) {
+        s.cl.store(nullptr, std::memory_order_relaxed);
+        s.indexed_draws.store(0, std::memory_order_relaxed);
+        s.instanced_draws.store(0, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&g_snap_lock);
     AcquireSRWLockExclusive(&g_gpu_lock);
     g_ring.drain();
     g_ui_blend.reset();
     g_menu_copy_tex.Reset();
+    g_coherent_ui_tex.Reset();
     g_ui_tex.Reset();
     g_ui_validated = false;
     g_ui_is_root = false;
+    g_ui_state_known = false;
+    g_ui_state_known_a.store(false, std::memory_order_relaxed);
+    g_primary_rested.store(false, std::memory_order_release);
+    g_coherent_diag_logged = false;
     g_mono_tex.Reset();
     for (auto& c : g_reacquire_cands) c = ReacquireCand{};
     g_eye_tex[0].Reset();
