@@ -20,6 +20,10 @@ pub const DEFAULT_BRIGHTNESS: u8 = 80;
 pub const DEFAULT_CONTROL_ADDR: &str = "169.254.2.1:52999";
 /// Short TCP connect/read/write timeout used for interactive host control commands.
 pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_millis(800);
+/// Extended TCP connect/read/write timeout used for 2D/3D EDID + input-mode transitions.
+pub const MODE_SWITCH_CONTROL_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Bounded TCP timeout used when restoring Normal 2D on game exit inside `flat3d-run`.
+pub const FAST_RESTORE_CONTROL_TIMEOUT: Duration = Duration::from_millis(800);
 /// Official Xreal web OTA firmware updater URL.
 pub const XREAL_OTA_URL: &str = "https://www.xreal.com/ota";
 /// Fallback latest Xreal One Pro firmware version when offline or unconfigured.
@@ -412,6 +416,14 @@ pub struct XrealHostPrefs {
     /// Pre-keep-awake sleep timer level captured from the glasses for restoration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_sleep_level: Option<u32>,
+    /// Pre-3D Normal-mode EDID selector (`GET_EDID`, `0x275E`) captured before switching to
+    /// [`EDID_FULL_SBS_3D`] so returning to 2D restores the user's active refresh-rate slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_normal_edid: Option<u64>,
+    /// Pre-3D UltraWide mode state (`GET_ULTRAWIDE`, `0x2825`) captured before switching to
+    /// Full-SBS 3D.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_normal_ultrawide: Option<bool>,
 }
 
 impl Default for XrealHostPrefs {
@@ -421,6 +433,8 @@ impl Default for XrealHostPrefs {
             brightness: DEFAULT_BRIGHTNESS,
             saved_wear_detection: None,
             saved_sleep_level: None,
+            saved_normal_edid: None,
+            saved_normal_ultrawide: None,
         }
     }
 }
@@ -819,17 +833,46 @@ pub struct XrealControlClient<S = TcpStream> {
     busy_pause: Duration,
 }
 
-/// Finds the most specific non-loopback, non-Tailscale interface in `/proc/net/route` matching
-/// `target` (used to bind link-local `169.254.2.1` sockets directly to the glasses USB NIC).
+fn is_ignored_virtual_iface(iface: &str) -> bool {
+    iface == "lo"
+        || [
+            "tailscale",
+            "wg",
+            "tun",
+            "tap",
+            "mullvad",
+            "virbr",
+            "docker",
+            "veth",
+            "br-",
+        ]
+        .iter()
+        .any(|prefix| iface.starts_with(prefix))
+}
+
+fn is_xreal_usb_net_iface(iface: &str) -> bool {
+    for rel in ["../idVendor", "../../idVendor"] {
+        let path = format!("/sys/class/net/{iface}/device/{rel}");
+        if let Ok(vid) = std::fs::read_to_string(path) {
+            if vid.trim().eq_ignore_ascii_case("3318") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Finds the most specific non-loopback, non-VPN/container interface in `/proc/net/route` matching
+/// `target` (preferring an Xreal USB-C NIC with VID `0x3318` when present).
 pub fn find_link_local_iface(route_table: &str, target: Ipv4Addr) -> Option<String> {
     let target_le = u32::from_le_bytes(target.octets());
-    let mut best: Option<(u32, String)> = None;
+    let mut best: Option<((bool, u32), String)> = None;
     for line in route_table.lines().skip(1) {
         let mut cols = line.split_whitespace();
         let Some(iface) = cols.next() else {
             continue;
         };
-        if iface == "lo" || iface.starts_with("tailscale") {
+        if is_ignored_virtual_iface(iface) {
             continue;
         }
         let Some(dest_hex) = cols.next() else {
@@ -849,9 +892,9 @@ pub fn find_link_local_iface(route_table: &str, target: Ipv4Addr) -> Option<Stri
             continue;
         }
         if (target_le & mask) == (dest & mask) {
-            let bits = mask.count_ones();
-            if best.as_ref().is_none_or(|(b, _)| bits > *b) {
-                best = Some((bits, iface.to_string()));
+            let rank = (is_xreal_usb_net_iface(iface), mask.count_ones());
+            if best.as_ref().is_none_or(|(b, _)| rank > *b) {
+                best = Some((rank, iface.to_string()));
             }
         }
     }
@@ -1391,6 +1434,71 @@ pub fn apply_recenter_live(addr: &str, timeout: Duration) -> Result<(), XrealCon
     client.recenter()
 }
 
+fn set_input_mode_with_reconnect(
+    client: &mut XrealControlClient<TcpStream>,
+    addr: &str,
+    timeout: Duration,
+    sbs: bool,
+) -> Result<(), XrealControlError> {
+    match client.set_input_mode(sbs) {
+        Ok(()) => Ok(()),
+        Err(XrealControlError::Io(_) | XrealControlError::Timeout(_)) => {
+            std::thread::sleep(Duration::from_millis(150));
+            let mut retry = XrealControlClient::connect(addr, timeout)?;
+            retry.set_input_mode(sbs)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Switches between Normal 2D and Full-SBS 3D mode live at `addr`, snapshotting the user's pre-3D
+/// Normal EDID selector (`GET_EDID`) and UltraWide state (`GET_ULTRAWIDE`) into `prefs` before
+/// entering [`EDID_FULL_SBS_3D`] (`5`), and restoring them on return to [`XrealDisplayMode::Normal2d`].
+pub fn apply_display_mode_with_prefs(
+    addr: &str,
+    timeout: Duration,
+    mode: XrealDisplayMode,
+    prefs: &mut XrealHostPrefs,
+) -> Result<(), XrealControlError> {
+    let mut client = XrealControlClient::connect(addr, timeout)?;
+    match mode {
+        XrealDisplayMode::Stereo3d => {
+            let cur_edid = client.get_edid().ok();
+            let cur_uw = client.get_ultrawide().ok();
+            if let Some(edid) = cur_edid.filter(|&e| e != EDID_FULL_SBS_3D) {
+                prefs.saved_normal_edid = Some(edid);
+                prefs.saved_normal_ultrawide = cur_uw;
+            } else if prefs.saved_normal_ultrawide.is_none() && cur_edid != Some(EDID_FULL_SBS_3D) {
+                prefs.saved_normal_ultrawide = cur_uw;
+            }
+            if cur_uw == Some(true) {
+                let _ = client.set_ultrawide(false);
+            }
+            client.set_edid(EDID_FULL_SBS_3D)?;
+            set_input_mode_with_reconnect(&mut client, addr, timeout, true)
+        }
+        XrealDisplayMode::Normal2d => {
+            let target_edid = prefs
+                .saved_normal_edid
+                .filter(|&e| e != EDID_FULL_SBS_3D)
+                .unwrap_or(EDID_NORMAL_2D);
+            let restore_uw = prefs.saved_normal_ultrawide.unwrap_or(false);
+            client.set_edid(target_edid)?;
+            set_input_mode_with_reconnect(&mut client, addr, timeout, false)?;
+            if restore_uw && client.set_ultrawide(true).is_err() {
+                std::thread::sleep(Duration::from_millis(120));
+                if let Ok(mut retry) = XrealControlClient::connect(addr, timeout) {
+                    let _ = retry.set_ultrawide(true);
+                }
+            }
+            prefs.saved_normal_edid = None;
+            prefs.saved_normal_ultrawide = None;
+            Ok(())
+        }
+        XrealDisplayMode::Unknown => Ok(()),
+    }
+}
+
 /// Switches between Normal 2D and Full-SBS 3D mode live at `addr` via `SET_EDID` +
 /// `SET_INPUT_MODE`.
 pub fn apply_display_mode_live(
@@ -1398,18 +1506,94 @@ pub fn apply_display_mode_live(
     timeout: Duration,
     mode: XrealDisplayMode,
 ) -> Result<(), XrealControlError> {
-    let mut client = XrealControlClient::connect(addr, timeout)?;
-    match mode {
-        XrealDisplayMode::Stereo3d => {
-            client.set_edid(EDID_FULL_SBS_3D)?;
-            client.set_input_mode(true)
-        }
-        XrealDisplayMode::Normal2d => {
-            client.set_edid(EDID_NORMAL_2D)?;
-            client.set_input_mode(false)
-        }
-        XrealDisplayMode::Unknown => Ok(()),
+    let mut prefs = XrealHostPrefs::default();
+    apply_display_mode_with_prefs(addr, timeout, mode, &mut prefs)
+}
+
+/// Switches Xreal display mode using `paths` (`xreal-one-pro.display` endpoint + saved
+/// `xreal-host.json` Normal EDID/UltraWide snapshot).
+pub fn apply_display_mode_for_paths(
+    paths: &EnginePaths,
+    mode: XrealDisplayMode,
+    timeout: Duration,
+) -> Result<(), XrealControlError> {
+    let addr = control_addr_for_paths(paths);
+    let mut prefs = load_host_prefs(&paths.config).unwrap_or_default();
+    apply_display_mode_with_prefs(&addr, timeout, mode, &mut prefs)?;
+    let _ = save_host_prefs(&paths.config, &prefs);
+    Ok(())
+}
+
+/// Switches connected Xreal glasses to `mode` over USB (`169.254.2.1:52999`, retrying transient
+/// link-local startup errors) and waits up to `wait_drm` for two consecutive DRM sysfs probes to
+/// settle on the target mode.
+pub fn switch_and_wait_drm_for_paths(
+    paths: &EnginePaths,
+    mode: XrealDisplayMode,
+    wait_drm: Duration,
+) -> Result<crate::api::StatusReport, crate::api::ApiError> {
+    let initial = crate::glasses::detect_in_paths(paths)
+        .map_err(|e| crate::api::ApiError::new("io", &e.to_string()))?;
+    if initial.state == GlassesState::NotConnected {
+        return Err(crate::api::ApiError::new(
+            "refused",
+            "Xreal glasses are not connected",
+        ));
     }
+    let target = match mode {
+        XrealDisplayMode::Stereo3d => GlassesState::ThreeD,
+        XrealDisplayMode::Normal2d => GlassesState::Normal,
+        XrealDisplayMode::Unknown => return Ok(initial.to_status_report()),
+    };
+    if initial.state == target {
+        return Ok(initial.to_status_report());
+    }
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match apply_display_mode_for_paths(paths, mode, MODE_SWITCH_CONTROL_TIMEOUT) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                let retryable = matches!(
+                    err,
+                    XrealControlError::Io(_) | XrealControlError::Timeout(_)
+                );
+                last_err = Some(err);
+                if !retryable || attempt == 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(crate::api::ApiError::new(
+            "command-failed",
+            &format!("Xreal USB mode switch failed: {err}"),
+        ));
+    }
+
+    let deadline = Instant::now() + wait_drm;
+    let mut consecutive = 0u8;
+    let mut latest = initial;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(125));
+        if let Ok(report) = crate::glasses::detect_in_paths(paths) {
+            latest = report;
+            if latest.state == target {
+                consecutive += 1;
+                if consecutive >= 2 {
+                    return Ok(latest.to_status_report());
+                }
+            } else {
+                consecutive = 0;
+            }
+        }
+    }
+    Ok(latest.to_status_report())
 }
 
 /// Snapshot of live host telemetry read from the glasses over `169.254.2.1:52999`.
@@ -2091,6 +2275,8 @@ mod tests {
             brightness: 75,
             saved_wear_detection: Some(true),
             saved_sleep_level: Some(2),
+            saved_normal_edid: Some(8),
+            saved_normal_ultrawide: Some(false),
         };
         save_host_prefs(&dir, &updated).unwrap();
         assert_eq!(load_host_prefs(&dir).unwrap(), updated);
@@ -2099,11 +2285,98 @@ mod tests {
     }
 
     #[test]
+    fn apply_display_mode_with_prefs_snapshots_edid_retries_hotplug_and_restores_2d() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = std::thread::spawn(move || {
+            let mut ops = Vec::new();
+            // Connection 1: switch to 3D -> GET_EDID=8, GET_ULTRAWIDE=1, SET_ULTRAWIDE=0, SET_EDID=5, then drop socket on SET_INPUT_MODE
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                for step in 0..5 {
+                    let (msg_id, txid, body) = read_request_frame(&mut stream);
+                    ops.push((msg_id, body));
+                    if step == 4 {
+                        // Simulate USB/DP hotplug socket reset during SET_INPUT_MODE(1).
+                        break;
+                    }
+                    let resp = match msg_id {
+                        0x275E => build_response_frame(XrealOp::GetEdid, txid, 0, Some(8)),
+                        0x2825 => build_response_frame(XrealOp::GetUltrawide, txid, 0, Some(1)),
+                        0x2826 => build_response_frame(XrealOp::SetUltrawide, txid, 0, None),
+                        0x275F => build_response_frame(XrealOp::SetEdid, txid, 0, None),
+                        other => panic!("unexpected op 0x{other:04X}"),
+                    };
+                    stream.write_all(&resp).unwrap();
+                }
+            }
+            // Connection 2: reconnect retry for SET_INPUT_MODE(1)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (msg_id, txid, body) = read_request_frame(&mut stream);
+                ops.push((msg_id, body));
+                assert_eq!(msg_id, 0x2822);
+                let resp = build_response_frame(XrealOp::SetInputMode, txid, 0, None);
+                stream.write_all(&resp).unwrap();
+            }
+            // Connection 3: restore Normal 2D -> SET_EDID=8, SET_INPUT_MODE=0, SET_ULTRAWIDE=1
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                for _ in 0..3 {
+                    let (msg_id, txid, body) = read_request_frame(&mut stream);
+                    ops.push((msg_id, body));
+                    let resp = match msg_id {
+                        0x275F => build_response_frame(XrealOp::SetEdid, txid, 0, None),
+                        0x2822 => build_response_frame(XrealOp::SetInputMode, txid, 0, None),
+                        0x2826 => build_response_frame(XrealOp::SetUltrawide, txid, 0, None),
+                        other => panic!("unexpected restore op 0x{other:04X}"),
+                    };
+                    stream.write_all(&resp).unwrap();
+                }
+            }
+            ops
+        });
+
+        let mut prefs = XrealHostPrefs::default();
+        apply_display_mode_with_prefs(
+            &addr,
+            Duration::from_secs(2),
+            XrealDisplayMode::Stereo3d,
+            &mut prefs,
+        )
+        .unwrap();
+        assert_eq!(prefs.saved_normal_edid, Some(8));
+        assert_eq!(prefs.saved_normal_ultrawide, Some(true));
+
+        apply_display_mode_with_prefs(
+            &addr,
+            Duration::from_secs(2),
+            XrealDisplayMode::Normal2d,
+            &mut prefs,
+        )
+        .unwrap();
+        assert_eq!(prefs.saved_normal_edid, None);
+        assert_eq!(prefs.saved_normal_ultrawide, None);
+
+        let ops = server.join().unwrap();
+        assert_eq!(ops[2], (0x2826, encode_set_int_body(0)));
+        assert_eq!(ops[3], (0x275F, encode_set_int_body(EDID_FULL_SBS_3D)));
+        assert_eq!(ops[5], (0x2822, encode_set_int_body(1)));
+        assert_eq!(ops[6], (0x275F, encode_set_int_body(8)));
+        assert_eq!(ops[7], (0x2822, encode_set_int_body(0)));
+        assert_eq!(ops[8], (0x2826, encode_set_int_body(1)));
+    }
+
+    #[test]
     fn find_link_local_iface_picks_most_specific_non_tailscale_iface() {
         let route_table = "\
 Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
 wlan0\t00000000\t010010AC\t0003\t0\t0\t600\t00000000\t0\t0\t0
 tailscale0\t0002FEA9\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+wg0\t0102FEA9\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0
+mullvad0\t0102FEA9\t00000000\t0001\t0\t0\t0\tFFFFFFFF\t0\t0\t0
+docker0\t0002FEA9\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
 enp198s0f3u1i1\t0000FEA9\t0102FEA9\t0003\t0\t0\t101\t0000FFFF\t0\t0\t0
 enp198s0f3u1i1\t0002FEA9\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0
 enp198s0f3u1i3\t0001FEA9\t00000000\t0001\t0\t0\t101\t00FFFFFF\t0\t0\t0

@@ -115,8 +115,8 @@ explicit. To uninstall, delete `dxgi.dll` from the game folder.
 | `fov_from_game` | 1 | 1 uses the game camera's FOV per eye; 0 keeps the device's own FOV |
 | `swap_eyes` | 0 | 1 starts with the eyes swapped |
 
-- **F9** toggles bypass: our slots forward to the original ones (our vtable stays installed).
-- **F8** swaps the eyes.
+- **F8** toggles 3D <-> 2D bypass: our slots forward to the original ones (our vtable stays installed).
+- **F9** swaps the eyes.
 
 Both keys take effect at the next eye pair: our slot 11 latches them when it is called for
 view 0, and all four calls of that pair (slots 11 and 12, views 0 and 1) use the latched values.

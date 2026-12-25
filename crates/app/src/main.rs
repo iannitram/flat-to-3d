@@ -26,8 +26,9 @@ fn boot() -> (App, Task<Message>) {
             run_effect(Effect::LoadHostPrefs),
             run_effect(Effect::LoadPresets),
             run_effect(Effect::CheckFirmware),
+            run_effect(Effect::SyncSteamBoot),
             run_effect(Effect::LoadRows {
-                filter: desktop::ALL_GAMES_FILTER.into(),
+                filter: desktop::WORKS_NOW_FILTER.into(),
             }),
         ]),
     )

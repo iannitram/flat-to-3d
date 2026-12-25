@@ -108,15 +108,22 @@ pub fn game_rows_with_live(
     sort_games(&filter_by_status(games, filter))
         .into_iter()
         .map(|game| {
-            let switch_on = settings.game_on(game.appid);
             let recipe = game.has_recipe.then(|| recipes.get(&game.key())).flatten();
-            let reason = flat_reason(glasses, switch_on, recipe);
+            let switch_on =
+                settings.game_on_for_status(game.appid, recipe.map(|r| r.status.as_str()));
+            let reason = match crate::launch_decision::decide_for_settings(
+                glasses, settings, game.appid, recipe,
+            ) {
+                LaunchDecision::ThreeD { .. } => None,
+                LaunchDecision::Flat { reason } => Some(reason.ui_reason()),
+            };
             let range = recipe.map(|recipe| recipe.depth).unwrap_or_default();
             let record = live(&game.key());
             let depth = record
                 .as_ref()
                 .map(|record| record.depth)
                 .unwrap_or(range.default);
+            let live_on = record.as_ref().is_none_or(|record| record.stereo_3d);
             GameRow {
                 appid: game.appid,
                 name: game.name.clone(),
@@ -131,7 +138,7 @@ pub fn game_rows_with_live(
                 depth_min: range.min,
                 depth_max: range.max,
                 depth_default: range.default,
-                stereo_3d: record.as_ref().is_none_or(|record| record.stereo_3d),
+                stereo_3d: live_on,
                 sbs: record.as_ref().is_none_or(|record| record.sbs),
                 control_seq: record.as_ref().map_or(0, |record| record.seq),
             }

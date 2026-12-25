@@ -14,10 +14,12 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 
+#include "ds2sbs/live_control.hpp"
 #include "ds2sbs/runtime.hpp"
 
 namespace ds2sbs {
@@ -43,6 +45,7 @@ CreateSwapChainForHwndFn g_orig_create_swapchain_hwnd = nullptr;
 
 std::mutex g_dxgi_mutex;
 std::atomic<bool> g_present_hooked{false};
+std::atomic<bool> g_swapchain_full_sbs{false};
 std::atomic<std::uint64_t> g_present_frames{0};
 ComPtr<ID3D12CommandQueue> g_cmd_queue;
 std::atomic<ID3D12Resource*> g_ui_res{nullptr};
@@ -79,8 +82,41 @@ struct Ds2UiOverlayPass {
     UINT64 next_fence = 1;
     std::size_t slot = 0;
     DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D12Resource> flat_copy_tex;
+    UINT flat_copy_w = 0;
+    UINT flat_copy_h = 0;
+    DXGI_FORMAT flat_copy_fmt = DXGI_FORMAT_UNKNOWN;
     bool failed = false;
     bool logged_draw = false;
+
+    bool EnsureFlatCopyTex(UINT w, UINT h, DXGI_FORMAT fmt) noexcept {
+        if (!device || w == 0 || h == 0) return false;
+        if (flat_copy_tex && flat_copy_w == w && flat_copy_h == h && flat_copy_fmt == fmt) {
+            return true;
+        }
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        flat_copy_tex.Reset();
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&flat_copy_tex)))) {
+            return false;
+        }
+        flat_copy_w = w;
+        flat_copy_h = h;
+        flat_copy_fmt = fmt;
+        return true;
+    }
 
     bool EnsureInit(ID3D12CommandQueue* queue, DXGI_FORMAT bb_fmt) noexcept {
         if (failed) return false;
@@ -245,7 +281,9 @@ struct Ds2UiOverlayPass {
         return true;
     }
 
-    void Draw(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* ui) noexcept {
+    void Draw(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* ui,
+              bool duplicate_left_half) noexcept {
+        if (!ui && !duplicate_left_half) return;
         ComPtr<IDXGISwapChain3> sc3;
         if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
         const UINT bb_idx = sc3->GetCurrentBackBufferIndex();
@@ -253,7 +291,6 @@ struct Ds2UiOverlayPass {
         if (FAILED(sc3->GetBuffer(bb_idx, IID_PPV_ARGS(&bb))) || !bb) return;
 
         const D3D12_RESOURCE_DESC bb_desc = bb->GetDesc();
-        const D3D12_RESOURCE_DESC ui_desc = ui->GetDesc();
         if (bb_desc.Width < 128 || bb_desc.Height < 64) return;
         if (!EnsureInit(queue, bb_desc.Format)) return;
 
@@ -264,76 +301,153 @@ struct Ds2UiOverlayPass {
         if (FAILED(allocators[slot]->Reset())) return;
         if (FAILED(cmd_list->Reset(allocators[slot].Get(), pso.Get()))) return;
 
-        const DXGI_FORMAT srv_fmt = ResolveViewFormat(ui_desc.Format);
-        D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap->GetCPUDescriptorHandleForHeapStart();
-        srv_cpu.ptr += static_cast<SIZE_T>(slot) * srv_inc;
-        if (cached_srv_ui[slot] != ui || cached_srv_fmt[slot] != srv_fmt) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
-            srvd.Format = srv_fmt;
-            srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srvd.Texture2D.MipLevels = 1;
-            device->CreateShaderResourceView(ui, &srvd, srv_cpu);
-            cached_srv_ui[slot] = ui;
-            cached_srv_fmt[slot] = srv_fmt;
-        }
-
-        const UINT rtv_slot = bb_idx % static_cast<UINT>(kMaxBackBuffers);
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
-        rtv.ptr += static_cast<SIZE_T>(rtv_slot) * rtv_inc;
-        if (cached_rtv_bb[rtv_slot] != bb.Get()) {
-            D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
-            rtvd.Format = rtv_format;
-            rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            device->CreateRenderTargetView(bb.Get(), &rtvd, rtv);
-            cached_rtv_bb[rtv_slot] = bb.Get();
-        }
-
-        D3D12_RESOURCE_BARRIER barriers[2]{};
-        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[0].Transition.pResource = bb.Get();
-        barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-        barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-
-        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[1].Transition.pResource = ui;
-        barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        cmd_list->ResourceBarrier(2, barriers);
-
-        ID3D12DescriptorHeap* heaps[] = {srv_heap.Get()};
-        cmd_list->SetDescriptorHeaps(1, heaps);
-        cmd_list->SetGraphicsRootSignature(root_sig.Get());
-        D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap->GetGPUDescriptorHandleForHeapStart();
-        srv_gpu.ptr += static_cast<UINT64>(slot) * srv_inc;
-        cmd_list->SetGraphicsRootDescriptorTable(0, srv_gpu);
-        cmd_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
         const LONG half_w = static_cast<LONG>(bb_desc.Width / 2);
         const LONG full_w = static_cast<LONG>(bb_desc.Width);
         const LONG full_h = static_cast<LONG>(bb_desc.Height);
+        D3D12_RESOURCE_STATES bb_state = D3D12_RESOURCE_STATE_PRESENT;
 
-        const D3D12_VIEWPORT vp_l{0.0f, 0.0f, static_cast<float>(half_w),
-                                  static_cast<float>(full_h), 0.0f, 1.0f};
-        const D3D12_RECT sc_l{0, 0, half_w, full_h};
-        cmd_list->RSSetViewports(1, &vp_l);
-        cmd_list->RSSetScissorRects(1, &sc_l);
-        cmd_list->DrawInstanced(3, 1, 0, 0);
+        if (duplicate_left_half && half_w > 0 && full_w > half_w && full_h > 0 &&
+            EnsureFlatCopyTex(static_cast<UINT>(half_w), static_cast<UINT>(full_h),
+                              bb_desc.Format)) {
+            const UINT copy_w = static_cast<UINT>(std::min<LONG>(half_w, full_w - half_w));
+            const UINT copy_h = static_cast<UINT>(full_h);
 
-        const D3D12_VIEWPORT vp_r{static_cast<float>(half_w), 0.0f,
-                                  static_cast<float>(full_w - half_w),
-                                  static_cast<float>(full_h), 0.0f, 1.0f};
-        const D3D12_RECT sc_r{half_w, 0, full_w, full_h};
-        cmd_list->RSSetViewports(1, &vp_r);
-        cmd_list->RSSetScissorRects(1, &sc_r);
-        cmd_list->DrawInstanced(3, 1, 0, 0);
+            D3D12_RESOURCE_BARRIER b_to_src{};
+            b_to_src.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b_to_src.Transition.pResource = bb.Get();
+            b_to_src.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b_to_src.Transition.StateBefore = bb_state;
+            b_to_src.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            cmd_list->ResourceBarrier(1, &b_to_src);
 
-        std::swap(barriers[0].Transition.StateBefore, barriers[0].Transition.StateAfter);
-        std::swap(barriers[1].Transition.StateBefore, barriers[1].Transition.StateAfter);
-        cmd_list->ResourceBarrier(2, barriers);
+            D3D12_TEXTURE_COPY_LOCATION dst_tmp{}, src_bb{};
+            dst_tmp.pResource = flat_copy_tex.Get();
+            dst_tmp.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src_bb.pResource = bb.Get();
+            src_bb.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_BOX box_l{0U, 0U, 0U, copy_w, copy_h, 1U};
+            cmd_list->CopyTextureRegion(&dst_tmp, 0, 0, 0, &src_bb, &box_l);
+
+            D3D12_RESOURCE_BARRIER mid[2]{};
+            mid[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            mid[0].Transition.pResource = bb.Get();
+            mid[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            mid[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            mid[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            mid[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            mid[1].Transition.pResource = flat_copy_tex.Get();
+            mid[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            mid[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            mid[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            cmd_list->ResourceBarrier(2, mid);
+
+            D3D12_TEXTURE_COPY_LOCATION dst_bb{}, src_tmp{};
+            dst_bb.pResource = bb.Get();
+            dst_bb.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src_tmp.pResource = flat_copy_tex.Get();
+            src_tmp.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            cmd_list->CopyTextureRegion(&dst_bb, static_cast<UINT>(half_w), 0, 0, &src_tmp,
+                                        &box_l);
+
+            D3D12_RESOURCE_BARRIER tmp_back{};
+            tmp_back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            tmp_back.Transition.pResource = flat_copy_tex.Get();
+            tmp_back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            tmp_back.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            tmp_back.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmd_list->ResourceBarrier(1, &tmp_back);
+            bb_state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+
+        if (ui) {
+            const D3D12_RESOURCE_DESC ui_desc = ui->GetDesc();
+            const DXGI_FORMAT srv_fmt = ResolveViewFormat(ui_desc.Format);
+            D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap->GetCPUDescriptorHandleForHeapStart();
+            srv_cpu.ptr += static_cast<SIZE_T>(slot) * srv_inc;
+            if (cached_srv_ui[slot] != ui || cached_srv_fmt[slot] != srv_fmt) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+                srvd.Format = srv_fmt;
+                srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srvd.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(ui, &srvd, srv_cpu);
+                cached_srv_ui[slot] = ui;
+                cached_srv_fmt[slot] = srv_fmt;
+            }
+
+            const UINT rtv_slot = bb_idx % static_cast<UINT>(kMaxBackBuffers);
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            rtv.ptr += static_cast<SIZE_T>(rtv_slot) * rtv_inc;
+            if (cached_rtv_bb[rtv_slot] != bb.Get()) {
+                D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+                rtvd.Format = rtv_format;
+                rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                device->CreateRenderTargetView(bb.Get(), &rtvd, rtv);
+                cached_rtv_bb[rtv_slot] = bb.Get();
+            }
+
+            D3D12_RESOURCE_BARRIER barriers[2]{};
+            barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[0].Transition.pResource = bb.Get();
+            barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barriers[0].Transition.StateBefore = bb_state;
+            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+            barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[1].Transition.pResource = ui;
+            barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            cmd_list->ResourceBarrier(2, barriers);
+
+            ID3D12DescriptorHeap* heaps[] = {srv_heap.Get()};
+            cmd_list->SetDescriptorHeaps(1, heaps);
+            cmd_list->SetGraphicsRootSignature(root_sig.Get());
+            D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap->GetGPUDescriptorHandleForHeapStart();
+            srv_gpu.ptr += static_cast<UINT64>(slot) * srv_inc;
+            cmd_list->SetGraphicsRootDescriptorTable(0, srv_gpu);
+            cmd_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+            const D3D12_VIEWPORT vp_l{0.0f, 0.0f, static_cast<float>(half_w),
+                                      static_cast<float>(full_h), 0.0f, 1.0f};
+            const D3D12_RECT sc_l{0, 0, half_w, full_h};
+            cmd_list->RSSetViewports(1, &vp_l);
+            cmd_list->RSSetScissorRects(1, &sc_l);
+            cmd_list->DrawInstanced(3, 1, 0, 0);
+
+            const D3D12_VIEWPORT vp_r{static_cast<float>(half_w), 0.0f,
+                                      static_cast<float>(full_w - half_w),
+                                      static_cast<float>(full_h), 0.0f, 1.0f};
+            const D3D12_RECT sc_r{half_w, 0, full_w, full_h};
+            cmd_list->RSSetViewports(1, &vp_r);
+            cmd_list->RSSetScissorRects(1, &sc_r);
+            cmd_list->DrawInstanced(3, 1, 0, 0);
+
+            barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            cmd_list->ResourceBarrier(2, barriers);
+            bb_state = D3D12_RESOURCE_STATE_PRESENT;
+
+            if (!logged_draw) {
+                logged_draw = true;
+                Log("ui: SBS overlay active bb=%llux%u fmt=%u ui=%llux%u fmt=%u",
+                    static_cast<unsigned long long>(bb_desc.Width), bb_desc.Height,
+                    static_cast<unsigned>(bb_desc.Format),
+                    static_cast<unsigned long long>(ui_desc.Width), ui_desc.Height,
+                    static_cast<unsigned>(ui_desc.Format));
+            }
+        } else if (bb_state != D3D12_RESOURCE_STATE_PRESENT) {
+            D3D12_RESOURCE_BARRIER b_pres{};
+            b_pres.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b_pres.Transition.pResource = bb.Get();
+            b_pres.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b_pres.Transition.StateBefore = bb_state;
+            b_pres.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            cmd_list->ResourceBarrier(1, &b_pres);
+        }
 
         if (SUCCEEDED(cmd_list->Close())) {
             ID3D12CommandList* lists[] = {cmd_list.Get()};
@@ -343,14 +457,6 @@ struct Ds2UiOverlayPass {
                 fence_values[slot] = fv;
             }
             slot = (slot + 1) % kRingSize;
-            if (!logged_draw) {
-                logged_draw = true;
-                Log("ui: SBS overlay active bb=%llux%u fmt=%u ui=%llux%u fmt=%u",
-                    static_cast<unsigned long long>(bb_desc.Width), bb_desc.Height,
-                    static_cast<unsigned>(bb_desc.Format),
-                    static_cast<unsigned long long>(ui_desc.Width), ui_desc.Height,
-                    static_cast<unsigned>(ui_desc.Format));
-            }
         }
     }
 };
@@ -408,29 +514,48 @@ bool SwapVtableSlot(void* com_obj, std::size_t slot, FnPtr replacement, FnPtr* o
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_interval,
                                         UINT flags) {
+    live::Poll();
     PollStereoHotkeys();
 
     auto& rig = GlobalRig();
     const stereo::StereoParams& params = rig.Params();
     rig.AdvanceFrame();
 
+    DXGI_SWAP_CHAIN_DESC sc_desc{};
+    if (SUCCEEDED(swap_chain->GetDesc(&sc_desc))) {
+        const UINT w = sc_desc.BufferDesc.Width;
+        const UINT h = sc_desc.BufferDesc.Height;
+        bool is_sbs = w >= 3200U && h > 0U &&
+                      (static_cast<std::uint64_t>(w) * 9ULL >=
+                       static_cast<std::uint64_t>(h) * 28ULL);
+        if (is_sbs && sc_desc.OutputWindow) {
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(
+                    MonitorFromWindow(sc_desc.OutputWindow, MONITOR_DEFAULTTONEAREST), &mi)) {
+                const LONG mw = mi.rcMonitor.right - mi.rcMonitor.left;
+                const LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                if (mw > 0 && mh > 0) {
+                    is_sbs = (mw * 9L >= mh * 28L);
+                }
+            }
+        }
+        g_swapchain_full_sbs.store(is_sbs, std::memory_order_release);
+    }
+
     const std::uint64_t n = g_present_frames.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n == 1) {
-        DXGI_SWAP_CHAIN_DESC desc{};
-        if (SUCCEEDED(swap_chain->GetDesc(&desc))) {
-            const SbsEyeViewport left_vp = MakeEyeViewport(stereo::Eye::Left, params);
-            const SbsEyeViewport right_vp = MakeEyeViewport(stereo::Eye::Right, params);
-            Log("dxgi: first Present backbuffer=%ux%u fmt=%u mode=%s "
-                "L=[%.0f..%.0f) R=[%.0f..%.0f)",
-                desc.BufferDesc.Width,
-                desc.BufferDesc.Height,
-                static_cast<unsigned>(desc.BufferDesc.Format),
-                stereo::DebugViewModeName(rig.Mode()),
-                left_vp.viewport.TopLeftX,
-                left_vp.viewport.TopLeftX + left_vp.viewport.Width,
-                right_vp.viewport.TopLeftX,
-                right_vp.viewport.TopLeftX + right_vp.viewport.Width);
-        }
+        const SbsEyeViewport left_vp = MakeEyeViewport(stereo::Eye::Left, params);
+        const SbsEyeViewport right_vp = MakeEyeViewport(stereo::Eye::Right, params);
+        Log("dxgi: first Present backbuffer=%ux%u fmt=%u mode=%s "
+            "L=[%.0f..%.0f) R=[%.0f..%.0f)",
+            sc_desc.BufferDesc.Width,
+            sc_desc.BufferDesc.Height,
+            static_cast<unsigned>(sc_desc.BufferDesc.Format),
+            stereo::DebugViewModeName(rig.Mode()),
+            left_vp.viewport.TopLeftX,
+            left_vp.viewport.TopLeftX + left_vp.viewport.Width,
+            right_vp.viewport.TopLeftX,
+            right_vp.viewport.TopLeftX + right_vp.viewport.Width);
     }
 
     // Two real views (#446): the game itself draws both eyes side by side in its own frame, so
@@ -465,10 +590,12 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_in
         }
     }
 
-    if ((flags & DXGI_PRESENT_TEST) == 0 && TwoViewsActive()) {
+    const bool dual = TwoViewsActive();
+    const bool flat_sbs = !dual && FlatOnFullSbsActive();
+    if ((flags & DXGI_PRESENT_TEST) == 0 && (dual || flat_sbs)) {
         ID3D12Resource* const ui = g_ui_res.load(std::memory_order_acquire);
-        if (ui && g_cmd_queue) {
-            g_ui_pass.Draw(swap_chain, g_cmd_queue.Get(), ui);
+        if (g_cmd_queue && (ui || flat_sbs)) {
+            g_ui_pass.Draw(swap_chain, g_cmd_queue.Get(), ui, flat_sbs);
         }
     }
 
@@ -528,22 +655,27 @@ void SetUiOverlayResource(ID3D12Resource* res) noexcept {
     g_ui_res.store(res, std::memory_order_release);
 }
 
+bool SwapchainIsFullSbs() noexcept {
+    return g_swapchain_full_sbs.load(std::memory_order_acquire);
+}
+
 void PollStereoHotkeys() {
     const bool f8_down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
     if (f8_down && !g_prev_f8_down) {
-        const stereo::DebugViewMode next = GlobalRig().CycleF8DebugShift();
-        Log("hotkey: VK_F8 -> camera mode = %s (ipd_mm=%.2f, convergence_m=%.2f)",
-            stereo::DebugViewModeName(next),
-            GlobalRig().Params().ipd_mm,
-            GlobalRig().Params().convergence_m);
+        const stereo::DebugViewMode next = GlobalRig().ToggleF8StereoSbs();
+        live::OnHotkeyStereoToggle(next == stereo::DebugViewMode::StereoSbs);
+        Log("hotkey: VK_F8 -> camera mode = %s (submission=dual)",
+            stereo::DebugViewModeName(next));
     }
     g_prev_f8_down = f8_down;
 
     const bool f9_down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     if (f9_down && !g_prev_f9_down) {
-        const stereo::DebugViewMode next = GlobalRig().ToggleF9StereoSbs();
-        Log("hotkey: VK_F9 -> camera mode = %s (submission=dual)",
-            stereo::DebugViewModeName(next));
+        const stereo::DebugViewMode next = GlobalRig().CycleF9DebugShift();
+        Log("hotkey: VK_F9 -> camera mode = %s (ipd_mm=%.2f, convergence_m=%.2f)",
+            stereo::DebugViewModeName(next),
+            GlobalRig().Params().ipd_mm,
+            GlobalRig().Params().convergence_m);
     }
     g_prev_f9_down = f9_down;
 }

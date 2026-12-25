@@ -133,6 +133,7 @@ Entries match `cli::COMMANDS` in `crates/engine/src/cli.rs` (consolidated in A5 
 | `switch set` | Switch | `cli.rs` | `SwitchState` | WritesFiles | Writes per-game 3D switch (`<appid> on\|off`) in `~/.config/flat3d/settings` |
 | `control get` | Control | `cli.rs` | `LiveControlState` | ReadOnly | Reads a game's live 3D control record (`<game>` is an appid or a store key) |
 | `control set` | Control | `cli.rs` | `LiveControlState` | WritesFiles | Sets a game's depth / `stereo_3d` / `sbs` in `<data>/live/<key>.txt` and bumps the change counter |
+| `glasses mode` | Glasses | `cli.rs` | `StatusReport` | WritesFiles | Switches connected Xreal glasses between `2d` (`1920x1080`) and `3d` (`3840x1080`) over USB (`169.254.2.1:52999`) |
 | `run` | System | `cli/system.rs` | — | WritesFiles, RunsCommands | `run <appid> -- <command...>`: same execution pipeline as `flat3d-run` |
 | `rows` | View | `cli/view.rs` | `GameRow (array)` | ReadOnly | Sorted, filtered game rows with status colours, switch state, and `flat_reason` |
 | `launch` | View | `cli/view.rs` | `LaunchText` | WritesFiles | `launch add\|remove [--appid <appid>] --options <string>`; records original options on `add` |
@@ -144,7 +145,7 @@ Entries match `cli::COMMANDS` in `crates/engine/src/cli.rs` (consolidated in A5 
 
 Binaries that do not go through `cli::parse_any`:
 - `flat3d-run %command%` (`crates/engine/src/bin/flat3d-run.rs`): Steam launch-option wrapper; reads `SteamAppId`, runs `wrapper::run_with`, and `exec`s the game process directly.
-- `flat3d-app` (`crates/app/src/main.rs`): Desktop Mode `iced` GUI executable bundled inside `Flat_to_3D-x86_64.AppImage`.
+- `flat3d-app` (`crates/app/src/main.rs`): Desktop Mode `iced` GUI executable (`Dimensions`) bundled inside `Dimensions-x86_64.AppImage`.
 - `flat3d-uevr-inject.exe` (`crates/uevr-inject/src/main.rs`): Windows x64 helper run inside Proton for UEVR injection (`crates/uevr-inject/src/args.rs`).
 
 ## API shape (`crates/engine/src/api.rs`)
@@ -252,11 +253,11 @@ Inside the Linux build container (`$FLAT3D_BUILD_BOX`):
 
 Both faces and the engine build from the same tagged commit so data schemas and binaries never drift:
 
-1. **Desktop Mode AppImage (`dist/Flat_to_3D-x86_64.AppImage`):**
+1. **Desktop Mode AppImage (`dist/Dimensions-x86_64.AppImage`):**
    ```bash
    packaging/build-appimage.sh
    ```
-   Builds `flat3d-app`, `flat3d-inject`, and `flat3d-run` (`--release --locked`), stages `AppDir/usr/bin/{flat3d-app,flat3d-inject,flat3d-run}` and `AppDir/usr/{recipes,displays,systems}`, verifies zero stray `.so` libraries are bundled, and packs `dist/Flat_to_3D-x86_64.AppImage` with pinned `appimagetool` and `type2-runtime`. Launch in SteamOS Desktop Mode and run Setup -> **Install** (or `flat3d-inject install`) to populate `~/.local/bin/flat3d-run` and `~/.local/share/flat3d/`.
+   Builds `flat3d-app`, `flat3d-inject`, and `flat3d-run` (`--release --locked`), stages `AppDir/usr/bin/{flat3d-app,flat3d-inject,flat3d-run}` and `AppDir/usr/{recipes,displays,systems}`, verifies zero stray `.so` libraries are bundled, and packs `dist/Dimensions-x86_64.AppImage` with pinned `appimagetool` and `type2-runtime`. Launch in SteamOS Desktop Mode and run Setup -> **Install** (or `flat3d-inject install`) to populate `~/.local/bin/flat3d-run` and `~/.local/share/flat3d/`.
 2. **Game Mode Decky Plugin (`dist/flat-to-3d.zip`):**
    ```bash
    packaging/build-decky.sh

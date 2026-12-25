@@ -307,7 +307,7 @@ pub fn prepare_with_route(
         let id = *appid.as_ref().map_err(Clone::clone)?;
         let settings = settings.map_err(|e| tag_error("settings: ", e))?;
         let recipe = recipe.map_err(|e| tag_error("recipe: ", e))?;
-        let plan = plan(glasses, settings.game_on(id), recipe);
+        let plan = launch_decision::decide_for_settings(glasses, settings, id, recipe);
         let (Plan::ThreeD { .. }, Some(recipe)) = (&plan, recipe) else {
             return Ok((plan, RouteEnv::default()));
         };
@@ -464,4 +464,76 @@ pub fn run_with_glasses<T>(
 /// Pure policy gate deciding whether a launch engages its recipe's 3D route or runs flat.
 pub fn plan(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -> Plan {
     launch_decision::decide(glasses, switch_on, recipe)
+}
+
+/// Read-only check returning `true` when `env` + `paths` would engage a 3D stereo route once
+/// connected Xreal glasses are switched to Full-SBS 3D (`GlassesState::ThreeD`).
+///
+/// Used by `flat3d-run` in Desktop Mode before auto-switching connected Normal-2D glasses to
+/// Full-SBS 3D (`#553`, ruling 80), ensuring flat/disabled/uninstalled launches never touch the
+/// user's display mode.
+pub fn would_engage_3d_if_switched(env: &BTreeMap<String, String>, paths: &EnginePaths) -> bool {
+    let Ok(id) = appid(env) else {
+        return false;
+    };
+    let home = env.get("HOME").map(String::as_str).unwrap_or_default();
+    if home.is_empty() {
+        return false;
+    }
+    let Ok(settings) = crate::switches::read_settings(&paths.settings()) else {
+        return false;
+    };
+    let target_key = StoreKey::Steam(id);
+    let Ok(Some((_, recipe_text))) = recipes::find_recipe(&paths.recipe_dirs, &target_key) else {
+        return false;
+    };
+    let Ok(recipe) = recipes::parse_recipe(id, &recipe_text) else {
+        return false;
+    };
+    if recipes::check_recipe(&recipe).is_err() {
+        return false;
+    }
+    if !matches!(
+        launch_decision::decide_for_settings(GlassesState::ThreeD, &settings, id, Some(&recipe)),
+        Plan::ThreeD { .. }
+    ) {
+        return false;
+    }
+    STEAM_STORE
+        .installed_games(paths)
+        .map(|games| games.iter().any(|g| g.key == target_key))
+        .unwrap_or(false)
+}
+
+/// Removes the ephemeral run record `<state_dir>/runs/run-<pid>.txt` when a waited session exits.
+pub fn remove_run_record(paths: &EnginePaths, pid: u32) {
+    let _ = std::fs::remove_file(record_path(paths, pid));
+}
+
+/// Returns `true` if another live `flat3d-run` session (excluding `exclude_pid`) is currently
+/// active in [`RunMode::ThreeD`].
+pub fn other_live_3d_run_exists(
+    paths: &EnginePaths,
+    exclude_pid: u32,
+    alive: &dyn Fn(u32) -> bool,
+) -> bool {
+    let rdir = state::runs_dir(&paths.state_dir.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(rdir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("run-") || !name.ends_with(".txt") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(entry.path()) {
+            if let Some(rec) = crate::runs::parse_run_record(&text) {
+                if rec.pid != exclude_pid && rec.mode == RunMode::ThreeD && alive(rec.pid) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

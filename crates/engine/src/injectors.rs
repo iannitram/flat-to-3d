@@ -352,7 +352,23 @@ pub fn inject(
     let recipe = recipes::parse_recipe_keyed(key.clone(), &text)
         .map_err(|e| ApiError::new("bad-recipe", &e.to_string()))?;
     recipes::check_recipe(&recipe).map_err(|e| ApiError::new("bad-recipe", &e.to_string()))?;
-    check_injectable(&recipe).map_err(|e| ApiError::new("refused", &e))?;
+    let sw = crate::switches::read_settings(&p.settings()).unwrap_or_default();
+    let opt_in = sw.explicit_opt_in(appid);
+    match crate::launch_decision::decide_with_opt_in(
+        ROUTES,
+        api::GlassesState::ThreeD,
+        true,
+        opt_in,
+        Some(&recipe),
+    ) {
+        crate::launch_decision::LaunchDecision::ThreeD { .. } => {}
+        crate::launch_decision::LaunchDecision::Flat { reason } => {
+            return Err(ApiError::new(
+                "refused",
+                &reason.inject_refusal(&recipe.name),
+            ));
+        }
+    }
     let settings = recipes::route_settings(&text);
     recipes::check_route_settings(recipe.route_id.as_deref(), &settings)
         .map_err(|e| ApiError::new("bad-recipe", &e))?;
@@ -373,6 +389,244 @@ pub fn inject(
         } else {
             format!("{}: set up for {}", recipe.name, route)
         },
+    })
+}
+
+/// Cleans up a prior unjournaled or empty-journaled Flat-to-3D proxy stage in `target_dir` so
+/// re-staging never returns an empty `Journal` and never backs up our own stereo proxy DLL as
+/// `.flat3d-backup` (`#553`).
+pub fn clean_prior_flat3d_stage(
+    marker: &Path,
+    proxy_dest: &Path,
+    config_dest: &Path,
+    backup_suffix: &str,
+) -> Result<bool, String> {
+    let proxy_bak =
+        std::path::PathBuf::from(format!("{}{backup_suffix}", proxy_dest.to_string_lossy()));
+    let config_bak =
+        std::path::PathBuf::from(format!("{}{backup_suffix}", config_dest.to_string_lossy()));
+
+    if marker.exists() {
+        for (dest, bak) in [(proxy_dest, &proxy_bak), (config_dest, &config_bak)] {
+            if bak.exists() {
+                std::fs::rename(bak, dest).map_err(|e| {
+                    format!(
+                        "io: cannot restore {} to {}: {e}",
+                        bak.display(),
+                        dest.display()
+                    )
+                })?;
+            } else if dest.exists() {
+                std::fs::remove_file(dest)
+                    .map_err(|e| format!("io: cannot remove {}: {e}", dest.display()))?;
+            }
+        }
+        let _ = std::fs::remove_file(marker);
+        return Ok(true);
+    }
+
+    // Preserve the "refused: orphaned backup without marker" safety invariant when `.flat3d-backup`
+    // files exist without our marker file.
+    if proxy_bak.exists() || config_bak.exists() {
+        return Ok(false);
+    }
+
+    // Detect an unjournaled, markerless PE proxy DLL built by this project (`>= 4 KiB` PE carrying
+    // embedded `flat3d-` / `sm2vr-sbs` / `FLAT3D_LIVE_CONTROL` signatures) so we never back it up as
+    // the user's "original flat DLL".
+    if is_our_compiled_proxy_dll(proxy_dest) {
+        std::fs::remove_file(proxy_dest)
+            .map_err(|e| format!("io: cannot remove orphaned {}: {e}", proxy_dest.display()))?;
+        if is_our_generated_ini(config_dest) {
+            let _ = std::fs::remove_file(config_dest);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn is_our_compiled_proxy_dll(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 4096 || meta.len() > 32 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if !bytes.starts_with(b"MZ") {
+        return false;
+    }
+    for sig in [
+        &b"flat3d-"[..],
+        &b"sm2vr-sbs"[..],
+        &b"FLAT3D_LIVE_CONTROL"[..],
+        &b"ds2sbs"[..],
+        &b"glaciersbs"[..],
+        &b"ac7sbs"[..],
+    ] {
+        if bytes.windows(sig.len()).any(|w| w == sig) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_our_generated_ini(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    text.contains("flat3d")
+        || text.contains("[sm2vr_sbs]")
+        || text.contains("[decima]")
+        || text.contains("[glacier]")
+        || text.contains("[mafia]")
+        || text.contains("[alters]")
+        || text.contains("[ac7]")
+}
+
+/// Reverses journaled route files AND sweeps any unjournaled/orphaned proxy files for `game` when
+/// switched off before launch (`#553`).
+pub fn unstage_route_or_orphans(
+    paths: &EnginePaths,
+    game: &InstalledGame,
+    recipe: &Recipe,
+    settings: &RouteSettings,
+) {
+    let _ = undo::undo_route_changes(&paths.data, &game.key);
+    let dir = &game.install_dir;
+    match recipe.route_id.as_deref() {
+        Some("decima") => {
+            let _ = clean_prior_flat3d_stage(
+                &dir.join(decima::MARKER_FILENAME),
+                &dir.join(decima::PROXY_FILENAME),
+                &dir.join(decima::CONFIG_FILENAME),
+                decima::BACKUP_SUFFIX,
+            );
+        }
+        Some("sm2vr-sbs") => {
+            let _ = clean_prior_flat3d_stage(
+                &dir.join(sm2vr::MARKER_FILENAME),
+                &dir.join("version.dll"),
+                &dir.join(sm2vr::CONFIG_FILENAME),
+                sm2vr::BACKUP_SUFFIX,
+            );
+        }
+        Some("glacier") => {
+            let sub = settings
+                .get("glacier-exe-dir")
+                .map(String::as_str)
+                .unwrap_or(glacier::DEFAULT_EXE_DIR);
+            let t = dir.join(sub);
+            let _ = clean_prior_flat3d_stage(
+                &t.join(glacier::MARKER_FILENAME),
+                &t.join(glacier::PLUGIN_FILENAME),
+                &t.join(glacier::CONFIG_FILENAME),
+                glacier::BACKUP_SUFFIX,
+            );
+        }
+        Some("mafia") => {
+            let sub = settings
+                .get("mafia-exe-dir")
+                .map(String::as_str)
+                .unwrap_or(mafia::DEFAULT_EXE_DIR);
+            let t = dir.join(sub);
+            let _ = clean_prior_flat3d_stage(
+                &t.join(mafia::MARKER_FILENAME),
+                &t.join(mafia::PLUGIN_FILENAME),
+                &t.join(mafia::CONFIG_FILENAME),
+                mafia::BACKUP_SUFFIX,
+            );
+        }
+        Some("alters") => {
+            let sub = settings
+                .get("alters-exe-dir")
+                .map(String::as_str)
+                .unwrap_or(alters::DEFAULT_EXE_DIR);
+            let t = dir.join(sub);
+            let _ = clean_prior_flat3d_stage(
+                &t.join(alters::MARKER_FILENAME),
+                &t.join(alters::PLUGIN_FILENAME),
+                &t.join(alters::CONFIG_FILENAME),
+                alters::BACKUP_SUFFIX,
+            );
+        }
+        Some("ac7-sbs") => {
+            let _ = clean_prior_flat3d_stage(
+                &dir.join(ac7::MARKER_FILENAME),
+                &dir.join(ac7::PROXY_FILENAME),
+                &dir.join(ac7::CONFIG_FILENAME),
+                ac7::BACKUP_SUFFIX,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Unified per-game `3D` switch handler shared across Desktop Mode (`crates/app`) and the CLI /
+/// Decky QAM (`flat3d-inject switch set <appid> on|off`, `#553`, ruling 80):
+/// 1. Persists status-aware `game-off` / `game-on` in `~/.config/flat3d/settings`.
+/// 2. Updates `stereo-3d` in `<data>/live/steam-<appid>.txt` so a running stereo session responds
+///    within `<= 1 s`.
+/// 3. When the game is **not** currently running and is installed on disk:
+///    - On `true`: optionally attaches `flat3d-run %command%` in Steam (`sync_steam`) and stages
+///      route files best-effort.
+///    - On `false`: unstages route files and orphaned proxy DLLs immediately so flat 2D launches
+///      are guaranteed.
+pub fn set_game_switch(
+    paths: &EnginePaths,
+    runner: &mut dyn CommandRunner,
+    appid: u32,
+    on: bool,
+    sync_steam: bool,
+) -> Result<api::SwitchState, ApiError> {
+    let key = StoreKey::Steam(appid);
+    let recipe_pair = recipes::find_recipe(&paths.recipe_dirs, &key)
+        .ok()
+        .flatten()
+        .and_then(|(_, text)| {
+            let rec = recipes::parse_recipe_keyed(key.clone(), &text).ok()?;
+            recipes::check_recipe(&rec).ok()?;
+            let rs = recipes::route_settings(&text);
+            Some((rec, rs))
+        });
+    let status = recipe_pair.as_ref().map(|(r, _)| r.status.as_str());
+
+    let settings_path = paths.settings();
+    let mut sw =
+        crate::switches::read_settings(&settings_path).map_err(|e| ApiError::new("io", &e))?;
+    sw.set_game_for_status(appid, on, status);
+    crate::switches::write_settings(&settings_path, &sw)
+        .map_err(|e| ApiError::new("io", &e.to_string()))?;
+
+    if let Some((recipe, route_settings)) = &recipe_pair {
+        let _ = crate::live_control::set(paths, &key, None, Some(on), Some(true));
+        let is_running = if sync_steam {
+            crate::steam::cef::running_steam_appids(paths).contains(&appid)
+        } else {
+            crate::face::desktop::active_game_running(paths)
+        };
+        if !is_running {
+            if let Ok(games) = STEAM_STORE.installed_games(paths) {
+                if let Some(installed) = games.into_iter().find(|g| g.key == key) {
+                    if on {
+                        if sync_steam {
+                            let _ =
+                                crate::steam::cef::sync_steam_launch_options(paths, appid, true);
+                        }
+                        let _ = ensure_applied(&installed, recipe, route_settings, paths, runner);
+                    } else {
+                        unstage_route_or_orphans(paths, &installed, recipe, route_settings);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(api::SwitchState {
+        appid,
+        on: sw.game_on_for_status(appid, status),
     })
 }
 

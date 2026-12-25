@@ -673,9 +673,21 @@ void place_eyes() noexcept {
     auto submit    = reinterpret_cast<ViewSubmitFn>(g_addrs.view_descriptor_submit);
 
     void* views[2] = {left_view, right_view};
-    bool eye_ok[2] = {false, false};
+    const bool mono_only = SbsCompositor::instance().showing_2d();
+    const bool user_2d = live::force_2d();
+    // On a 2D monitor (or auto-2D map/intro), rest both off-screen eyes so the game renders only 1 view.
+    // On a 3840x1080 Full-SBS monitor when the user toggles 2D (F8 / UI), keep eye[0] rendering a
+    // single center view (ipd = 0) and rest eye[1] so 2D runs at full 1-view speed without primary SRV churn.
+    write_byte_safe(reinterpret_cast<uintptr_t>(left_view) + kViewRendersOff, mono_only ? 0 : 1);
+    write_byte_safe(reinterpret_cast<uintptr_t>(right_view) + kViewRendersOff, (mono_only || user_2d) ? 0 : 1);
+    if (mono_only) {
+        return;
+    }
 
-    for (unsigned idx = 0; idx < 2; ++idx) {
+    const unsigned view_count = user_2d ? 1u : 2u;
+    bool eye_ok[2] = {false, user_2d};
+
+    for (unsigned idx = 0; idx < view_count; ++idx) {
         Descriptor eye_desc = main_desc;
         const EyeFrustum& ef = stereo.eyes[idx];
         const float jitter_x = g_cfg.halton_taa ? jx_tan : 0.0f;

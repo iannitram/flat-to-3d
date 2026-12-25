@@ -23,14 +23,14 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn mafia_recipe_loads_as_works_now_with_mafia_route() {
+fn mafia_recipe_loads_as_build_with_mafia_route() {
     let repo_recipes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
     let loaded = load_recipes_keyed(&repo_recipes).unwrap();
     let rec = loaded
         .get(&StoreKey::Steam(1941540))
         .expect("Mafia: The Old Country recipe must exist");
     assert_eq!(rec.name, "Mafia: The Old Country");
-    assert_eq!(rec.status, "works-now");
+    assert_eq!(rec.status, "build");
     assert_eq!(rec.route_id.as_deref(), Some("mafia"));
     assert_eq!(rec.engine, "unreal");
     assert_eq!(rec.api, "dx12");

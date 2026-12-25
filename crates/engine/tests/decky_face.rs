@@ -48,6 +48,16 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
             vec!["control", "set", "--depth", "--stereo-3d", "--sbs"],
         ),
         (
+            "setGlassesMode",
+            vec!["glasses", "mode", "2d"],
+            vec!["glasses", "mode"],
+        ),
+        (
+            "setGlassesMode",
+            vec!["glasses", "mode", "3d"],
+            vec!["glasses", "mode"],
+        ),
+        (
             "launch",
             vec![
                 "launch",
@@ -58,6 +68,16 @@ fn sample_argv() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
                 "%command% -dx11",
             ],
             vec!["launch", "--appid", "--options"],
+        ),
+        (
+            "setGlassesMode",
+            vec!["glasses", "mode", "2d"],
+            vec!["glasses", "mode"],
+        ),
+        (
+            "setGlassesMode",
+            vec!["glasses", "mode", "3d"],
+            vec!["glasses", "mode"],
         ),
         (
             "launch",
@@ -123,6 +143,7 @@ fn every_decky_wrapper_is_listed_and_dispatches_with_main_json() {
             AnyCommand::View(_)
                 | AnyCommand::Switch(_)
                 | AnyCommand::Control(_)
+                | AnyCommand::Glasses(_)
                 | AnyCommand::System(_)
                 | AnyCommand::Engine(_)
                 | AnyCommand::Doctor(_)

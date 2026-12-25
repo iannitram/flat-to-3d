@@ -187,7 +187,7 @@ fn decision_table_covers_all_flat_and_3d_cases() {
                 },
             },
             expected_code: Some("not-works-now"),
-            expected_ui: Some("Status is Needs a build"),
+            expected_ui: Some("Status is In-progress"),
         },
         // 5c. Recipe not works-now (likely)
         Case {
@@ -351,6 +351,7 @@ fn wrapper_rows_inject_and_collection_all_agree_on_unified_decision() {
     ];
     let settings = Settings {
         off: BTreeSet::from([101]),
+        ..Default::default()
     };
 
     // 1. Collection holds ONLY appid 100 (works-now, safe, valid route, AND switch on).
@@ -368,7 +369,7 @@ fn wrapper_rows_inject_and_collection_all_agree_on_unified_decision() {
     );
     assert_eq!(
         by_id[&103].flat_reason.as_deref(),
-        Some("Status is Needs a build")
+        Some("Status is In-progress")
     );
     assert_eq!(by_id[&104].flat_reason.as_deref(), Some("No stereo route"));
     assert_eq!(by_id[&105].flat_reason.as_deref(), Some("No recipe yet"));
@@ -386,7 +387,7 @@ fn wrapper_rows_inject_and_collection_all_agree_on_unified_decision() {
     );
     assert_eq!(
         by_id_normal[&103].flat_reason.as_deref(),
-        Some("Status is Needs a build")
+        Some("Status is In-progress")
     );
     assert_eq!(
         by_id_normal[&105].flat_reason.as_deref(),

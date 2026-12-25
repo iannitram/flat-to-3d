@@ -7,19 +7,21 @@
 use flat3d_inject::face::desktop;
 use flat3d_inject::presets::{builtin_presets, PresetStore, StereoPreset};
 use flat3d_inject::rows::GameRow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// View-model state owned by the **Games** tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GamesState {
     /// Current sorted, filtered game rows received from the engine.
     pub rows: Vec<GameRow>,
-    /// Active status filter key ([`desktop::ALL_GAMES_FILTER`] by default).
+    /// Active status filter key ([`desktop::WORKS_NOW_FILTER`] by default, `#553`).
     pub filter: String,
     /// Per-game stereo preset store loaded from `~/.config/flat3d/presets.json`.
     pub presets: PresetStore,
     /// Draft preset name inputs keyed by Steam appid.
     pub preset_drafts: BTreeMap<u32, String>,
+    /// Cards whose `Advanced` disclosure row (Presets, X-Ray, Undo) is expanded.
+    pub expanded_advanced: BTreeSet<u32>,
     /// Latest load, switch-save, preset, or undo error banner.
     pub error: Option<String>,
     /// Human-readable summary from the most recent completed `Undo` or preset action.
@@ -30,9 +32,10 @@ impl Default for GamesState {
     fn default() -> Self {
         Self {
             rows: vec![],
-            filter: desktop::ALL_GAMES_FILTER.into(),
+            filter: desktop::WORKS_NOW_FILTER.into(),
             presets: PresetStore::default(),
             preset_drafts: BTreeMap::new(),
+            expanded_advanced: BTreeSet::new(),
             error: None,
             note: None,
         }
@@ -113,6 +116,10 @@ pub enum Msg {
     ResetPresets(u32),
     /// User clicked Stereo X-Ray for `appid` to analyze its latest Steam screenshot.
     AnalyzeGame(u32),
+    /// User toggled the `Advanced` disclosure section on `appid`'s card (`#553`).
+    ToggleAdvanced(u32),
+    /// User clicked `Play` on `appid`'s card (`#553`).
+    PlayPressed(u32),
 }
 
 /// Engine work requested by [`update`] in response to a [`Msg`].
@@ -147,6 +154,8 @@ pub enum Action {
     SavePresets(PresetStore),
     /// Open the Stereo X-Ray panel and analyze the latest Steam screenshot for `appid`.
     AnalyzeGame(u32),
+    /// Launch `appid` via Steam (`steam://rungameid/<appid>`).
+    PlayGame(u32),
 }
 
 /// Converts a normalized `0.0..=1.0` preset depth ratio into a row's `[depth_min, depth_max]` range.
@@ -199,6 +208,7 @@ pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
         Msg::Switch { appid, on } => {
             if let Some(row) = state.rows.iter_mut().find(|row| row.appid == appid) {
                 row.switch_on = on;
+                row.stereo_3d = on;
             }
             Some(Action::SetSwitch { appid, on })
         }
@@ -296,5 +306,12 @@ pub fn update(state: &mut GamesState, msg: Msg) -> Option<Action> {
             Some(Action::SavePresets(state.presets.clone()))
         }
         Msg::AnalyzeGame(appid) => Some(Action::AnalyzeGame(appid)),
+        Msg::ToggleAdvanced(appid) => {
+            if !state.expanded_advanced.remove(&appid) {
+                state.expanded_advanced.insert(appid);
+            }
+            None
+        }
+        Msg::PlayPressed(appid) => Some(Action::PlayGame(appid)),
     }
 }

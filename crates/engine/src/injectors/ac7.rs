@@ -88,7 +88,7 @@ pub const CONFIG_FILENAME: &str = "flat3d-ac7.ini";
 pub const MARKER_FILENAME: &str = ".flat3d-ac7";
 
 /// Sibling backup suffix appended when preserving pre-existing game files.
-const BACKUP_SUFFIX: &str = ".flat3d-backup";
+pub const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Validated stereo tuning parameters resolved from an ACE COMBAT 7 recipe's [`RouteSettings`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,12 +233,9 @@ pub fn apply_files(
     }
 
     let marker = game_dir.join(MARKER_FILENAME);
-    if marker.exists() {
-        return Ok(Journal::new(key));
-    }
-
     let proxy_dest = game_dir.join(PROXY_FILENAME);
     let config_dest = game_dir.join(CONFIG_FILENAME);
+    let _ = super::clean_prior_flat3d_stage(&marker, &proxy_dest, &config_dest, BACKUP_SUFFIX)?;
     for target in [&proxy_dest, &config_dest] {
         let backup = backup_path(target);
         if backup.exists() {

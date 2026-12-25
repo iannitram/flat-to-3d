@@ -78,6 +78,8 @@ const std::int32_t* g_main_view_index = nullptr;    // #530: global main-view in
 std::atomic<bool> g_hook_live{false};      // the jump is in place and the call targets resolved
 std::atomic<bool> g_config_ready{false};   // the ini has been read
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_flat_sbs_active{false};
+bool g_boot_warmup_done = false;          // render thread only
 std::uint64_t g_single_view_frames = 0;  // render thread only
 std::atomic<std::uint32_t> g_volfog_hits{0};
 std::atomic<std::uint32_t> g_vclouds_hits{0};
@@ -111,6 +113,7 @@ SavedRenderState g_saved_render{};  // render thread only
 // The set passed instead of the game's. The consumer copies what it needs during the call.
 alignas(16) std::uint8_t g_records[2][two_views::kRecordSize]{};
 two_views::ViewSet g_two_set{};
+two_views::ViewSet g_flat_sbs_set{};
 
 // ---- Install record (written in DllMain, read when logging later) ----
 enum class SiteState : std::uint8_t { NotScanned, Found, NotUnique, BytesDiffer, BadEntry };
@@ -274,6 +277,38 @@ bool BuildTwoViews(const two_views::ViewSet* game, double half_ipd_m, double con
     }
 }
 
+// Single center 16:9 view [0..1920, 0..1080] for 2D mode on a 3840x1080 Full-SBS display (#553):
+// skips View 1 completely (1-view GPU cost) while Present duplicates [0..1920) into [1920..3840).
+bool BuildFlatCenterHalfView(const two_views::ViewSet* game, double convergence_m) {
+    __try {
+        if (game->count != 1 || game->records == nullptr) {
+            return false;
+        }
+        std::memcpy(g_records[0], game->records, two_views::kRecordSize);
+        two_views::ViewRect full{};
+        std::memcpy(&full, g_records[0] + two_views::kRecordRect, sizeof(full));
+        two_views::ViewRect left{};
+        two_views::ViewRect right{};
+        if (!two_views::SplitSideBySide(full, left, right)) {
+            return false;
+        }
+        std::memcpy(g_records[0] + two_views::kRecordRect, &left, sizeof(left));
+        std::memcpy(g_records[0] + two_views::kRecordPrevRect, &left, sizeof(left));
+        std::memset(g_records[0] + two_views::kRecordSizeOverride, 0, 8);
+        if (!RebuildEyeCamera(g_records[0], 0.0, convergence_m)) {
+            return false;
+        }
+        g_flat_sbs_set.count = 1;
+        g_flat_sbs_set.size = 1;
+        g_flat_sbs_set.records = &g_records[0][0];
+        g_flat_sbs_set.flags =
+            *reinterpret_cast<const std::int32_t*>(g_records[0] + two_views::kRecordFlags);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // AA off for two views: both eyes would share one temporal history. Data writes on the
 // RenderSystem the consumer receives, each frame before the original runs.
 void ForceAntiAliasingOff(std::uint8_t* rs) noexcept {
@@ -364,27 +399,40 @@ std::uint64_t HookSourceSet(void* rs, void* set, void* a3, void* a4, void* a5, v
     }
     auto& rig = GlobalRig();
     const stereo::StereoParams& params = rig.Params();
+    const double convergence_m = static_cast<double>(params.convergence_m);
     if (!params.two_views || rig.Mode() != stereo::DebugViewMode::StereoSbs || set == nullptr ||
         rs == nullptr) {
-        // stereo_mode=flat, or F9 flat: the game's single view, the user's AA settings back, and
-        // the warm-up starts over before two views return.
         if (g_active.exchange(false, std::memory_order_relaxed)) {
-            Log("two-views: off (flat); the game's single view is used");
+            Log("two-views: off (flat)");
         }
+        g_dual_frames = 0;
+        if (rig.Mode() == stereo::DebugViewMode::FlatCenter && SwapchainIsFullSbs() &&
+            set != nullptr && rs != nullptr) {
+            ForceAntiAliasingOff(static_cast<std::uint8_t*>(rs));
+            if (BuildFlatCenterHalfView(static_cast<const two_views::ViewSet*>(set),
+                                        convergence_m)) {
+                if (!g_flat_sbs_active.exchange(true, std::memory_order_relaxed)) {
+                    Log("two-views: flat 2D on Full-SBS display; rendering 1 center 16:9 view");
+                }
+                return g_orig_source_set(rs, &g_flat_sbs_set, a3, a4, a5, a6, a7, a8);
+            }
+        }
+        g_flat_sbs_active.store(false, std::memory_order_relaxed);
         if (rs != nullptr) RestoreAntiAliasing(static_cast<std::uint8_t*>(rs));
         g_single_view_frames = 0;
-        g_dual_frames = 0;
         return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
     }
+    g_flat_sbs_active.store(false, std::memory_order_relaxed);
     // Force fixed DRS / AA off even during warmup frames so DRS ramp steps (e.g. 968x544, 1056x592)
     // never leave stale sub-rect borders in persistent buffers before two views turn on.
     ForceAntiAliasingOff(static_cast<std::uint8_t*>(rs));
-    if (g_single_view_frames < two_views::kWarmupFrames) {
+    const std::uint64_t required_warmup = g_boot_warmup_done ? 2ULL : two_views::kWarmupFrames;
+    if (g_single_view_frames < required_warmup) {
         ++g_single_view_frames;
         return g_orig_source_set(rs, set, a3, a4, a5, a6, a7, a8);
     }
+    g_boot_warmup_done = true;
     const double half_ipd_m = 0.5 * static_cast<double>(params.ipd_metres());
-    const double convergence_m = static_cast<double>(params.convergence_m);
     if (BuildTwoViews(static_cast<const two_views::ViewSet*>(set), half_ipd_m, convergence_m)) {
         ForceAntiAliasingOff(static_cast<std::uint8_t*>(rs));
         ++g_dual_frames;
@@ -445,7 +493,9 @@ bool ExtractUiOverlayInfo(std::uint64_t rs, std::uint64_t ui, ID3D12Resource** o
 
 void HookUiComposite(std::uint64_t rs, std::uint64_t ctx, std::uint64_t scene, std::uint64_t ui,
                      std::uint64_t mode, std::uint64_t scaled, std::uint64_t aa, std::uint64_t flag) {
-    if (g_hook_live.load(std::memory_order_acquire) && g_active.load(std::memory_order_relaxed) &&
+    if (g_hook_live.load(std::memory_order_acquire) &&
+        (g_active.load(std::memory_order_relaxed) ||
+         g_flat_sbs_active.load(std::memory_order_relaxed)) &&
         rs != 0 && ui != 0) {
         ID3D12Resource* ui_res = nullptr;
         std::uint64_t dummy_ui = 0;
@@ -831,6 +881,10 @@ const char* KindName(SiteKind kind) {
 
 bool TwoViewsActive() noexcept {
     return g_active.load(std::memory_order_relaxed);
+}
+
+bool FlatOnFullSbsActive() noexcept {
+    return g_flat_sbs_active.load(std::memory_order_relaxed);
 }
 
 bool PrepareTwoViewRoute(const pattern::SectionSpan& text, std::uintptr_t module_end) noexcept {

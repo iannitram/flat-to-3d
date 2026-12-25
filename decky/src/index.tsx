@@ -1,7 +1,7 @@
 /**
  * @file Decky Loader frontend plugin entry point for SteamOS Game Mode.
  *
- * Registers the "Flat to 3D" Quick Access Menu (QAM) drawer and triggers an immediate background
+ * Registers the "Dimensions" Quick Access Menu (QAM) drawer and triggers an immediate background
  * Steam library collection + `flat3d-run %command%` launch-option synchronization pass at
  * Game Mode boot so newly installed `works-now` games are ready before the user even opens the QAM.
  */
@@ -15,11 +15,11 @@ import { syncLaunchOptions } from "./launch";
 export default definePlugin(() => {
   void syncCollection()
     .then((plan) => ("code" in plan ? [plan] : syncLaunchOptions(plan)))
-    .catch((e) => console.error("Flat to 3D: load-time sync failed", e));
-  const titleView = <div className={staticClasses.Title}>Flat to 3D</div>;
+    .catch((e) => console.error("Dimensions: load-time sync failed", e));
+  const titleView = <div className={staticClasses.Title}>Dimensions</div>;
 
   return {
-    name: "Flat to 3D",
+    name: "Dimensions",
     titleView,
     content: <Content />,
     icon: <FaVrCardboard />,

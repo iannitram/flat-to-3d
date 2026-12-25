@@ -57,8 +57,9 @@ pub fn three_d_ready_appids(
                 return None;
             };
             let recipe = g.has_recipe.then(|| recipes.get(&key)).flatten();
+            let switch_on = settings.game_on_for_status(appid, recipe.map(|r| r.status.as_str()));
             matches!(
-                decide(GlassesState::ThreeD, settings.game_on(appid), recipe),
+                decide(GlassesState::ThreeD, switch_on, recipe),
                 LaunchDecision::ThreeD { .. }
             )
             .then_some(appid)

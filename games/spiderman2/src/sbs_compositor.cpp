@@ -48,10 +48,6 @@ uintptr_t g_game_base = 0;
 size_t g_game_size = 0;
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_auto_2d_mode{true};
-std::atomic<bool> g_force_2d{false};
-// F8 / Back+LB cycles auto -> force-2D -> force-3D -> auto. Force-3D overrides auto-2D (the map camera
-// and the pre-movement opening), to compare 3D against the game's own 2D on any screen.
-std::atomic<bool> g_force_3d{false};
 std::atomic<bool> g_prev_toggle_down{false};
 std::atomic<bool> g_bb_full_sbs{true};
 std::atomic<uint64_t> g_latest_pair_frame{0};
@@ -226,6 +222,7 @@ D3D12_RESOURCE_STATES g_ui_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 uint64_t g_ui_last_touch_frame = 0;
 ComPtr<ID3D12Resource> g_mono_tex;
 D3D12_RESOURCE_STATES g_mono_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+uint64_t g_mono_last_touch_frame = 0;
 
 std::atomic<ID3D12Resource*> g_eye_ptr[2]{nullptr, nullptr};
 std::atomic<D3D12_RESOURCE_STATES> g_eye_state_a[2]{
@@ -238,6 +235,7 @@ std::atomic<D3D12_RESOURCE_STATES> g_ui_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADE
 std::atomic<uint64_t> g_ui_touch_a{0};
 std::atomic<ID3D12Resource*> g_mono_ptr{nullptr};
 std::atomic<D3D12_RESOURCE_STATES> g_mono_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+std::atomic<uint64_t> g_mono_touch_a{0};
 std::atomic<bool> g_all_tracked{false};
 
 struct ReacquireCand {
@@ -1229,6 +1227,18 @@ void ensure_borderless_sbs_window(HWND hwnd) noexcept {
         const int sbs_w = sbs.right - sbs.left;
         const int sbs_h = sbs.bottom - sbs.top;
         if (!is_sbs_monitor_dims(sbs_w, sbs_h)) {
+            RECT cr_flat{};
+            if (GetClientRect(hwnd, &cr_flat) &&
+                ((cr_flat.right - cr_flat.left) > mon_w || (cr_flat.bottom - cr_flat.top) > mon_h)) {
+                SetWindowPos(
+                    hwnd,
+                    nullptr,
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mon_w,
+                    mon_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
             return;
         }
         Logger::instance().write("[flat3d-sm2] window: moving to the SBS monitor at %ld,%ld (%dx%d)",
@@ -1344,6 +1354,7 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                         g_ui_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
                     } else if (mo && t.pResource == mo) {
                         g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                        g_mono_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
                     }
                 }
             }
@@ -1400,7 +1411,9 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                         }
                         if (g_mono_tex && t.pResource == g_mono_tex.Get()) {
                             g_mono_state = t.StateAfter;
+                            g_mono_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                             g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
+                            g_mono_touch_a.store(g_mono_last_touch_frame, std::memory_order_relaxed);
                         }
                         if (g_reacquire_ui) {
                             const bool is_rt_to_coherent =
@@ -1687,14 +1700,9 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
     const bool toggle_down = (GetAsyncKeyState(VK_F8) < 0) || is_gamepad_2d_combo_down();
     const bool prev_toggle = g_prev_toggle_down.exchange(toggle_down, std::memory_order_relaxed);
     if (toggle_down && !prev_toggle) {
-        const bool was_2d = g_force_2d.load(std::memory_order_relaxed);
-        const bool was_3d = g_force_3d.load(std::memory_order_relaxed);
-        const bool next_2d = !was_2d && !was_3d;
-        const bool next_3d = was_2d;
-        g_force_2d.store(next_2d, std::memory_order_release);
-        g_force_3d.store(next_3d, std::memory_order_release);
+        const bool next_3d = sm2sbs::live::toggle_stereo_3d();
         Logger::instance().write("[flat3d-sm2] hotkey: F8/Back+LB -> %s",
-                                 next_2d ? "force-2D" : (next_3d ? "force-3D" : "auto"));
+                                 next_3d ? "3D" : "2D");
     }
 
     const bool probe_down = (GetAsyncKeyState(VK_F9) < 0);
@@ -1723,10 +1731,8 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
             file_probe ? "file" : "F9");
     }
 
-    const bool menu_2d =
-        sm2sbs::live::force_2d() ||
-        g_force_2d.load(std::memory_order_acquire) ||
-        (g_auto_2d_mode.load(std::memory_order_acquire) && !g_force_3d.load(std::memory_order_acquire));
+    const bool user_2d = sm2sbs::live::force_2d();
+    const bool menu_2d = g_auto_2d_mode.load(std::memory_order_acquire);
     ComPtr<IDXGISwapChain3> swap3;
     if (SUCCEEDED(swap->QueryInterface(IID_PPV_ARGS(&swap3))) &&
         (menu_2d || g_latest_pair_frame.load(std::memory_order_acquire) > 0)) {
@@ -1796,20 +1802,36 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
             g_probe_active = false;
             g_probe_active_a.store(false, std::memory_order_release);
         }
+        const uint64_t last_mono_touch = g_all_tracked.load(std::memory_order_relaxed)
+            ? g_mono_touch_a.load(std::memory_order_relaxed)
+            : g_mono_last_touch_frame;
+        if (g_mono_tex && cur_frame > last_mono_touch + 60) {
+            g_mono_tex.Reset();
+            g_mono_ptr.store(nullptr, std::memory_order_relaxed);
+            refresh_all_tracked();
+        }
         queue = g_direct_queue;
         dev = g_device;
         eye0 = g_eye_tex[0];
-        eye1 = g_eye_tex[1];
+        eye1 = user_2d ? g_eye_tex[0] : g_eye_tex[1];
         ui_tex = g_ui_tex;
         mono_tex = g_mono_tex;
         if (g_all_tracked.load(std::memory_order_relaxed)) {
             if (g_eye_state_known_a[0].load(std::memory_order_relaxed)) st_l = g_eye_state_a[0].load(std::memory_order_relaxed);
-            if (g_eye_state_known_a[1].load(std::memory_order_relaxed)) st_r = g_eye_state_a[1].load(std::memory_order_relaxed);
+            if (user_2d) {
+                st_r = st_l;
+            } else if (g_eye_state_known_a[1].load(std::memory_order_relaxed)) {
+                st_r = g_eye_state_a[1].load(std::memory_order_relaxed);
+            }
             st_ui = g_ui_state_a.load(std::memory_order_relaxed);
             st_mono = g_mono_state_a.load(std::memory_order_relaxed);
         } else {
             if (g_eye_state_known[0]) st_l = g_eye_state[0];
-            if (g_eye_state_known[1]) st_r = g_eye_state[1];
+            if (user_2d) {
+                st_r = st_l;
+            } else if (g_eye_state_known[1]) {
+                st_r = g_eye_state[1];
+            }
             st_ui = g_ui_state;
             st_mono = g_mono_state;
         }
@@ -1849,8 +1871,10 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                                     if (!g_mono_tex) {
                                         g_mono_tex = snap_cands[k].res;
                                         g_mono_state = snap_cands[k].state;
+                                        g_mono_last_touch_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
                                         g_mono_ptr.store(snap_cands[k].res.Get(), std::memory_order_relaxed);
                                         g_mono_state_a.store(snap_cands[k].state, std::memory_order_relaxed);
+                                        g_mono_touch_a.store(g_mono_last_touch_frame, std::memory_order_relaxed);
                                         mono_tex = g_mono_tex;
                                         st_mono = snap_cands[k].state;
                                         Logger::instance().write(
@@ -2200,7 +2224,9 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                             }
                         } else if (auto* cl = g_ring.begin()) {
                             emit_transition(cl, eye0.Get(), st_l, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                            emit_transition(cl, eye1.Get(), st_r, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            if (eye1.Get() != eye0.Get()) {
+                                emit_transition(cl, eye1.Get(), st_r, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            }
                             emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
 
                             // Place Left eye into x=[0..half_w) and Right eye into x=[half_w..2*half_w).
@@ -2208,7 +2234,9 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                             copy_region(cl, backbuffer.Get(), half_w, 0, eye1.Get(), copy_w, copy_h);
 
                             emit_transition(cl, backbuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-                            emit_transition(cl, eye1.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, st_r);
+                            if (eye1.Get() != eye0.Get()) {
+                                emit_transition(cl, eye1.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, st_r);
+                            }
                             emit_transition(cl, eye0.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, st_l);
 
                             g_ring.submit(queue);
@@ -2477,9 +2505,7 @@ void SbsCompositor::set_auto_2d(bool enabled) noexcept {
 
 bool SbsCompositor::showing_2d() const noexcept {
     return !g_bb_full_sbs.load(std::memory_order_acquire) ||
-           sm2sbs::live::force_2d() ||
-           g_force_2d.load(std::memory_order_acquire) ||
-           (g_auto_2d_mode.load(std::memory_order_acquire) && !g_force_3d.load(std::memory_order_acquire));
+           g_auto_2d_mode.load(std::memory_order_acquire);
 }
 
 void SbsCompositor::stop() noexcept {

@@ -73,17 +73,17 @@ pub const MAX_INIT_DELAY_MS: u32 = 120_000;
 pub const PLUGIN_REL_PATH: &str = "bin/mafia/dxgi.dll";
 
 /// Target proxy DLL filename staged beside `MafiaTheOldCountry.exe`.
-const PLUGIN_FILENAME: &str = "dxgi.dll";
+pub const PLUGIN_FILENAME: &str = "dxgi.dll";
 
 /// Runtime stereo configuration INI filename staged beside `MafiaTheOldCountry.exe`.
-const CONFIG_FILENAME: &str = "flat3d-mafia.ini";
+pub const CONFIG_FILENAME: &str = "flat3d-mafia.ini";
 
 /// Idempotency sentinel file written last into `<target_dir>/.flat3d-mafia` and tracked in
 /// [`Journal::entries`] so `undo` removes it automatically.
-const MARKER_FILENAME: &str = ".flat3d-mafia";
+pub const MARKER_FILENAME: &str = ".flat3d-mafia";
 
 /// Sibling backup suffix appended when preserving pre-existing files inside `<target_dir>`.
-const BACKUP_SUFFIX: &str = ".flat3d-backup";
+pub const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Validated stereo tuning parameters resolved from a Mafia recipe's [`RouteSettings`].
 #[derive(Debug, Clone, PartialEq)]
@@ -296,12 +296,9 @@ pub fn apply_files(
 
     let target_dir = game_dir.join(&settings.exe_dir);
     let marker = target_dir.join(MARKER_FILENAME);
-    if marker.exists() {
-        return Ok(Journal::new(key));
-    }
-
     let dll_dest = target_dir.join(PLUGIN_FILENAME);
     let ini_dest = target_dir.join(CONFIG_FILENAME);
+    let _ = super::clean_prior_flat3d_stage(&marker, &dll_dest, &ini_dest, BACKUP_SUFFIX)?;
     for target in [&dll_dest, &ini_dest] {
         let backup = backup_path(target);
         if backup.exists() {

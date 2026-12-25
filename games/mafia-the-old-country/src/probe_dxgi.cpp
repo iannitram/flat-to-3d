@@ -388,15 +388,15 @@ DWORD WINAPI Worker(LPVOID) {
         const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
         if (f8 && !f8_down) {
-            const bool swap = !g_swap_eyes.load(std::memory_order_relaxed);
-            g_swap_eyes.store(swap, std::memory_order_relaxed);
-            Log("hotkey F8: swap_eyes=%d", swap ? 1 : 0);
-        }
-        if (f9 && !f9_down) {
             const bool bypass = !g_bypass.load(std::memory_order_relaxed);
             g_bypass.store(bypass, std::memory_order_relaxed);
             SetStereoActive(!bypass && dev != 0);
-            Log("hotkey F9: %s", bypass ? "bypass (flat)" : "stereo active");
+            Log("hotkey F8: %s", bypass ? "bypass (flat 2D)" : "stereo active (3D)");
+        }
+        if (f9 && !f9_down) {
+            const bool swap = !g_swap_eyes.load(std::memory_order_relaxed);
+            g_swap_eyes.store(swap, std::memory_order_relaxed);
+            Log("hotkey F9: swap_eyes=%d", swap ? 1 : 0);
         }
         f8_down = f8;
         f9_down = f9;

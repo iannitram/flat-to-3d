@@ -852,14 +852,15 @@ impl StereoStateMachine {
         self.shifted_views_len = 0;
     }
 
-    /// Cycles [`ShiftMode`] via `VK_F8` (`LeftOnly -> Flat -> RightOnly -> LeftOnly`) and
-    /// resets temporal eye caches so stale history never bleeds across mode transitions.
+    /// Toggles [`ShiftMode::TwoView`] <-> [`ShiftMode::Flat`] via `VK_F8` (ruling 80) and resets
+    /// temporal eye caches so stale history never bleeds across mode transitions.
     pub fn on_hotkey_f8(&mut self) -> ShiftMode {
         self.set_mode(self.mode.cycle_f8());
         self.mode
     }
 
-    /// Returns to [`ShiftMode::Flat`] via `VK_F9` and resets temporal eye caches.
+    /// Cycles single-eye diagnostic [`ShiftMode`] (`LeftOnly -> Flat -> RightOnly -> LeftOnly`)
+    /// via `VK_F9` and resets temporal eye caches.
     pub fn on_hotkey_f9(&mut self) -> ShiftMode {
         self.set_mode(self.mode.cycle_f9());
         self.mode

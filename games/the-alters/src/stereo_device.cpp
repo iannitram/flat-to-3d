@@ -11,7 +11,7 @@
 // replaces the device: read the TSharedPtr pair at GEngine+0xfa8, take one shared reference,
 // check the vtable, and point the object at our vtable copy, in which slot 11
 // (CalculateStereoViewOffset) and slot 12 (GetStereoProjectionMatrix) are ours. Our vtable
-// stays installed; F9 (bypass) makes our slots forward to the originals. The worker thread
+// stays installed; F8 (bypass) makes our slots forward to the originals, and F9 swaps the eyes. The worker thread
 // reads the ini, then only polls hotkeys and logs; it never dereferences the device or its controller. Any mismatch logs why and changes nothing.
 
 #include <windows.h>
@@ -454,16 +454,16 @@ void HotkeyLoop() {
         const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
         if (f8 && !f8_down) {
-            const bool swap = !g_req_swap.load();
-            g_req_swap.store(swap);
-            Log("hotkey F8: swap_eyes=%d (from the next eye pair)", swap ? 1 : 0);
-        }
-        if (f9 && !f9_down) {
             const bool bypass = !g_req_bypass.load();
             g_req_bypass.store(bypass);
             SetStereoActive(!bypass);
-            Log("hotkey F9: %s (from the next eye pair)",
-                bypass ? "bypass, original slots" : "our slots");
+            Log("hotkey F8: %s (from the next eye pair)",
+                bypass ? "bypass, original slots (2D)" : "our slots (3D)");
+        }
+        if (f9 && !f9_down) {
+            const bool swap = !g_req_swap.load();
+            g_req_swap.store(swap);
+            Log("hotkey F9: swap_eyes=%d (from the next eye pair)", swap ? 1 : 0);
         }
         f8_down = f8;
         f9_down = f9;

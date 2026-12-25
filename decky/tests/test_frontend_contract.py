@@ -214,7 +214,7 @@ class DeckyFrontendContractTest(unittest.TestCase):
         raw = manifest_path.read_text(encoding="utf-8")
         manifest = json.loads(raw)
 
-        self.assertEqual(manifest["name"], "Flat to 3D")
+        self.assertEqual(manifest["name"], "Dimensions")
         self.assertEqual(manifest["api_version"], 1)
         self.assertEqual(manifest["publish"]["tags"], ["3d", "sbs", "stereo"])
         desc = manifest["publish"]["description"]
@@ -231,14 +231,15 @@ class DeckyFrontendContractTest(unittest.TestCase):
         for state in ('"not-connected"', "normal", '"3d"'):
             self.assertIn(state, panel_code)
         self.assertIn("glassesStatus.message", panel_code)
-        self.assertIn('rows("works-now")', panel_code)
+        self.assertIn('rows("all")', panel_code)
         self.assertIn('row.status === "works-now"', panel_code)
-        self.assertIn("checked={row.switch_on}", panel_code)
+        self.assertIn('row.status === "build" && row.switch_on', panel_code)
+        self.assertIn("checked={unifiedChecked}", panel_code)
         self.assertIn("description={row.flat_reason ?? row.status_label}", panel_code)
         self.assertIn("No supported 3D games installed.", panel_code)
 
         # Ensure switched-off `works-now` games are never filtered out of the toggle list.
-        self.assertNotRegex(panel_code, r"filter\([^)]*switch_on")
+        self.assertNotRegex(panel_code, r'row\.status === "works-now" && row\.switch_on')
 
         # Verify top-to-bottom JSX order: glasses state -> errors -> game ToggleField switches.
         return_idx = panel_code.index("return (")

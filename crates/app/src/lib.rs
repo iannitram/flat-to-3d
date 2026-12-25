@@ -39,7 +39,7 @@ use flat3d_inject::face::desktop::{self, DesktopNotification, TrayStatus};
 use flat3d_inject::face::xray;
 use flat3d_inject::glasses::GlassesReport;
 use flat3d_inject::presets::{PresetStore, StereoPreset};
-use flat3d_inject::xreal_host::{probe_host_state, XrealHostCommand};
+use flat3d_inject::xreal_host::{probe_host_state, XrealDisplayMode, XrealHostCommand};
 use iced::widget::{button, column, container, row, scrollable, text, toggler, Space};
 use iced::{Alignment, Element, Length};
 
@@ -48,20 +48,20 @@ const SIDEBAR_WIDTH: f32 = 228.0;
 /// Top-level navigation tab in the Desktop Mode window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// Guided onboarding and in-process `doctor` diagnostic runner.
+    /// Installed game catalog, status filter, unified 3D switches, depth slider, and `Play`.
     #[default]
-    Setup,
+    Games,
     /// Connected display profile, SBS stereo calibration, and Xreal One Pro host controls.
     Glasses,
-    /// Installed game catalog, status filter, per-game 3D switches, M41 controls, and presets.
-    Games,
+    /// Guided onboarding and in-process `doctor` diagnostic runner.
+    Setup,
     /// Live-polled `run.log` viewer with search, error filter, copy, and diagnostics export.
     Logs,
 }
 
 impl Tab {
     /// Ordered navigation bar entries rendered in the left sidebar.
-    pub const ALL: [Tab; 4] = [Tab::Setup, Tab::Glasses, Tab::Games, Tab::Logs];
+    pub const ALL: [Tab; 4] = [Tab::Games, Tab::Glasses, Tab::Setup, Tab::Logs];
 
     /// Engine-supplied button label for the navigation sidebar.
     pub fn title(self) -> &'static str {
@@ -121,6 +121,9 @@ pub struct App {
     pub setup: setup_page::SetupState,
     /// Sub-state for [`Tab::Logs`].
     pub logs: logs_page::LogsState,
+    /// Count of in-flight `SetSwitch` / `SetLiveControl` background writes so periodic row polls
+    /// never overwrite an optimistic slider or toggle gesture.
+    pub pending_writes: usize,
 }
 
 impl Default for App {
@@ -141,6 +144,7 @@ impl Default for App {
             games: games_page::GamesState::default(),
             setup: setup_page::SetupState::default(),
             logs: logs_page::LogsState::default(),
+            pending_writes: 0,
         }
     }
 }
@@ -192,6 +196,8 @@ pub enum Message {
     PresetsSaved(Result<(), String>),
     /// Completion callback from loading persisted Xreal host preferences.
     HostPrefsLoaded(Result<flat3d_inject::xreal_host::XrealHostPrefs, String>),
+    /// Optional informational banner from boot-time Steam launch-option synchronization.
+    SteamSyncNote(Option<String>),
     /// Completion callback from best-effort desktop notifications or host commands.
     Noop,
 }
@@ -258,6 +264,10 @@ pub enum Effect {
     CheckFirmware,
     /// Open an external `https://` URL in the user's default browser.
     OpenUrl(String),
+    /// Launch a Steam game (`steam://rungameid/<appid>`) after ensuring launch options are synced.
+    PlayGame(u32),
+    /// Reconcile `flat3d-run %command%` launch options and staged route files for enabled games on boot.
+    SyncSteamBoot,
 }
 
 fn select_tab_effects(app: &mut App, tab: Tab) -> Vec<Effect> {
@@ -291,6 +301,13 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             if app.active == Tab::Logs && !app.logs.loading {
                 app.logs.loading = true;
                 vec![E::LoadGlasses, E::LoadLogs]
+            } else if app.active == Tab::Games && app.pending_writes == 0 {
+                vec![
+                    E::LoadGlasses,
+                    E::LoadRows {
+                        filter: app.games.filter.clone(),
+                    },
+                ]
             } else {
                 vec![E::LoadGlasses]
             }
@@ -468,6 +485,7 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
                 if let Some(row) = app.games.rows.iter_mut().find(|r| r.appid == appid) {
                     row.depth = depth;
                 }
+                app.pending_writes += 1;
                 vec![E::SetLiveControl {
                     appid,
                     depth: Some(depth),
@@ -509,6 +527,7 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             let out = match games_page::update(&mut app.games, message) {
                 Some(games_page::Action::LoadRows { filter }) => vec![E::LoadRows { filter }],
                 Some(games_page::Action::SetSwitch { appid, on }) => {
+                    app.pending_writes += 1;
                     vec![E::SetSwitch { appid, on }]
                 }
                 Some(games_page::Action::SetLiveControl {
@@ -516,14 +535,18 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
                     depth,
                     stereo_3d,
                     sbs,
-                }) => vec![E::SetLiveControl {
-                    appid,
-                    depth,
-                    stereo_3d,
-                    sbs,
-                }],
+                }) => {
+                    app.pending_writes += 1;
+                    vec![E::SetLiveControl {
+                        appid,
+                        depth,
+                        stereo_3d,
+                        sbs,
+                    }]
+                }
                 Some(games_page::Action::Undo(id)) => vec![E::Undo(id)],
                 Some(games_page::Action::SavePresets(store)) => vec![E::SavePresets(store)],
+                Some(games_page::Action::PlayGame(appid)) => vec![E::PlayGame(appid)],
                 Some(games_page::Action::AnalyzeGame(appid)) => {
                     let mut effects = select_tab_effects(app, Tab::Glasses);
                     effects.extend(update(
@@ -569,12 +592,18 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             })
             .into_iter()
             .collect(),
-        Message::SwitchSaved(Ok(())) | Message::LiveControlSaved(Ok(())) => vec![E::LoadRows {
-            filter: app.games.filter.clone(),
-        }],
-        Message::SwitchSaved(Err(error))
-        | Message::LiveControlSaved(Err(error))
-        | Message::PresetsSaved(Err(error)) => {
+        Message::SwitchSaved(Ok(())) | Message::LiveControlSaved(Ok(())) => {
+            app.pending_writes = app.pending_writes.saturating_sub(1);
+            vec![E::LoadRows {
+                filter: app.games.filter.clone(),
+            }]
+        }
+        Message::SwitchSaved(Err(error)) | Message::LiveControlSaved(Err(error)) => {
+            app.pending_writes = app.pending_writes.saturating_sub(1);
+            app.games.error = Some(error);
+            vec![]
+        }
+        Message::PresetsSaved(Err(error)) => {
             app.games.error = Some(error);
             vec![]
         }
@@ -583,7 +612,14 @@ pub fn update(app: &mut App, message: Message) -> Vec<Effect> {
             app.glasses_page.host.brightness = prefs.brightness;
             vec![]
         }
-        Message::HostPrefsLoaded(Err(_)) | Message::PresetsSaved(Ok(())) | Message::Noop => vec![],
+        Message::SteamSyncNote(Some(note)) => {
+            app.games.note = Some(note);
+            vec![]
+        }
+        Message::SteamSyncNote(None)
+        | Message::HostPrefsLoaded(Err(_))
+        | Message::PresetsSaved(Ok(()))
+        | Message::Noop => vec![],
     }
 }
 
@@ -600,15 +636,40 @@ pub fn view_glasses(app: &App) -> Element<'_, Message> {
         .padding([4, 10])
         .style(theme::pill_style(badge_color));
 
-    let header_line = row![
+    let mut header_line = row![
         status_pill,
         text(app.glasses_banner())
             .size(14)
             .color(theme::TEXT_PRIMARY),
         Space::new().width(Length::Fill),
     ]
-    .spacing(12)
+    .spacing(8)
     .align_y(Alignment::Center);
+
+    if matches!(
+        app.glasses,
+        Some(GlassesState::Normal | GlassesState::ThreeD)
+    ) {
+        let is_2d = app.glasses == Some(GlassesState::Normal);
+        let is_3d = app.glasses == Some(GlassesState::ThreeD);
+        header_line = header_line
+            .push(
+                button(text(desktop::GLASSES_QUICK_2D_BUTTON).size(12))
+                    .padding([4, 10])
+                    .style(theme::chip_button_style(is_2d))
+                    .on_press(Message::Glasses(glasses_page::GlassesMessage::RequestMode(
+                        XrealDisplayMode::Normal2d,
+                    ))),
+            )
+            .push(
+                button(text(desktop::GLASSES_QUICK_3D_BUTTON).size(12))
+                    .padding([4, 10])
+                    .style(theme::chip_button_style(is_3d))
+                    .on_press(Message::Glasses(glasses_page::GlassesMessage::RequestMode(
+                        XrealDisplayMode::Stereo3d,
+                    ))),
+            );
+    }
 
     let mut banner = column![container(header_line)
         .padding([10, 14])
@@ -726,7 +787,8 @@ fn view_workspace(app: &App) -> Element<'_, Message> {
         .width(Length::Fill)
         .into(),
         Tab::Games => {
-            view_games::view_with_focus(&app.games, Some(app.focus.item_index)).map(Message::Games)
+            view_games::view_with_context(&app.games, Some(app.focus.item_index), app.game_running)
+                .map(Message::Games)
         }
         Tab::Logs => view_logs::view(&app.logs).map(Message::Logs),
     };

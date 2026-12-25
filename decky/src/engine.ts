@@ -50,6 +50,7 @@ export const status = () => engine<StatusReport>("status");
 export const rows = (filter?: string) => engine<GameRow[]>(...(filter ? ["rows", "--filter", filter] : ["rows"]));
 export const setSwitch = (appid: number, on: boolean) => engine<SwitchState>("switch", "set", String(appid), on ? "on" : "off");
 export const setControl = (appid: number, depth?: number, stereo3d?: boolean, sbs?: boolean) => engine<LiveControlState>("control", "set", String(appid), ...(depth !== undefined ? ["--depth", String(depth)] : []), ...(stereo3d !== undefined ? ["--stereo-3d", stereo3d ? "on" : "off"] : []), ...(sbs !== undefined ? ["--sbs", sbs ? "on" : "off"] : []));
+export const setGlassesMode = (mode: "2d"|"3d") => engine<StatusReport>("glasses", "mode", mode);
 export const launch = (verb: "add"|"remove", appid: number, options: string) => engine<LaunchText>("launch", verb, "--appid", String(appid), "--options", options);
 export const doctor = () => engine<DoctorReport>("doctor");
 export const collection = (current?: number[]) => engine<CollectionPlan>(...(current ? ["collection", "--current", current.join(",")] : ["collection"]));

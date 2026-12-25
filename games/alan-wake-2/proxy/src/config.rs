@@ -25,24 +25,24 @@ pub enum ShiftMode {
 }
 
 impl ShiftMode {
-    /// Cycles forward on `VK_F8`: `LeftOnly -> Flat -> RightOnly -> LeftOnly` (from `TwoView`,
-    /// returns to `Flat`).
+    /// `VK_F8` toggles two-real-views-per-frame stereo (`TwoView <-> Flat`, rulings 78 & 80).
     #[must_use]
     pub const fn cycle_f8(self) -> Self {
+        match self {
+            Self::TwoView => Self::Flat,
+            Self::Flat | Self::LeftOnly | Self::RightOnly => Self::TwoView,
+        }
+    }
+
+    /// Cycles single-eye diagnostic shifts on `VK_F9`: `LeftOnly -> Flat -> RightOnly -> LeftOnly`
+    /// (from `TwoView`, returns to `Flat`).
+    #[must_use]
+    pub const fn cycle_f9(self) -> Self {
         match self {
             Self::LeftOnly => Self::Flat,
             Self::Flat => Self::RightOnly,
             Self::RightOnly => Self::LeftOnly,
             Self::TwoView => Self::Flat,
-        }
-    }
-
-    /// `VK_F9` toggles two-real-views-per-frame stereo (`TwoView <-> Flat`, ruling 78).
-    #[must_use]
-    pub const fn cycle_f9(self) -> Self {
-        match self {
-            Self::TwoView => Self::Flat,
-            Self::Flat | Self::LeftOnly | Self::RightOnly => Self::TwoView,
         }
     }
 
@@ -363,17 +363,17 @@ mod tests {
     #[test]
     fn shift_mode_f8_and_f9_cycles_cover_all_three_modes() {
         let m0 = ShiftMode::LeftOnly;
-        let m1 = m0.cycle_f8();
-        let m2 = m1.cycle_f8();
-        let m3 = m2.cycle_f8();
+        let m1 = m0.cycle_f9();
+        let m2 = m1.cycle_f9();
+        let m3 = m2.cycle_f9();
         assert_eq!(m1, ShiftMode::Flat);
         assert_eq!(m2, ShiftMode::RightOnly);
         assert_eq!(m3, ShiftMode::LeftOnly);
 
-        assert_eq!(ShiftMode::Flat.cycle_f9(), ShiftMode::TwoView);
-        assert_eq!(ShiftMode::TwoView.cycle_f9(), ShiftMode::Flat);
-        assert_eq!(ShiftMode::LeftOnly.cycle_f9(), ShiftMode::TwoView);
-        assert_eq!(ShiftMode::RightOnly.cycle_f9(), ShiftMode::TwoView);
+        assert_eq!(ShiftMode::Flat.cycle_f8(), ShiftMode::TwoView);
+        assert_eq!(ShiftMode::TwoView.cycle_f8(), ShiftMode::Flat);
+        assert_eq!(ShiftMode::LeftOnly.cycle_f8(), ShiftMode::TwoView);
+        assert_eq!(ShiftMode::RightOnly.cycle_f8(), ShiftMode::TwoView);
         assert_eq!(ShiftMode::parse("two-view"), Some(ShiftMode::TwoView));
     }
 }

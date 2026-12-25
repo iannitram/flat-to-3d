@@ -25,10 +25,10 @@ fn row(appid: u32, on: bool) -> GameRow {
 }
 
 #[test]
-fn a_new_page_shows_all_games_and_nothing_else() {
+fn a_new_page_shows_works_now_games_by_default() {
     let s = GamesState::default();
     assert!(s.rows.is_empty() && s.error.is_none() && s.note.is_none());
-    assert_eq!(s.filter, "all");
+    assert_eq!(s.filter, "works-now");
 }
 
 #[test]

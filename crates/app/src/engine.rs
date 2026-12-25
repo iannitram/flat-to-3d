@@ -2,26 +2,33 @@
 //! library functions directly on worker threads with zero subprocess spawns in `app`.
 
 use crate::{gamepad, games_page, logs_page, setup_page, xray_page, Effect, Message};
-use flat3d_inject::api::{ApiError, DoctorReport};
+use flat3d_inject::api::{ApiError, DoctorReport, GlassesState};
 use flat3d_inject::face::logs::{read_logs, DEFAULT_LOG_LINES};
 use flat3d_inject::face::{desktop, xray};
 use flat3d_inject::glasses::GlassesReport;
+use flat3d_inject::launch_decision::{decide_for_settings, LaunchDecision};
 use flat3d_inject::paths::EnginePaths;
 use flat3d_inject::presets::PresetStore;
-use flat3d_inject::recipes::StoreKey;
+use flat3d_inject::recipes::{self, StoreKey};
 use flat3d_inject::rows::GameRow;
+use flat3d_inject::steam::cef::{sync_steam_launch_options, SteamSyncOutcome};
 use flat3d_inject::stereo_xray::{self, ComfortVerdict, XrayReport};
 use flat3d_inject::xreal_host::{
-    apply_brightness_live, apply_color_temp_live, apply_dimmer_live, apply_display_mode_live,
+    apply_brightness_live, apply_color_temp_live, apply_dimmer_live, apply_display_mode_for_paths,
     apply_keep_awake_live, apply_recenter_live, apply_screen_enabled_live,
     brightness_level_to_percent, check_firmware, control_addr_for_paths, load_host_prefs,
-    save_host_prefs, FirmwareInfo, XrealControlClient, XrealHostCommand, XrealHostPrefs,
-    DEFAULT_CONTROL_TIMEOUT,
+    save_host_prefs, switch_and_wait_drm_for_paths, FirmwareInfo, XrealControlClient,
+    XrealHostCommand, XrealHostPrefs, DEFAULT_CONTROL_TIMEOUT,
 };
-use flat3d_inject::{catalog, cli, exec, glasses, live_control, rows, steam, switches, sys, undo};
+use flat3d_inject::{
+    catalog, cli, exec, glasses, injectors, live_control, rows, steam, switches, sys, undo,
+};
 use std::future::Future;
 use std::io::Read;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 const AXIS_INITIAL_REPEAT: Duration = Duration::from_millis(350);
 const AXIS_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
@@ -170,11 +177,26 @@ fn load_rows(p: &EnginePaths, filter: &str) -> Result<Vec<GameRow>, String> {
     ))
 }
 
-fn set_switch(p: &EnginePaths, appid: u32, on: bool) -> Result<(), String> {
+fn set_switch_at(p: &EnginePaths, appid: u32, on: bool) -> Result<(), String> {
+    let _guard = WRITE_LOCK.lock();
+    let key = StoreKey::Steam(appid);
+    let status = recipes::find_recipe(&p.recipe_dirs, &key)
+        .ok()
+        .flatten()
+        .and_then(|(_, text)| recipes::parse_recipe(appid, &text).ok())
+        .map(|r| r.status);
     let path = p.settings();
     let mut settings = switches::read_settings(&path).map_err(|e| desktop::format_io_error(&e))?;
-    settings.set_game(appid, on);
+    settings.set_game_for_status(appid, on, status.as_deref());
     switches::write_settings(&path, &settings).map_err(|e| desktop::format_io_error(&e))
+}
+
+fn set_switch_live(p: &EnginePaths, appid: u32, on: bool) -> Result<(), String> {
+    let _guard = WRITE_LOCK.lock();
+    let mut runner = exec::SystemRunner;
+    injectors::set_game_switch(p, &mut runner, appid, on, true)
+        .map(|_| ())
+        .map_err(|e| error_text(&e))
 }
 
 fn set_live_control(
@@ -184,6 +206,7 @@ fn set_live_control(
     stereo_3d: Option<bool>,
     sbs: Option<bool>,
 ) -> Result<(), String> {
+    let _guard = WRITE_LOCK.lock();
     live_control::set(p, &StoreKey::Steam(appid), depth, stereo_3d, sbs)
         .map(|_| ())
         .map_err(|e| error_text(&e))
@@ -237,9 +260,66 @@ fn apply_and_save_host_command(p: &EnginePaths, cmd: XrealHostCommand) -> Messag
             let _ = apply_recenter_live(&addr, DEFAULT_CONTROL_TIMEOUT);
         }
         XrealHostCommand::RequestMode(mode) => {
-            let _ = apply_display_mode_live(&addr, DEFAULT_CONTROL_TIMEOUT, mode);
+            if switch_and_wait_drm_for_paths(p, mode, Duration::from_secs(5)).is_err() {
+                let _ = apply_display_mode_for_paths(p, mode, DEFAULT_CONTROL_TIMEOUT);
+            }
+            return Message::GlassesLoaded(load_glasses(p));
         }
     }
+    Message::Noop
+}
+
+fn sync_enabled_steam_on_boot(p: &EnginePaths) -> Message {
+    let _guard = WRITE_LOCK.lock();
+    let Ok(cat) = catalog::catalog(p) else {
+        return Message::SteamSyncNote(None);
+    };
+    let Ok(settings) = switches::read_settings(&p.settings()) else {
+        return Message::SteamSyncNote(None);
+    };
+    let mut needs_restart = false;
+    let mut runner = exec::SystemRunner;
+    for game in &cat.games {
+        if game.appid == 0 {
+            continue;
+        }
+        let recipe = cat.recipes.get(&game.key());
+        if matches!(
+            decide_for_settings(GlassesState::ThreeD, &settings, game.appid, recipe),
+            LaunchDecision::ThreeD { .. }
+        ) {
+            if let Ok(SteamSyncOutcome::NeedsSteamRestart) =
+                sync_steam_launch_options(p, game.appid, true)
+            {
+                needs_restart = true;
+            }
+            let _ = injectors::set_game_switch(p, &mut runner, game.appid, true, false);
+        }
+    }
+    if needs_restart {
+        Message::SteamSyncNote(Some(desktop::STEAM_RESTART_CEF_NOTE.to_string()))
+    } else {
+        Message::SteamSyncNote(None)
+    }
+}
+
+fn play_game_live(p: &EnginePaths, appid: u32) -> Message {
+    {
+        let _guard = WRITE_LOCK.lock();
+        let key = StoreKey::Steam(appid);
+        let status = recipes::find_recipe(&p.recipe_dirs, &key)
+            .ok()
+            .flatten()
+            .and_then(|(_, text)| recipes::parse_recipe(appid, &text).ok())
+            .map(|r| r.status);
+        let on = switches::read_settings(&p.settings())
+            .map(|s| s.game_on_for_status(appid, status.as_deref()))
+            .unwrap_or(false);
+        let mut runner = exec::SystemRunner;
+        let _ = injectors::set_game_switch(p, &mut runner, appid, on, true);
+    }
+    let mut runner = exec::SystemRunner;
+    desktop::launch_steam_game(&mut runner, appid);
     Message::Noop
 }
 
@@ -280,7 +360,7 @@ pub fn perform_at(p: &EnginePaths, effect: Effect) -> Message {
         Effect::SavePresets(store) => {
             Message::PresetsSaved(store.save(&p.config).map_err(|e| error_text(&e)))
         }
-        Effect::SetSwitch { appid, on } => Message::SwitchSaved(set_switch(p, appid, on)),
+        Effect::SetSwitch { appid, on } => Message::SwitchSaved(set_switch_at(p, appid, on)),
         Effect::SetLiveControl {
             appid,
             depth,
@@ -326,14 +406,26 @@ pub fn perform_at(p: &EnginePaths, effect: Effect) -> Message {
             desktop::open_external_url(&mut runner, &url);
             Message::Noop
         }
-        Effect::Copy(_) => Message::Noop,
+        Effect::PlayGame(_) | Effect::SyncSteamBoot | Effect::Copy(_) => Message::Noop,
     }
 }
 
 /// Executes a single non-clipboard [`Effect`] synchronously on a background thread using host paths.
 pub fn perform(effect: Effect) -> Message {
     match paths() {
-        Ok(p) => perform_at(&p, effect),
+        Ok(p) => match effect {
+            Effect::SetSwitch { appid, on } => Message::SwitchSaved(set_switch_live(&p, appid, on)),
+            Effect::SyncSteamBoot => sync_enabled_steam_on_boot(&p),
+            Effect::PlayGame(appid) => play_game_live(&p, appid),
+            Effect::LoadGlasses => {
+                let res = load_glasses(&p).map(|(rep, run_rec)| {
+                    let any_steam = !steam::cef::running_steam_appids(&p).is_empty();
+                    (rep, run_rec || any_steam)
+                });
+                Message::GlassesLoaded(res)
+            }
+            other => perform_at(&p, other),
+        },
         Err(e) => error_message(&effect, error_text(&e)),
     }
 }
@@ -355,9 +447,12 @@ fn error_message(effect: &Effect, text: String) -> Message {
         Effect::CheckFirmware => Message::Glasses(
             crate::glasses_page::GlassesMessage::FirmwareLoaded(FirmwareInfo::default()),
         ),
-        Effect::ApplyHostCommand(_) | Effect::OpenUrl(_) | Effect::Notify(_) | Effect::Copy(_) => {
-            Message::Noop
-        }
+        Effect::ApplyHostCommand(_)
+        | Effect::OpenUrl(_)
+        | Effect::PlayGame(_)
+        | Effect::SyncSteamBoot
+        | Effect::Notify(_)
+        | Effect::Copy(_) => Message::Noop,
     }
 }
 

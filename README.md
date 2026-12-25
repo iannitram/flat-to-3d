@@ -1,12 +1,12 @@
-# Flat to 3D
+# Dimensions
 
-Play installed single-player PC games in **true stereoscopic 3D** — two real camera views rendered in the same frame — packed side by side (`3840x1080` Full-SBS, `1920x1080` per eye at 60 Hz) onto **Xreal One Pro** glasses under **SteamOS and Proton** (targeting AMD Strix Halo / ROG Flow Z13 Linux hardware), with a controller in hand.
+Play installed single-player PC games in **true stereoscopic 3D** — two real camera views rendered in the same frame — packed side by side (`3840x1080` Full-SBS, `1920x1080` per eye at 60 Hz) onto **Xreal One Pro** glasses under **SteamOS and Proton**, with a controller in hand.
 
 ## Current state
 
-- **SteamOS platform, desktop app, and Game Mode plugin are live:** A stateless Rust engine (`flat3d-inject` and `flat3d-run`), an `iced` Desktop Mode companion app (`flat3d-app`, packaged as an AppImage), and a SteamOS Game Mode **Decky Loader** Quick Access Menu plugin are built and running on hardware.
-- **Live in-game 3D controls (M41, ruling 79):** Both the desktop app and the Decky QAM panel drive a live 3DS-style stereo depth slider (`0..100`) and 2D/3D toggle while a game is running, without keyboard hotkeys or restarting the game.
-- **Game catalog expanding:** Three titles are verified end-to-end (`works-now`), five more are actively rendering stereo on device in final polish, and the next wave of Unreal Engine 4/5 and custom-engine titles is queued up.
+- **SteamOS platform, Dimensions desktop app, and Game Mode plugin are live:** A stateless Rust engine (`flat3d-inject` and `flat3d-run`), an `iced` Desktop Mode companion app (**Dimensions**, binary `flat3d-app`, packaged as `Dimensions-x86_64.AppImage`), and a SteamOS Game Mode **Decky Loader** Quick Access Menu plugin (**Dimensions**) are built and running on hardware.
+- **Unified 2D/3D controls & universal `F8` sync (M41, rulings 79, 80):** Both **Dimensions** and the Decky QAM panel drive one per-game `3D` switch and a live 3DS-style stereo `Depth` slider (`0..100`), synced two-way while a game is running with the universal **`F8`** `3D <-> 2D` hotkey (debug/probe keys on `F9`), plus automatic Xreal USB 2D/3D display-mode switching on Desktop launch and exit.
+- **Game catalog expanding:** Two titles are verified end-to-end (`works-now`), six more have in-progress stereo routes ready for on-device testing and polish, and the next wave of Unreal Engine 4/5 and custom-engine titles is queued up.
 
 ## Goals and ground rules
 
@@ -35,17 +35,17 @@ See [SPEC.md](SPEC.md), [docs/ROADMAP.md](docs/ROADMAP.md), [docs/notes/DECISION
 
 | Game | Engine / API | Stereo route | Highlights |
 |---|---|---|---|
-| **Marvel's Spider-Man 2** | Insomniac Engine (DX12) | `sm2vr-sbs` (`version.dll` fork of SM2VR + HEROVR zero-RVA TAA + DX12 Full-SBS compositor) | Two real eye views/frame at 35–52+ real fps, per-eye Halton(2,3) TAA, `16:9` aspect spoofing (including scaled KDE Xwayland desktops), Coherent Gameface HUD & full-screen menus (Main Menu, Map/Suits, Pause) in both eyes, live depth slider |
-| **007 First Light** | IO Interactive Glacier (DX12) | `glacier` (dormant Glacier VR-device `stereo3d` proxy) | Native two-view `3840x1080` Full-SBS without an HMD, main-pass visual fidelity preserved on the left eye, `16:9` aspect spoofing on the `32:9` SBS display, HUD in both eyes, live depth slider |
-| **The Alters** | Unreal Engine 5.5 (DX12) | `alters` (`-emulatestereo` + custom `dxgi.dll` camera & D3D12 HUD proxy) | Two real views/frame via UE5 stereo emulation driven by live game camera FOV, symmetric IPD, off-axis convergence, and D3D12 dual-viewport per-eye HUD replay |
+| **Marvel's Spider-Man 2** | Insomniac Engine (DX12) | `sm2vr-sbs` (`version.dll` fork of SM2VR + HEROVR zero-RVA TAA + DX12 Full-SBS compositor) | Two real eye views/frame at 35–60 real fps, per-eye Halton(2,3) TAA, `16:9` aspect spoofing, Coherent Gameface HUD & full-screen menus in both eyes, live depth slider & two-way `F8` 2D/3D sync |
+| **DEATH STRANDING 2: ON THE BEACH** | Decima (DX12) | `decima` (`version.dll` two-view render-loop hook + fixed DRS scale + D3D12 UI overlay pass) | Same-frame two-view `3840x1080` Full-SBS at 30+ real fps, per-eye screen-depth UI composite, SSR/SSAO/refraction dual-view fixes, live depth slider & two-way `F8` 2D/3D sync |
 
-### Kinda working (stereo running, in active polish)
+### In-progress (`build` — opt-in testable from Dimensions)
 
 | Game | Engine / API | Current status & remaining polish |
 |---|---|---|
+| **007 First Light** | IO Interactive Glacier (DX12) | Native two-view `3840x1080` Full-SBS via dormant Glacier VR-device `stereo3d` proxy (`route: glacier`), `16:9` aspect spoofing, HUD in both eyes, live depth slider; ready for full mission sign-off |
+| **The Alters** | Unreal Engine 5.5 (DX12) | Two real views/frame via UE5 `-emulatestereo` + custom `dxgi.dll` camera & D3D12 dual-viewport per-eye HUD proxy (`route: alters`); ready for full session verification |
+| **Mafia: The Old Country** | Unreal Engine 5 (DX12) | Full-SBS UE5 stereo emulation (`route: mafia`) with live camera FOV, off-axis convergence, and D3D12 per-eye HUD replay; ready for full session verification |
 | **Alan Wake 2** | Remedy Northlight (DX12) | Same-frame two-view `renderWorld` Full-SBS stereo running at 30+ real fps (FSR Quality) with per-eye temporal reset and dual-eye Coherent Gameface HUD + pause menu; finishing live-action Bink FMV verification, Epic SteamOS launcher discovery, and final chapter sign-off |
-| **Mafia: The Old Country** | Unreal Engine 5 (DX12) | Full-SBS UE5 stereo emulation with live camera FOV, off-axis convergence, and D3D12 per-eye HUD replay running; hardening PE pattern build gating, live-control polling, and D3D12 HUD descriptor lifetimes |
-| **DEATH STRANDING 2: ON THE BEACH** | Decima (DX12) | `3840x1080` dual-viewport two-view render loop, DRS scale sync, and UI overlay pass running in-engine; isolating a post-process pass where the right viewport samples view 0's region |
 | **Control Ultimate Edition** | Remedy Northlight (DX11 / DX12) | Verified hook map complete; Quiver-free `threshold` DX12 Full-SBS `version.dll` proxy built alongside the DX11 Geo-11 route for head-to-head on-device A/B evaluation |
 | **Animal Crossing: New Horizons** | Custom (`ACNH-Universal`, Vulkan) | Native two-view Vulkan Full-SBS (`video.stereo = sbs`) wired up; finishing remaining stereo render and UI polish |
 
@@ -69,7 +69,7 @@ Cross-compilation and Rust builds run on Linux (directly on a development host o
 - `cargo test --workspace --locked`: workspace Rust unit and integration test suite.
 - `tools/build-spidy.sh --install`: cross-compiles Spider-Man 2's `version.dll` with `clang-cl`, `lld-link`, and `xwin` and verifies zero VR runtime imports.
 - `tools/build-win.sh`: cross-compiles Windows x64 proxy DLLs and `flat3d-uevr-inject.exe` (`--aw2`, `--alters`, `--mafia`, `--control`, `--007`, etc.).
-- `packaging/build-appimage.sh` and `packaging/build-decky.sh`: package `dist/Flat_to_3D-x86_64.AppImage` (Desktop Mode) and `dist/flat-to-3d.zip` (Game Mode Decky plugin).
+- `packaging/build-appimage.sh` and `packaging/build-decky.sh`: package `dist/Dimensions-x86_64.AppImage` (Desktop Mode) and `dist/flat-to-3d.zip` (**Dimensions** Game Mode Decky plugin).
 
 ## Repository layout
 

@@ -26,8 +26,8 @@ use crate::runs::{parse_run_record, running_modes, RunRecord};
 use crate::state::runs_dir;
 use crate::status::STATUSES;
 
-/// Native Wayland/X11 window title for the Desktop Mode application.
-pub const WINDOW_TITLE: &str = "Flat to 3D";
+/// Native Wayland/X11 window title for the Desktop Mode application (`#553`, ruling 80).
+pub const WINDOW_TITLE: &str = "Dimensions";
 
 /// Navigation bar button label for the **Setup** tab (`doctor` readiness checks).
 pub const TAB_SETUP: &str = "Setup";
@@ -54,8 +54,34 @@ pub const SETUP_INTRO: &str =
 /// Action button label on the **Setup** tab that runs the in-process `doctor` readiness suite.
 pub const RUN_DOCTOR_BUTTON: &str = "Run doctor";
 
-/// Default filter key on the **Games** tab selecting all installed games regardless of status tier.
+/// Filter key on the **Games** tab selecting all installed games regardless of status tier.
 pub const ALL_GAMES_FILTER: &str = "all";
+
+/// Default filter key on the **Games** tab selecting verified `"works-now"` games (`#553`).
+pub const WORKS_NOW_FILTER: &str = "works-now";
+
+/// Per-card button label on the **Games** tab that launches the game through Steam (`#553`).
+pub const PLAY_BUTTON: &str = "Play";
+
+/// Per-card button label expanding secondary game actions (Presets, X-Ray, Undo).
+pub const ADVANCED_SHOW_BUTTON: &str = "Advanced";
+
+/// Per-card button label collapsing secondary game actions.
+pub const ADVANCED_HIDE_BUTTON: &str = "Hide Advanced";
+
+/// Header quick-toggle button label switching connected glasses to Normal 2D (`1920x1080`).
+pub const GLASSES_QUICK_2D_BUTTON: &str = "2D";
+
+/// Header quick-toggle button label switching connected glasses to Full-SBS 3D (`3840x1080`).
+pub const GLASSES_QUICK_3D_BUTTON: &str = "3D";
+
+/// Desktop launch-outcome caption shown when connected Xreal glasses are in Normal 2D mode and
+/// `flat3d-run` will switch them automatically to Full-SBS 3D at game launch (`#553`, ruling 80).
+pub const AUTO_3D_AT_LAUNCH_LABEL: &str = "Plays in 3D (switches glasses to 3D on launch)";
+
+/// Informational banner shown when Steam is running without CEF remote debugging enabled yet.
+pub const STEAM_RESTART_CEF_NOTE: &str =
+    "Restart Steam once so Dimensions can wire launch options live (.cef-enable-remote-debugging created).";
 
 /// Per-row button label on the **Games** tab that reverses journaled stereo route edits for a game.
 pub const UNDO_BUTTON: &str = "Undo";
@@ -318,11 +344,36 @@ pub fn format_step_line(done: bool, title: &str, hint: &str) -> String {
     }
 }
 
+/// Human-labeled status filter option for the **Games** tab dropdown (`#553`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusFilterChoice {
+    /// Canonical status slug (`"all"` or one of [`STATUSES`]).
+    pub slug: String,
+}
+
+impl std::fmt::Display for StatusFilterChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.slug == ALL_GAMES_FILTER {
+            f.write_str("All games")
+        } else {
+            f.write_str(super::status_label(&self.slug))
+        }
+    }
+}
+
 /// Returns the ordered list of status filter keys for the **Games** tab dropdown:
 /// [`ALL_GAMES_FILTER`] (`"all"`) followed by every status slug in [`STATUSES`].
 pub fn status_filter_options() -> Vec<String> {
     std::iter::once(ALL_GAMES_FILTER.to_string())
         .chain(STATUSES.iter().map(|s| (*s).to_string()))
+        .collect()
+}
+
+/// Returns the ordered [`StatusFilterChoice`] items for the **Games** tab dropdown.
+pub fn status_filter_choices() -> Vec<StatusFilterChoice> {
+    status_filter_options()
+        .into_iter()
+        .map(|slug| StatusFilterChoice { slug })
         .collect()
 }
 
@@ -335,6 +386,26 @@ pub fn row_outcome_label(row: &GameRow) -> &str {
         PLAYS_IN_3D_LABEL
     } else {
         row.flat_reason.as_deref().unwrap_or("")
+    }
+}
+
+/// Returns `(caption, ready_for_3d)` for a Desktop Mode game card, accounting for `flat3d-run`'s
+/// automatic USB `2D -> 3D` glasses mode switch when Xreal glasses are connected in Normal 2D mode
+/// (`#553`, ruling 80).
+pub fn desktop_row_outcome(row: &GameRow) -> (&str, bool) {
+    if row.plays_3d {
+        (PLAYS_IN_3D_LABEL, true)
+    } else if row.switch_on
+        && row.flat_reason.as_deref()
+            == Some(
+                crate::launch_decision::FlatReason::GlassesNormalMode
+                    .ui_reason()
+                    .as_str(),
+            )
+    {
+        (AUTO_3D_AT_LAUNCH_LABEL, true)
+    } else {
+        (row.flat_reason.as_deref().unwrap_or(""), false)
     }
 }
 
@@ -579,7 +650,7 @@ pub fn format_diagnostics_bundle(
     log_lines: &[String],
 ) -> String {
     let mut out = String::new();
-    out.push_str("=== Flat to 3D Diagnostics ===\n\n");
+    out.push_str("=== Dimensions Diagnostics ===\n\n");
 
     out.push_str("[Glasses]\n");
     out.push_str(&format_glasses_banner(glasses, glasses_detail));
@@ -648,7 +719,7 @@ pub fn active_game_running(paths: &EnginePaths) -> bool {
 }
 
 /// Custom theme display name for the Desktop Mode `iced` window.
-pub const THEME_NAME: &str = "Flat to 3D Dark";
+pub const THEME_NAME: &str = "Dimensions Dark";
 
 /// Compact subtitle displayed in the Desktop Mode navigation sidebar.
 pub const SIDEBAR_SUBTITLE: &str = "Xreal One Pro • Full-SBS";
@@ -741,6 +812,15 @@ pub fn open_external_url(runner: &mut dyn crate::exec::CommandRunner, url: &str)
         return false;
     }
     let cmd = vec!["xdg-open".to_string(), trimmed.to_string()];
+    runner.run(&cmd).success
+}
+
+/// Launches an installed Steam game (`steam://rungameid/<appid>`) via `xdg-open` in Desktop Mode.
+pub fn launch_steam_game(runner: &mut dyn crate::exec::CommandRunner, appid: u32) -> bool {
+    if appid == 0 {
+        return false;
+    }
+    let cmd = vec!["xdg-open".to_string(), format!("steam://rungameid/{appid}")];
     runner.run(&cmd).success
 }
 

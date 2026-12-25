@@ -8,17 +8,30 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 
-const DEPTH_SLIDER_WIDTH: f32 = 180.0;
+const DEPTH_SLIDER_WIDTH: f32 = 210.0;
 const PRESET_INPUT_WIDTH: f32 = 150.0;
 
 /// Renders [`GamesState`] into a styled `iced` [`Element`] with optional gamepad focus index.
 pub fn view(s: &GamesState) -> Element<'_, Msg> {
-    view_with_focus(s, None)
+    view_with_context(s, None, false)
 }
 
 /// Renders [`GamesState`] highlighting `focused_index` for keyboard/gamepad navigation.
 pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<'_, Msg> {
-    let statuses = desktop::status_filter_options();
+    view_with_context(s, focused_index, false)
+}
+
+/// Renders [`GamesState`] with active-session awareness so the single `3D` toggle reflects live
+/// in-game `F8` transitions while a game is running (`#553`, ruling 80).
+pub fn view_with_context(
+    s: &GamesState,
+    focused_index: Option<usize>,
+    game_running: bool,
+) -> Element<'_, Msg> {
+    let filter_choices = desktop::status_filter_choices();
+    let selected_choice = desktop::StatusFilterChoice {
+        slug: s.filter.clone(),
+    };
     let mut cards = column![].spacing(12).width(Length::Fill);
 
     for (idx, game) in s.rows.iter().enumerate() {
@@ -28,6 +41,7 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
         let store_label = desktop::store_badge_label(&store_key);
         let monogram = desktop::game_monogram(&game.name);
         let is_focused = focused_index == Some(idx);
+        let advanced_open = s.expanded_advanced.contains(&appid);
 
         let cover_tile = container(text(monogram).size(20).color(theme::TEXT_PRIMARY))
             .width(56)
@@ -44,6 +58,13 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
             .padding([3, 8])
             .style(theme::pill_style(theme::ACCENT_BLUE));
 
+        let prelaunch_on = game.switch_on;
+        let unified_3d_on = if game_running && prelaunch_on {
+            game.stereo_3d
+        } else {
+            prelaunch_on
+        };
+
         let mut header_row = row![
             column![
                 text(&game.name).size(17).color(theme::TEXT_PRIMARY),
@@ -51,30 +72,46 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
             ]
             .spacing(6),
             Space::new().width(Length::Fill),
-            toggler(game.switch_on)
-                .label(desktop::STEREO_3D_LABEL)
-                .on_toggle(move |on| Msg::Switch { appid, on }),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        if game.has_recipe {
+
+        if appid > 0 {
             header_row = header_row.push(
-                button(text(xray::GAME_ANALYZE_BUTTON).size(13))
-                    .style(theme::secondary_button_style())
-                    .on_press(Msg::AnalyzeGame(appid)),
+                button(text(desktop::PLAY_BUTTON).size(13))
+                    .style(theme::primary_button_style())
+                    .on_press(Msg::PlayPressed(appid)),
             );
         }
+
         header_row = header_row.push(
-            button(text(desktop::UNDO_BUTTON).size(13))
-                .style(theme::danger_button_style())
-                .on_press(Msg::UndoPressed(appid)),
+            toggler(unified_3d_on)
+                .label(desktop::STEREO_3D_LABEL)
+                .on_toggle(move |on| {
+                    if game_running && prelaunch_on {
+                        Msg::Stereo3d { appid, on }
+                    } else {
+                        Msg::Switch { appid, on }
+                    }
+                }),
+        );
+
+        let adv_label = if advanced_open {
+            desktop::ADVANCED_HIDE_BUTTON
+        } else {
+            desktop::ADVANCED_SHOW_BUTTON
+        };
+        header_row = header_row.push(
+            button(text(adv_label).size(12))
+                .style(theme::secondary_button_style())
+                .on_press(Msg::ToggleAdvanced(appid)),
         );
 
         let mut details = column![header_row].spacing(10).width(Length::Fill);
 
-        let outcome = desktop::row_outcome_label(game);
+        let (outcome, outcome_ready) = desktop::desktop_row_outcome(game);
         if !outcome.is_empty() {
-            let outcome_color = if game.plays_3d {
+            let outcome_color = if outcome_ready {
                 theme::STATUS_READY
             } else {
                 theme::TEXT_MUTED
@@ -96,58 +133,62 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
                     .width(DEPTH_SLIDER_WIDTH),
                 );
             }
-            controls_row = controls_row
-                .push(
-                    toggler(game.stereo_3d)
-                        .label(desktop::STEREO_3D_LABEL)
-                        .on_toggle(move |on| Msg::Stereo3d { appid, on }),
-                )
-                .push(
-                    toggler(game.sbs)
-                        .label(desktop::SBS_LABEL)
-                        .on_toggle(move |on| Msg::Sbs { appid, on }),
-                );
             details = details.push(controls_row);
+        }
 
-            let presets = s.presets_for(appid);
-            let mut preset_row = row![text(desktop::PRESETS_LABEL)
-                .size(13)
-                .color(theme::TEXT_MUTED)]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            for preset in presets {
-                let label = desktop::format_preset_label(&preset.name, preset.depth);
-                preset_row = preset_row.push(
-                    button(text(label).size(12))
-                        .style(theme::chip_button_style(false))
-                        .on_press(Msg::ApplyPreset { appid, preset }),
+        if advanced_open {
+            if desktop::shows_live_controls(game) {
+                let presets = s.presets_for(appid);
+                let mut preset_row = row![text(desktop::PRESETS_LABEL)
+                    .size(13)
+                    .color(theme::TEXT_MUTED)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                for preset in presets {
+                    let label = desktop::format_preset_label(&preset.name, preset.depth);
+                    preset_row = preset_row.push(
+                        button(text(label).size(12))
+                            .style(theme::chip_button_style(false))
+                            .on_press(Msg::ApplyPreset { appid, preset }),
+                    );
+                }
+                let draft_val = s
+                    .preset_drafts
+                    .get(&appid)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let preset_edit_row = row![
+                    text_input(desktop::PRESET_NAME_PLACEHOLDER, draft_val)
+                        .on_input(move |name| Msg::PresetDraftChanged { appid, name })
+                        .on_submit(Msg::SavePreset(appid))
+                        .width(PRESET_INPUT_WIDTH),
+                    button(text(desktop::SAVE_PRESET_BUTTON).size(12))
+                        .style(theme::primary_button_style())
+                        .on_press(Msg::SavePreset(appid)),
+                    button(text(desktop::RESET_PRESETS_BUTTON).size(12))
+                        .style(theme::secondary_button_style())
+                        .on_press(Msg::ResetPresets(appid)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                details = details.push(preset_row).push(preset_edit_row);
+            }
+
+            let mut actions_row = row![].spacing(8).align_y(Alignment::Center);
+            if game.has_recipe {
+                actions_row = actions_row.push(
+                    button(text(xray::GAME_ANALYZE_BUTTON).size(12))
+                        .style(theme::secondary_button_style())
+                        .on_press(Msg::AnalyzeGame(appid)),
                 );
             }
-            let draft_val = s
-                .preset_drafts
-                .get(&appid)
-                .map(String::as_str)
-                .unwrap_or_default();
-            let preset_edit_row = row![
-                text_input(desktop::PRESET_NAME_PLACEHOLDER, draft_val)
-                    .on_input(move |name| Msg::PresetDraftChanged { appid, name })
-                    .on_submit(Msg::SavePreset(appid))
-                    .width(PRESET_INPUT_WIDTH),
-                button(text(desktop::SAVE_PRESET_BUTTON).size(12))
-                    .style(theme::primary_button_style())
-                    .on_press(Msg::SavePreset(appid)),
-                button(text(desktop::RESET_PRESETS_BUTTON).size(12))
-                    .style(theme::secondary_button_style())
-                    .on_press(Msg::ResetPresets(appid)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            details = details.push(preset_row).push(preset_edit_row);
-
-            if let Some(note) = desktop::live_controls_restart_note(game) {
-                details = details.push(text(note).size(12).color(theme::STATUS_WARN));
-            }
+            actions_row = actions_row.push(
+                button(text(desktop::UNDO_BUTTON).size(12))
+                    .style(theme::danger_button_style())
+                    .on_press(Msg::UndoPressed(appid)),
+            );
+            details = details.push(actions_row);
         }
 
         let card = container(
@@ -162,9 +203,11 @@ pub fn view_with_focus(s: &GamesState, focused_index: Option<usize>) -> Element<
         cards = cards.push(card);
     }
 
-    let filter_bar = row![pick_list(statuses, Some(s.filter.clone()), Msg::Filter)]
-        .spacing(12)
-        .align_y(Alignment::Center);
+    let filter_bar = row![pick_list(filter_choices, Some(selected_choice), |choice| {
+        Msg::Filter(choice.slug)
+    })]
+    .spacing(12)
+    .align_y(Alignment::Center);
 
     let mut content = column![filter_bar, scrollable(cards).height(Length::Fill)]
         .spacing(14)

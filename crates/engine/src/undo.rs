@@ -528,7 +528,7 @@ impl Journal {
     ///    - [`JournalEntry::IniPatch`]: patched INI `path` exists.
     pub fn reusable_env(&self, route_id: &str, settings: &RouteSettings) -> Option<RouteEnv> {
         let applied = self.applied.as_ref()?;
-        if applied.route != route_id || &applied.settings != settings {
+        if applied.route != route_id || &applied.settings != settings || !self.has_route_changes() {
             return None;
         }
         let removed_first: Vec<&str> = settings

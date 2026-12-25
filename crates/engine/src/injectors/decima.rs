@@ -73,18 +73,18 @@ pub const MAX_CONVERGENCE_M: f32 = 25.0;
 pub const PROXY_REL_PATH: &str = "bin/decima/version.dll";
 
 /// Target proxy DLL filename staged next to `DS2.exe`.
-const PROXY_FILENAME: &str = "version.dll";
+pub const PROXY_FILENAME: &str = "version.dll";
 
 /// Runtime stereo configuration INI filename written next to `DS2.exe` and read by `version.dll`.
-const CONFIG_FILENAME: &str = "flat3d-decima.ini";
+pub const CONFIG_FILENAME: &str = "flat3d-decima.ini";
 
 /// Idempotency sentinel file written last into `<game_dir>/.flat3d-decima` and tracked in
 /// [`Journal::entries`] so `undo` removes it automatically.
-const MARKER_FILENAME: &str = ".flat3d-decima";
+pub const MARKER_FILENAME: &str = ".flat3d-decima";
 
 /// Sibling backup suffix appended when preserving a pre-existing `version.dll` or
 /// `flat3d-decima.ini` inside `<game_dir>`.
-const BACKUP_SUFFIX: &str = ".flat3d-backup";
+pub const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Stereoscopic eye-submission strategy written to `stereo_mode` in `flat3d-decima.ini`
 /// (rulings 44, 66, 71 & 78). Alternate-eye rendering is never used (ruling 78), so `Dual` is the
@@ -292,12 +292,9 @@ pub fn apply_files(
     }
 
     let marker = game_dir.join(MARKER_FILENAME);
-    if marker.exists() {
-        return Ok(Journal::new(key));
-    }
-
     let proxy_dest = game_dir.join(PROXY_FILENAME);
     let config_dest = game_dir.join(CONFIG_FILENAME);
+    let _ = super::clean_prior_flat3d_stage(&marker, &proxy_dest, &config_dest, BACKUP_SUFFIX)?;
     for target in [&proxy_dest, &config_dest] {
         let backup = backup_path(target);
         if backup.exists() {
