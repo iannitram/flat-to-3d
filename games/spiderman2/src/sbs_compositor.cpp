@@ -249,6 +249,7 @@ std::atomic<D3D12_RESOURCE_STATES> g_eye_state_a[2]{
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 };
 std::atomic<bool> g_eye_state_known_a[2]{false, false};
+std::atomic<ID3D12Resource*> g_coherent_ui_ptr{nullptr};
 std::atomic<ID3D12Resource*> g_ui_ptr{nullptr};
 std::atomic<D3D12_RESOURCE_STATES> g_ui_state_a{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
 std::atomic<bool> g_ui_state_known_a{false};
@@ -1538,10 +1539,14 @@ void STDMETHODCALLTYPE hk_resource_barrier(
     uint32_t snap_inst_draws = 0;
 
     if (g_active.load(std::memory_order_relaxed) && barriers) {
-        if (cl) {
+        // Only snapshot intermediate UI render targets when primary is fully rested (primary_rested == true).
+        // Under UI-only SubmitScene(primary) (primary_rested == false), "Srgb Overlay Target" (g_ui_tex) is
+        // committed every frame by post-tone composite and remains live & uncleared at Present (#555).
+        if (cl && g_primary_rested.load(std::memory_order_relaxed)) {
             ID3D12Resource* const e0 = g_eye_ptr[0].load(std::memory_order_relaxed);
             ID3D12Resource* const e1 = g_eye_ptr[1].load(std::memory_order_relaxed);
             ID3D12Resource* const mo = g_mono_ptr.load(std::memory_order_relaxed);
+            ID3D12Resource* const ui_coh = g_coherent_ui_ptr.load(std::memory_order_relaxed);
             ID3D12Resource* const rej = g_ui_snap_rejected.load(std::memory_order_relaxed);
             for (UINT i = 0; i < count; ++i) {
                 if (barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -1564,7 +1569,10 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                         }
                     }
                 } else if (t.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
-                           t.StateAfter == D3D12_RESOURCE_STATE_GENERIC_READ) {
+                           (t.StateAfter == D3D12_RESOURCE_STATE_GENERIC_READ ||
+                            (ui_coh != nullptr && t.pResource == ui_coh &&
+                             (t.StateAfter & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) != 0))) {
                     SpoofBypassGuard bypass;
                     const D3D12_RESOURCE_DESC d = t.pResource->GetDesc();
                     if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
@@ -1578,8 +1586,9 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                         if (log_n < 12 &&
                             g_rt_gen_logs.compare_exchange_weak(log_n, log_n + 1, std::memory_order_relaxed)) {
                             Logger::instance().write(
-                                "[flat3d-sm2] ui-barrier #%u: cl=%p res=%p fmt=%u idx_draws=%u inst_draws=%u",
-                                log_n + 1, cl, t.pResource, static_cast<unsigned>(d.Format), idx_d, inst_d);
+                                "[flat3d-sm2] ui-barrier #%u: cl=%p res=%p fmt=%u after=0x%x idx_draws=%u inst_draws=%u",
+                                log_n + 1, cl, t.pResource, static_cast<unsigned>(d.Format),
+                                static_cast<unsigned>(t.StateAfter), idx_d, inst_d);
                         }
                         // Filter out `ClearRenderTarget` (`0x2cd0930`), which executes a 1-quad indexed
                         // clear shader (`idx_draws == 1, inst_draws == 0`) rather than ClearRenderTargetView (#555).
@@ -1598,12 +1607,14 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                 }
             }
         }
-        if (g_all_tracked.load(std::memory_order_acquire) &&
-            !g_probe_active_a.load(std::memory_order_acquire)) {
+        // Unconditionally update lock-free atomic barrier states across all 16 Job Hi workers
+        // so lock contention on g_gpu_lock never drops a resource state transition (#555).
+        {
             ID3D12Resource* const e0 = g_eye_ptr[0].load(std::memory_order_relaxed);
             ID3D12Resource* const e1 = g_eye_ptr[1].load(std::memory_order_relaxed);
             ID3D12Resource* const ui = g_ui_ptr.load(std::memory_order_relaxed);
             ID3D12Resource* const mo = g_mono_ptr.load(std::memory_order_relaxed);
+            const uint64_t cur_pair = g_latest_pair_frame.load(std::memory_order_relaxed);
             for (UINT i = 0; i < count; ++i) {
                 if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                     const auto& t = barriers[i].Transition;
@@ -1616,14 +1627,17 @@ void STDMETHODCALLTYPE hk_resource_barrier(
                     } else if (ui && t.pResource == ui) {
                         g_ui_state_a.store(t.StateAfter, std::memory_order_relaxed);
                         g_ui_state_known_a.store(true, std::memory_order_relaxed);
-                        g_ui_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                        g_ui_touch_a.store(cur_pair, std::memory_order_relaxed);
                     } else if (mo && t.pResource == mo) {
                         g_mono_state_a.store(t.StateAfter, std::memory_order_relaxed);
-                        g_mono_touch_a.store(g_latest_pair_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                        g_mono_touch_a.store(cur_pair, std::memory_order_relaxed);
                     }
                 }
             }
-        } else if (TryAcquireSRWLockExclusive(&g_gpu_lock)) {
+        }
+        if ((!g_all_tracked.load(std::memory_order_acquire) ||
+             g_probe_active_a.load(std::memory_order_acquire)) &&
+            TryAcquireSRWLockExclusive(&g_gpu_lock)) {
             SpoofBypassGuard bypass;
             for (UINT i = 0; i < count; ++i) {
                 if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -2082,16 +2096,15 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
         AcquireSRWLockExclusive(&g_gpu_lock);
         const bool has_coherent_tex = (g_coherent_ui_tex != nullptr);
         const uint64_t cur_frame = g_latest_pair_frame.load(std::memory_order_relaxed);
-        const uint64_t last_touch = g_all_tracked.load(std::memory_order_relaxed)
-            ? g_ui_touch_a.load(std::memory_order_relaxed)
-            : g_ui_last_touch_frame;
-        const uint64_t last_mono_touch = g_all_tracked.load(std::memory_order_relaxed)
-            ? g_mono_touch_a.load(std::memory_order_relaxed)
-            : g_mono_last_touch_frame;
+        const uint64_t last_touch = g_ui_touch_a.load(std::memory_order_relaxed);
+        const uint64_t last_mono_touch = g_mono_touch_a.load(std::memory_order_relaxed);
         static uint32_t g_ui_rescan_tick = 0;
         ++g_ui_rescan_tick;
         if (menu_2d && !g_prev_menu_2d) {
             g_menu_2d_enter_frame = cur_frame;
+        } else if (!menu_2d && g_prev_menu_2d) {
+            // Expire any 2D menu snapshot when resuming 3D gameplay so Pause/Title menus never flash on frame 1 (#555).
+            g_ui_snap_frame.store(0, std::memory_order_release);
         }
         g_prev_menu_2d = menu_2d;
         const uint64_t mono_ref_frame = std::max(last_mono_touch, g_menu_2d_enter_frame);
@@ -2102,7 +2115,9 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
         }
         const bool snap_ready = g_ui_snap_verified_a.load(std::memory_order_acquire);
         const bool stale_ui = !has_coherent_tex && !snap_ready && g_ui_tex && cur_frame > last_touch + 60;
-        const bool want_initial_ui = ((!g_ui_tex && !snap_ready) || !g_mono_tex) && (g_ui_rescan_tick % 30u) == 1u;
+        // Only scan for mono_tex while menu_2d is active so 3D gameplay never stalls on D3D12 readback (#555).
+        const bool want_initial_ui =
+            ((!g_ui_tex && !snap_ready) || (menu_2d && !g_mono_tex)) && (g_ui_rescan_tick % 30u) == 1u;
         const bool upgrade_scan = (!has_coherent_tex && !snap_ready && g_ui_tex && !g_ui_is_root) && (g_ui_rescan_tick % 120u) == 0u;
         if (!g_reacquire_ui && (stale_ui || want_initial_ui || upgrade_scan)) {
             g_reacquire_ui = true;
@@ -2156,19 +2171,11 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
         eye1 = g_eye_tex[1];
         ui_tex = g_ui_tex;
         mono_tex = g_mono_tex;
-        if (g_all_tracked.load(std::memory_order_relaxed)) {
-            if (g_eye_state_known_a[0].load(std::memory_order_relaxed)) st_l = g_eye_state_a[0].load(std::memory_order_relaxed);
-            if (g_eye_state_known_a[1].load(std::memory_order_relaxed)) st_r = g_eye_state_a[1].load(std::memory_order_relaxed);
-            st_ui = g_ui_state_a.load(std::memory_order_relaxed);
-            ui_state_known = g_ui_state_known_a.load(std::memory_order_relaxed);
-            st_mono = g_mono_state_a.load(std::memory_order_relaxed);
-        } else {
-            if (g_eye_state_known[0]) st_l = g_eye_state[0];
-            if (g_eye_state_known[1]) st_r = g_eye_state[1];
-            st_ui = g_ui_state;
-            ui_state_known = g_ui_state_known;
-            st_mono = g_mono_state;
-        }
+        if (g_eye_state_known_a[0].load(std::memory_order_relaxed)) st_l = g_eye_state_a[0].load(std::memory_order_relaxed);
+        if (g_eye_state_known_a[1].load(std::memory_order_relaxed)) st_r = g_eye_state_a[1].load(std::memory_order_relaxed);
+        st_ui = g_ui_state_a.load(std::memory_order_relaxed);
+        ui_state_known = g_ui_state_known_a.load(std::memory_order_relaxed);
+        st_mono = g_mono_state_a.load(std::memory_order_relaxed);
         const bool need_coherent_diag =
             has_coherent_tex && !g_coherent_diag_logged && ui_state_known &&
             g_primary_rested.load(std::memory_order_relaxed) &&
@@ -2203,7 +2210,7 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                     if (inspect_ui_alpha(
                             dev, queue, ui_snap.Get(),
                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nonopaque, nb)) {
-                        if (nonopaque >= 16) {
+                        if (nonopaque >= 16 && nb >= 4) {
                             AcquireSRWLockExclusive(&g_snap_lock);
                             if (g_ui_snap_tex.Get() == ui_snap.Get()) {
                                 g_ui_snap_verified = true;
@@ -2600,8 +2607,9 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* swap, UINT sync_interval, U
                     if (copy_w > 0 && copy_h > 0 && bb_desc.Width >= 2 * copy_w) {
                         const bool primary_rested = g_primary_rested.load(std::memory_order_acquire);
                         const bool use_snap =
+                            primary_rested &&
                             ui_snap_verified && ui_snap != nullptr && ui_snap_count > 0 &&
-                            cur_frame <= ui_snap_frame + 4;
+                            ui_snap_frame > 0 && cur_frame <= ui_snap_frame + 600;
                         ID3D12Resource* const active_ui = use_snap
                             ? ui_snap.Get()
                             : ((ui_validated && ui_state_known) ? ui_tex.Get() : nullptr);
@@ -2932,6 +2940,7 @@ void SbsCompositor::register_coherent_ui_texture(ID3D12Resource* resource) noexc
     AcquireSRWLockExclusive(&g_gpu_lock);
     if (g_coherent_ui_tex.Get() != resource) {
         g_coherent_ui_tex = resource;
+        g_coherent_ui_ptr.store(resource, std::memory_order_relaxed);
         g_ui_tex = resource;
         g_ui_validated = (resource != nullptr);
         g_ui_is_root = (resource != nullptr);
@@ -3001,6 +3010,7 @@ void SbsCompositor::stop() noexcept {
     g_ui_blend.reset();
     g_menu_copy_tex.Reset();
     g_coherent_ui_tex.Reset();
+    g_coherent_ui_ptr.store(nullptr, std::memory_order_relaxed);
     g_ui_tex.Reset();
     g_ui_validated = false;
     g_ui_is_root = false;

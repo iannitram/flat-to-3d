@@ -50,8 +50,10 @@ struct Config {
     bool view_diag{false};
     bool compositor_fxaa{false};  // #552: keep false by default (12-step fxaa311 over 5760x1620 Xwayland swapchain costs -18 fps: 49.9 -> 31.8 fps)
     bool cap_sbs_swapchain{false}; // #552: keep false under Xwayland 1.5x scale (5760x1620 X11 HWND clips 3840x1080 swapchain to top-left 2/3)
-    // Resting the primary view (primary + 0x13f8 = 0) skips primary 3D scene geometry for 39-51 fps city / 51-60 fps bridge (#552);
-    // full 2-view stereo UI / FNSM Phone / World Map compositing (`submit_pass` 0x2c828b0 + UI mode query 0xcac280) is tracked in #555.
+    // UI-only SubmitScene(primary) (0x2d01b30 r8d flag filter + submit_render_pass 0x2c828b0 3D pass skip,
+    // gated by query_ui_mode 0xcac280 + kind = 3 offscreen overlay scan) skips primary 3D scene geometry for
+    // 39-51 fps city / 51-60 fps bridge while keeping Coherent HUD, Title/Pause menus, FNSM Phone, and World Map
+    // live in both eyes (#552, #555).
     bool rest_main_view{true};
     bool rest_main_view_marks{true};
     bool rest_main_view_ui{false};
