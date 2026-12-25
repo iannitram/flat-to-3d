@@ -105,6 +105,14 @@ T = [
     ('component registry', 0x7a44320, 'data', 3, ''),
     ('component registry 2', 0x7a44340, 'data', 3, ''),
     ('occlusion query pool init', 0x0, 'hook', 2, '405341564883ec5833c04c89411048894118488bd9488901'),
+    ('PrepareSrgbOverlay (cmd 0xaf)', 0x2, 'check', 2, '40574881ec80000000488b3d????????4885ff0f84df010000488d0d????????48899c2490000000e8????????488bd8'),
+    ('get Coherent UI texture wrapper', 0x3, 'call', 2, '33d2488d81f80100003991c8030000480f44c2c3'),
+    ('Coherent UI overlay manager', 0x4, 'data', 2, ''),
+    ('submit render pass (Job Hi spawner)', 0x5, 'hook', 2, '48895c240848896c24104889742418574883ec204863f2498bf8baa0000000'),
+    ('ClearRenderTarget (1-quad shader clear)', 0x6, 'check', 2, '488bc4415441564881ece80000004c8bf1448be2488b89700500004885c9'),
+    ('query UI mode enum', 0x7, 'call', 2, '4883ec28488d0d????????e8????????4885c0747a488b80080100004885c0'),
+    ('UI mode singleton root', 0x8, 'data', 2, ''),
+    ('PauseMapDisplayer init', 0x9, 'check', 2, '48895c2408574883ec604c8b05????????488d05????????c644244800488bfa'),
 ]
 
 

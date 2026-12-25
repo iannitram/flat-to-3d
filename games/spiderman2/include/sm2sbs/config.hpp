@@ -48,11 +48,15 @@ struct Config {
     bool eye_map_look{true};  // #488: eyes take the world map's look (view+0x1e30) while it is open
     bool eye_tone_generic_fix{false};
     bool view_diag{false};
-    // Resting the primary view (primary + 0x13f8 = 0) skips primary 3D scene geometry for ~54-60 fps;
-    // keep opt-in (false by default) so pause menus never hide until Coherent UI rest separation lands.
-    bool rest_main_view{false};
+    bool compositor_fxaa{false};  // #552: keep false by default (12-step fxaa311 over 5760x1620 Xwayland swapchain costs -18 fps: 49.9 -> 31.8 fps)
+    bool cap_sbs_swapchain{false}; // #552: keep false under Xwayland 1.5x scale (5760x1620 X11 HWND clips 3840x1080 swapchain to top-left 2/3)
+    // UI-only SubmitScene(primary) (0x2d01b30 r8d flag filter + submit_render_pass 0x2c828b0 3D pass skip,
+    // gated by query_ui_mode 0xcac280 + kind = 3 offscreen overlay scan) skips primary 3D scene geometry for
+    // 39-51 fps city / 51-60 fps bridge while keeping Coherent HUD, Title/Pause menus, FNSM Phone, and World Map
+    // live in both eyes (#552, #555).
+    bool rest_main_view{true};
     bool rest_main_view_marks{true};
-    bool rest_main_view_ui{true};  // #524: keep primary overlay/Coherent UI enqueued while rested
+    bool rest_main_view_ui{false};
 
     float ipd_metres() const noexcept {
         return std::clamp(ipd_mm, 40.0f, 85.0f) * 0.001f;
@@ -188,12 +192,16 @@ inline Config load_config(const std::filesystem::path& game_dir) {
             cfg.eye_tone_generic_fix = !(val == "false" || val == "0" || val == "no");
         } else if (key == "view_diag") {
             cfg.view_diag = (val == "true" || val == "1" || val == "yes");
+        } else if (key == "compositor_fxaa") {
+            cfg.compositor_fxaa = !(val == "false" || val == "0" || val == "no");
+        } else if (key == "cap_sbs_swapchain") {
+            cfg.cap_sbs_swapchain = !(val == "false" || val == "0" || val == "no");
         } else if (key == "rest_main_view") {
-            cfg.rest_main_view = (val == "true" || val == "1" || val == "yes");
+            cfg.rest_main_view = !(val == "false" || val == "0" || val == "no");
         } else if (key == "rest_main_view_marks") {
             cfg.rest_main_view_marks = !(val == "false" || val == "0" || val == "no");
         } else if (key == "rest_main_view_ui") {
-            cfg.rest_main_view_ui = !(val == "false" || val == "0" || val == "no");
+            cfg.rest_main_view_ui = (val == "true" || val == "1" || val == "yes");
 
 
         }
