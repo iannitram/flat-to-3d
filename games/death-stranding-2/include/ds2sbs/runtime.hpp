@@ -35,7 +35,8 @@ bool InstallDecimaCameraHooks();
 /// viewport staging and `VK_F8` / `VK_F9` hotkey polling outside `DllMain`'s loader lock.
 bool InstallDxgiSbsHooks();
 
-/// Polls edge-triggered `VK_F8` (`-0.5*IPD / 0 / +0.5*IPD`) and `VK_F9` (`Full-SBS` toggle) keys.
+/// Polls edge-triggered `VK_F8` (`Full-SBS 3D <-> Flat 2D`, ruling 80) and `VK_F9`
+/// (`-0.5*IPD / 0 / +0.5*IPD` diagnostic) keys.
 void PollStereoHotkeys();
 
 /// Applies the active stereo shift to a live `decima::CameraState` instance.
@@ -92,5 +93,12 @@ void FlushDeferredLog();
 
 /// True while the game is drawing two views side by side in its own frame.
 [[nodiscard]] bool TwoViewsActive() noexcept;
+
+/// True while 2D mode on a `3840x1080` Full-SBS swapchain renders a single center `16:9` view in
+/// `[0..1920)` for duplication into `[1920..3840)` (`#553`, ruling 80).
+[[nodiscard]] bool FlatOnFullSbsActive() noexcept;
+
+/// True when the DXGI swapchain backbuffer has Full-SBS (`32:9`, e.g. `3840x1080`) dimensions.
+[[nodiscard]] bool SwapchainIsFullSbs() noexcept;
 
 }  // namespace ds2sbs

@@ -133,5 +133,5 @@ StreamingManager) is found first, and stereo never activates unless every write 
 
 | Hotkey | Action (`flat3d-ds2.log` records every transition) |
 |---|---|
-| `F8` (`VK_F8`) | Cycles single-view `D2` (`#445`) camera verification shifts: `left (-0.5*IPD)` -> `flat (center)` -> `right (+0.5*IPD)` ([../../sessions/ds2-d2-shift.toml](../../sessions/ds2-d2-shift.toml)) |
-| `F9` (`VK_F9`) | Toggles between `stereo-sbs (3840x1080)` (`dual`, two views) and `flat (center)` (the game's single view) |
+| `F8` (`VK_F8`) | Toggles between `stereo-sbs (3840x1080)` (`dual`, two views) and `flat (center)` (syncing live back to `flat3d-live 1`, ruling 80) |
+| `F9` (`VK_F9`) | Cycles single-view `D2` (`#445`) camera verification shifts: `left (-0.5*IPD)` -> `flat (center)` -> `right (+0.5*IPD)` ([../../sessions/ds2-d2-shift.toml](../../sessions/ds2-d2-shift.toml)) |

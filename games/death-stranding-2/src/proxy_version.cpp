@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 
+#include "ds2sbs/live_control.hpp"
 #include "ds2sbs/runtime.hpp"
 
 namespace ds2sbs {
@@ -179,6 +180,7 @@ FARPROC ResolveVersionExport(const char* symbol) {
         std::call_once(g_hooks_once, []() {
             FlushDeferredLog();
             LoadIniConfig();
+            live::InitFromEnvironment(g_rig.Params().ipd_mm);
             MarkTwoViewConfigReady();
             LogTwoViewInstall();
             if (!g_static_load) {

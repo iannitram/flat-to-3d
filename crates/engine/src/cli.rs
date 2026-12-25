@@ -112,6 +112,9 @@ const CONTROL_SET_USAGE: &str =
 /// Usage synopsis returned when `control` is given an unknown or missing sub-verb.
 const CONTROL_USAGE: &str = "usage: flat3d-inject control get <game> | control set <game> [--depth <n>] [--stereo-3d on|off] [--sbs on|off]";
 
+/// Usage synopsis returned when `glasses mode` is given missing or invalid arguments.
+const GLASSES_MODE_USAGE: &str = "usage: flat3d-inject glasses mode 2d|3d";
+
 /// Parses `Engine`-group arguments (`list`, `status`, `inject <appid>`, `undo <appid>`, and
 /// optional `--json` anywhere in `args`) by delegating directly to the `Engine` rows in
 /// [`COMMANDS`].
@@ -261,6 +264,17 @@ pub enum ControlCommand {
     },
 }
 
+/// Xreal One Pro USB display-mode subcommands (`glasses mode 2d|3d`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlassesCommand {
+    /// `glasses mode 2d|3d`: switches connected Xreal glasses between Normal 2D (`1920x1080`) and
+    /// Full-SBS 3D (`3840x1080`) over USB (`169.254.2.1:52999`).
+    Mode {
+        /// `true` for Full-SBS 3D (`3840x1080`), `false` for Normal 2D (`1920x1080`).
+        stereo_3d: bool,
+    },
+}
+
 /// Discriminated union of every subcommand family accepted by `flat3d-inject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnyCommand {
@@ -272,6 +286,8 @@ pub enum AnyCommand {
     Switch(SwitchCommand),
     /// Per-game live 3D control commands (`control get`, `control set`).
     Control(ControlCommand),
+    /// Xreal glasses display-mode control (`glasses mode`).
+    Glasses(GlassesCommand),
     /// Shared face presentation queries and launch-option transformers (`rows`, `launch`,
     /// `collection`, `logs`, `xray`).
     View(ViewCommand),
@@ -530,6 +546,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         run: run_control_set,
     },
     CommandSpec {
+        id: "glasses mode",
+        group: "Glasses",
+        args: "2d|3d",
+        output: "StatusReport",
+        effects: WRITE,
+        parse: parse_glasses_mode,
+        run: run_glasses_mode,
+    },
+    CommandSpec {
         id: "run",
         group: "System",
         args: "<appid> -- <command...>",
@@ -621,6 +646,9 @@ impl AnyCommand {
             Self::Control(c) => match c {
                 ControlCommand::Get { .. } => "control get",
                 ControlCommand::Set { .. } => "control set",
+            },
+            Self::Glasses(c) => match c {
+                GlassesCommand::Mode { .. } => "glasses mode",
             },
             Self::View(c) => match c {
                 ViewCommand::Rows { .. } => "rows",
@@ -806,6 +834,23 @@ fn parse_control_set(args: &[String]) -> Option<Result<AnyCommand, String>> {
     }
 }
 
+/// Row parser for `flat3d-inject glasses mode 2d|3d`.
+fn parse_glasses_mode(args: &[String]) -> Option<Result<AnyCommand, String>> {
+    match args {
+        [head, verb, mode] if head == "glasses" && verb == "mode" => match mode.as_str() {
+            "2d" => Some(Ok(AnyCommand::Glasses(GlassesCommand::Mode {
+                stereo_3d: false,
+            }))),
+            "3d" => Some(Ok(AnyCommand::Glasses(GlassesCommand::Mode {
+                stereo_3d: true,
+            }))),
+            _ => Some(Err(GLASSES_MODE_USAGE.to_string())),
+        },
+        [head, ..] if head == "glasses" => Some(Err(GLASSES_MODE_USAGE.to_string())),
+        _ => None,
+    }
+}
+
 /// Row parser for `flat3d-inject setup fetch <key>`.
 fn parse_setup_fetch(args: &[String]) -> Option<Result<AnyCommand, String>> {
     match args {
@@ -869,30 +914,29 @@ fn run_switch_get(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError
     };
     let settings = crate::switches::read_settings(&ctx.paths.settings())
         .map_err(|e| ApiError::new("io", &e))?;
+    let status = crate::recipes::find_recipe(
+        &ctx.paths.recipe_dirs,
+        &crate::recipes::StoreKey::Steam(*appid),
+    )
+    .ok()
+    .flatten()
+    .and_then(|(_, text)| crate::recipes::parse_recipe(*appid, &text).ok())
+    .map(|r| r.status);
     serde_json::to_value(SwitchState {
         appid: *appid,
-        on: settings.game_on(*appid),
+        on: settings.game_on_for_status(*appid, status.as_deref()),
     })
     .map_err(|e| ApiError::new("command-failed", &e.to_string()))
 }
 
 /// Row execution handler for `flat3d-inject switch set <appid> on|off`: atomically updates
-/// `~/.config/flat3d/settings` via [`crate::switches::write_settings`].
+/// `~/.config/flat3d/settings`, syncs live control, and stages/unstages route files when idle.
 fn run_switch_set(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
     let AnyCommand::Switch(SwitchCommand::Set { appid, on }) = cmd else {
         return Err(ApiError::new("usage", SWITCH_SET_USAGE));
     };
-    let path = ctx.paths.settings();
-    let mut settings =
-        crate::switches::read_settings(&path).map_err(|e| ApiError::new("io", &e))?;
-    settings.set_game(*appid, *on);
-    crate::switches::write_settings(&path, &settings)
-        .map_err(|e| ApiError::new("io", &e.to_string()))?;
-    serde_json::to_value(SwitchState {
-        appid: *appid,
-        on: *on,
-    })
-    .map_err(|e| ApiError::new("command-failed", &e.to_string()))
+    let state = crate::injectors::set_game_switch(ctx.paths, ctx.runner, *appid, *on, false)?;
+    serde_json::to_value(state).map_err(|e| ApiError::new("command-failed", &e.to_string()))
 }
 
 /// Row execution handler for `flat3d-inject control get <game>`: reads `game`'s live control record
@@ -919,6 +963,25 @@ fn run_control_set(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiErro
     };
     let state = crate::live_control::set(ctx.paths, key, *depth, *stereo_3d, *sbs)?;
     serde_json::to_value(state).map_err(|e| ApiError::new("command-failed", &e.to_string()))
+}
+
+/// Row execution handler for `flat3d-inject glasses mode 2d|3d`: switches connected Xreal glasses
+/// over USB (`169.254.2.1:52999`) and polls DRM sysfs until the connector mode settles.
+fn run_glasses_mode(cmd: &AnyCommand, ctx: &mut Ctx<'_>) -> Result<Value, ApiError> {
+    let AnyCommand::Glasses(GlassesCommand::Mode { stereo_3d }) = cmd else {
+        return Err(ApiError::new("usage", GLASSES_MODE_USAGE));
+    };
+    let target = if *stereo_3d {
+        crate::xreal_host::XrealDisplayMode::Stereo3d
+    } else {
+        crate::xreal_host::XrealDisplayMode::Normal2d
+    };
+    let report = crate::xreal_host::switch_and_wait_drm_for_paths(
+        ctx.paths,
+        target,
+        std::time::Duration::from_secs(5),
+    )?;
+    serde_json::to_value(report).map_err(|e| ApiError::new("command-failed", &e.to_string()))
 }
 
 /// Row execution handler for `flat3d-inject setup fetch <key>`: pre-fetches and SHA-256-verifies

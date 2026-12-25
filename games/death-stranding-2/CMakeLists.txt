@@ -14,6 +14,7 @@ add_library(ds2_version_proxy SHARED
     src/proxy_version.cpp
     src/camera_hook.cpp
     src/code_patch.cpp
+    src/live_control.cpp
     src/sbs_present.cpp
     src/two_views.cpp
     version.def

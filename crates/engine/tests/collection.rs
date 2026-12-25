@@ -43,6 +43,7 @@ fn r(appid: u32, status: &str, route_id: Option<&str>, safe: &str) -> (StoreKey,
 fn settings(off: &[u32]) -> Settings {
     Settings {
         off: BTreeSet::from_iter(off.iter().copied()),
+        ..Default::default()
     }
 }
 

@@ -69,18 +69,18 @@ pub const MAX_IPD_MM: f32 = 85.0;
 pub const PLUGIN_REL_PATH: &str = "bin/glacier/dinput8.dll";
 
 /// Target proxy DLL filename staged beside `007FirstLight.exe`.
-const PLUGIN_FILENAME: &str = "dinput8.dll";
+pub const PLUGIN_FILENAME: &str = "dinput8.dll";
 
 /// Runtime stereo configuration INI filename staged beside `007FirstLight.exe`.
-const CONFIG_FILENAME: &str = "flat3d-glacier.ini";
+pub const CONFIG_FILENAME: &str = "flat3d-glacier.ini";
 
 /// Idempotency sentinel file written last into `<target_dir>/.flat3d-glacier` and tracked in
 /// [`Journal::entries`] so `undo` removes it automatically.
-const MARKER_FILENAME: &str = ".flat3d-glacier";
+pub const MARKER_FILENAME: &str = ".flat3d-glacier";
 
 /// Sibling backup suffix appended when preserving a pre-existing `dinput8.dll` or
 /// `flat3d-glacier.ini` inside `<target_dir>`.
-const BACKUP_SUFFIX: &str = ".flat3d-backup";
+pub const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Validated stereo tuning parameters resolved from a Glacier recipe's [`RouteSettings`].
 #[derive(Debug, Clone, PartialEq)]
@@ -264,12 +264,9 @@ pub fn apply_files(
 
     let target_dir = game_dir.join(&settings.exe_dir);
     let marker = target_dir.join(MARKER_FILENAME);
-    if marker.exists() {
-        return Ok(Journal::new(key));
-    }
-
     let dll_dest = target_dir.join(PLUGIN_FILENAME);
     let ini_dest = target_dir.join(CONFIG_FILENAME);
+    let _ = super::clean_prior_flat3d_stage(&marker, &dll_dest, &ini_dest, BACKUP_SUFFIX)?;
     for target in [&dll_dest, &ini_dest] {
         let backup = backup_path(target);
         if backup.exists() {

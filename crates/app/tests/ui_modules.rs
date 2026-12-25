@@ -171,11 +171,14 @@ fn logs_search_and_diagnostics_export_flow() {
 #[test]
 fn gamepad_navigation_cycles_tabs_toggles_sbs_and_moves_focus() {
     let mut app = App::default();
-    assert_eq!(app.active, Tab::Setup);
+    assert_eq!(app.active, Tab::Games);
 
     let _ = update(&mut app, Message::Nav(NavAction::NextTab));
     assert_eq!(app.active, Tab::Glasses);
     let _ = update(&mut app, Message::Nav(NavAction::NextTab));
+    assert_eq!(app.active, Tab::Setup);
+    let _ = update(&mut app, Message::Nav(NavAction::PrevTab));
+    let _ = update(&mut app, Message::Nav(NavAction::PrevTab));
     assert_eq!(app.active, Tab::Games);
     app.games.rows = vec![sample_row(1), sample_row(2)];
 

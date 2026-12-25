@@ -56,7 +56,7 @@ fn selecting_tabs_and_ticks_poll_glasses_and_active_page_data() {
         vec![
             Effect::LoadGlasses,
             Effect::LoadRows {
-                filter: "all".into()
+                filter: "works-now".into()
             },
             Effect::LoadPresets,
         ]
@@ -132,7 +132,10 @@ fn glasses_banner_updates_and_auto_reloads_games_rows_on_mode_change() {
 
 #[test]
 fn mid_game_glasses_transition_shows_m40_restart_notice_until_dismissed_or_stopped() {
-    let mut app = App::default();
+    let mut app = App {
+        active: Tab::Setup,
+        ..App::default()
+    };
 
     // Game starts in 3D mode.
     let three_d = sample_glasses_report(GlassesState::ThreeD, "3840x1080 @ 60 Hz");

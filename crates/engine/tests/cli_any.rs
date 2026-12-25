@@ -4,7 +4,7 @@ mod scenes;
 use flat3d_inject::cli::system::SystemCommand;
 use flat3d_inject::cli::{
     dispatch, execute_with, parse_any, AnyCommand, Command, ControlCommand, Ctx, DoctorCommand,
-    SetupCommand, SideEffect, SwitchCommand, ViewCommand, COMMANDS,
+    GlassesCommand, SetupCommand, SideEffect, SwitchCommand, ViewCommand, COMMANDS,
 };
 use flat3d_inject::injectors::fetch;
 use flat3d_inject::recipes::StoreKey;
@@ -71,6 +71,9 @@ fn sample(id: &str) -> Vec<String> {
     }
     if id == "control set" {
         words.extend(["--depth".into(), "50".into()]);
+    }
+    if id == "glasses mode" {
+        words.push("3d".into());
     }
     if id == "run" {
         words.extend([
@@ -154,6 +157,10 @@ fn every_commands_row_dispatches_through_its_own_row_handler() {
             "inject" | "undo" | "xray" => {
                 assert_eq!(direct.unwrap_err().code, "not-found", "{}", row.id);
                 assert_eq!(via_dispatch.unwrap_err().code, "not-found", "{}", row.id);
+            }
+            "glasses mode" => {
+                assert_eq!(direct.unwrap_err().code, "refused", "{}", row.id);
+                assert_eq!(via_dispatch.unwrap_err().code, "refused", "{}", row.id);
             }
             "install" => {
                 // Test runner binary folder does not hold a release bundle, proving run_install ran.
@@ -249,6 +256,7 @@ fn every_any_command_variant_has_exactly_one_registry_row() {
             stereo_3d: None,
             sbs: None,
         }),
+        AnyCommand::Glasses(GlassesCommand::Mode { stereo_3d: true }),
         AnyCommand::System(SystemCommand::Run {
             appid: 1,
             argv: vec![],

@@ -11,7 +11,7 @@ usage_error() { usage; exit 2; }
 DRY=0
 SKIP_BUILD=0
 BIN_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/release"
-OUT="$ROOT/dist/Flat_to_3D-x86_64.AppImage"
+OUT="$ROOT/dist/Dimensions-x86_64.AppImage"
 while (($#)); do
   case $1 in
     --dry-run) DRY=1; shift ;;

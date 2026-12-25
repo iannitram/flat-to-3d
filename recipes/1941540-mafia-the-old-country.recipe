@@ -6,9 +6,9 @@
 # Full-SBS for Xreal One Pro glasses.
 
 name: Mafia: The Old Country
-stereo-status: works-now
+stereo-status: build
 route: mafia
-stereo-route: works-now: dxgi proxy for UE5 stereo emulation + per-eye HUD, full sbs 3840x1080
+stereo-route: build: dxgi proxy for UE5 stereo emulation + per-eye HUD, full sbs 3840x1080
 stereo-engine: unreal
 stereo-api: dx12
 stereo-mod: none

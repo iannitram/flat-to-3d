@@ -57,7 +57,7 @@ pub const CONFIG_FILENAME: &str = "sm2vr-sbs.ini";
 pub const MARKER_FILENAME: &str = ".flat3d-sm2vr-sbs";
 
 /// Sibling backup suffix appended when preserving pre-existing game files.
-const BACKUP_SUFFIX: &str = ".flat3d-backup";
+pub const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Validated stereo tuning parameters written to `sm2vr-sbs.ini`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -189,10 +189,6 @@ pub fn apply_in(
     let cfg = parse_settings(settings).map_err(|e| format!("bad-recipe: {e}"))?;
     let env = route_env();
 
-    let marker = game_dir.join(MARKER_FILENAME);
-    if marker.exists() {
-        return Ok((Journal::steam(appid), env));
-    }
     if !dll_source.is_file() {
         return Err(
             "not-found: Spider-Man 2 stereo DLL is not installed; run tools/build-spidy.sh --install"
@@ -200,8 +196,10 @@ pub fn apply_in(
         );
     }
 
+    let marker = game_dir.join(MARKER_FILENAME);
     let proxy = game_dir.join("version.dll");
     let ini_path = game_dir.join(CONFIG_FILENAME);
+    let _ = super::clean_prior_flat3d_stage(&marker, &proxy, &ini_path, BACKUP_SUFFIX)?;
     for path in [&proxy, &ini_path] {
         let backup = backup_path(path);
         if backup.exists() {

@@ -241,7 +241,9 @@ pub fn set(
 }
 
 /// Returns the launch-time environment entries that hand `key`'s saved depth and record path to
-/// the running route, materializing a default record on first launch.
+/// the running route, materializing a default record on first launch and re-arming `stereo_3d` /
+/// `sbs` so a transient mid-game `F8 -> 2D` toggle from an earlier session never forces the next
+/// 3D launch into 2D (`#553`, ruling 80).
 ///
 /// Best-effort: if the record cannot be written, the path and clamped depth are still returned so a
 /// launch is never blocked by a control-record I/O error.
@@ -251,8 +253,15 @@ pub fn launch_env(
     range: &DepthRange,
 ) -> Vec<(String, String)> {
     let path = record_path(&paths.live_dir(), key);
-    let record = read_or(&path, range);
-    if !path.exists() {
+    let mut record = read_or(&path, range);
+    let needs_write = !path.exists() || !record.stereo_3d || !record.sbs;
+    if !record.stereo_3d {
+        record.set_stereo_3d(true);
+    }
+    if !record.sbs {
+        record.set_sbs(true);
+    }
+    if needs_write {
         let _ = write(&path, &record);
     }
     vec![

@@ -175,12 +175,39 @@ pub fn decide(glasses: GlassesState, switch_on: bool, recipe: Option<&Recipe>) -
     decide_with_routes(ROUTES, glasses, switch_on, recipe)
 }
 
+/// Status- and opt-in-aware launch policy (ruling 80): allows an `In-progress` (`build`) recipe
+/// with a registered route (and no unpinned `TBD-at-pin` artifacts) to launch in 3D when the user
+/// has explicitly turned its 3D switch on (`settings.explicit_opt_in(appid)`).
+pub fn decide_for_settings(
+    glasses: GlassesState,
+    settings: &crate::switches::Settings,
+    appid: u32,
+    recipe: Option<&Recipe>,
+) -> LaunchDecision {
+    let status = recipe.map(|r| r.status.as_str());
+    let switch_on = settings.game_on_for_status(appid, status);
+    let explicit_opt_in = settings.explicit_opt_in(appid);
+    decide_with_opt_in(ROUTES, glasses, switch_on, explicit_opt_in, recipe)
+}
+
 /// Like [`decide`], but resolves `recipe.route_id` against a caller-supplied `routes` slice so
 /// tests can evaluate custom [`RouteHandler`] implementations without editing `injectors.rs`.
 pub fn decide_with_routes(
     routes: &[&dyn RouteHandler],
     glasses: GlassesState,
     switch_on: bool,
+    recipe: Option<&Recipe>,
+) -> LaunchDecision {
+    decide_with_opt_in(routes, glasses, switch_on, false, recipe)
+}
+
+/// Core route/status/switch/glasses evaluator supporting explicit opt-in testing of `build`-tier
+/// routes when `explicit_opt_in && switch_on` (`#553`, ruling 80).
+pub fn decide_with_opt_in(
+    routes: &[&dyn RouteHandler],
+    glasses: GlassesState,
+    switch_on: bool,
+    explicit_opt_in: bool,
     recipe: Option<&Recipe>,
 ) -> LaunchDecision {
     let Some(recipe) = recipe else {
@@ -195,18 +222,20 @@ pub fn decide_with_routes(
             },
         };
     }
-    if recipe.status != "works-now" {
+    let handler = recipe
+        .route_id
+        .as_deref()
+        .and_then(|id| find_route_in(routes, id));
+    let allow_opt_in_build =
+        recipe.status == "build" && explicit_opt_in && switch_on && handler.is_some();
+    if recipe.status != "works-now" && !allow_opt_in_build {
         return LaunchDecision::Flat {
             reason: FlatReason::NotWorksNow {
                 status: recipe.status.clone(),
             },
         };
     }
-    let Some(handler) = recipe
-        .route_id
-        .as_deref()
-        .and_then(|id| find_route_in(routes, id))
-    else {
+    let Some(handler) = handler else {
         return LaunchDecision::Flat {
             reason: FlatReason::NoRoute {
                 route: recipe.route_id.clone().unwrap_or_else(|| "none".into()),

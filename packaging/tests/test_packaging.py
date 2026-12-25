@@ -133,7 +133,7 @@ class PackagingTests(unittest.TestCase):
             )
             fake_curl.chmod(0o755)
 
-            out_appimage = tmp_path / "dist" / "Flat_to_3D-x86_64.AppImage"
+            out_appimage = tmp_path / "dist" / "Dimensions-x86_64.AppImage"
             env = {
                 "PATH": f"{fake_bin}:{os.environ['PATH']}",
                 "XDG_CACHE_HOME": str(tmp_path / "cache"),

@@ -1,16 +1,13 @@
 /**
- * @file Quick Access Menu (QAM) React panel for SteamOS Game Mode.
+ * @file Quick Access Menu (QAM) React panel for SteamOS Game Mode (`Dimensions`, `#553`).
  *
- * Renders top-to-bottom (`#439`):
- * 1. Live stereoscopic glasses display state (`not-connected`, `normal`, `3d`) and status message.
+ * Renders top-to-bottom:
+ * 1. Live stereoscopic glasses display state (`not-connected`, `normal`, `3d`), status message, and
+ *    1-click USB `2D <-> 3D` display-mode quick toggle when connected.
  * 2. Any transient poll errors or Steam collection/launch-option synchronization errors.
- * 3. Installed `works-now` games with per-game 3D switches (keeping switched-off games visible so
- *    they can be toggled back on), live controls, and Stereo Comfort X-Ray analysis, or a concise
- *    empty-state notice when none are installed.
- *
- * Polls `status` and `rows("works-now")` every 2 seconds while the drawer is open, serializing
- * overlapping polls through `polling.current` and guarding post-unmount state writes with
- * `mounted.current`.
+ * 3. Installed `works-now` games (retaining switched-off titles so they can be toggled back on) plus
+ *    any opted-in `In-progress` (`build`) games, each with a single unified `3D` toggle, one `Depth`
+ *    slider, and Stereo Comfort X-Ray analysis.
  */
 import {
   ButtonItem,
@@ -24,6 +21,7 @@ import { useEffect, useRef, useState, type JSX } from "react";
 import {
   rows,
   setControl,
+  setGlassesMode,
   setSwitch,
   status,
   xray,
@@ -42,8 +40,8 @@ import { syncLaunchOptions } from "./launch";
 /** Header labels keyed by every canonical `GlassesState` wire variant from `api.rs`. */
 const GLASSES_LABELS: Record<GlassesState, string> = {
   "not-connected": "Glasses: not-connected",
-  normal: "Glasses: normal",
-  "3d": "Glasses: 3d",
+  normal: "Glasses: 2D (normal)",
+  "3d": "Glasses: 3D (Full-SBS)",
 };
 
 /** Human-readable labels and accent colors keyed by every canonical `ComfortVerdict` variant. */
@@ -67,9 +65,17 @@ const formatXrayError = (error: ApiError): string =>
     ? "No Steam screenshot found — press Steam + R1 in-game first"
     : error.message;
 
+const currentRunningAppId = (): number => {
+  const uiStore = (
+    window as unknown as { SteamUIStore?: { MainRunningAppID?: number } }
+  ).SteamUIStore;
+  return Number(uiStore?.MainRunningAppID ?? 0);
+};
+
 /** Root QAM panel component rendered inside Decky's drawer. */
 export function Content(): JSX.Element {
   const [glassesStatus, setGlassesStatus] = useState<StatusReport | null>(null);
+  const [switchingGlasses, setSwitchingGlasses] = useState(false);
   const [games, setGames] = useState<GameRow[] | null>(null);
   const [errors, setErrors] = useState<ApiError[]>([]);
   const [pollErrors, setPollErrors] = useState<ApiError[]>([]);
@@ -90,29 +96,31 @@ export function Content(): JSX.Element {
       });
   };
 
-  /** Fetches `status` and `rows("works-now")` concurrently and replaces `pollErrors` atomically. */
+  /** Fetches `status` and `rows("all")` concurrently and replaces `pollErrors` atomically. */
   const poll = async () => {
     const [statusResult, rowsResult] = await Promise.all([
       status(),
-      rows("works-now"),
+      rows("all"),
     ]);
     if (!mounted.current) return;
     const nextErrors: ApiError[] = [];
     if (statusResult.ok) setGlassesStatus(statusResult.data);
     else nextErrors.push(statusResult.error);
     if (rowsResult.ok) {
-      setGames(rowsResult.data.filter((row) => row.status === "works-now"));
+      setGames(
+        rowsResult.data.filter(
+          (row) =>
+            row.status === "works-now" ||
+            (row.status === "build" && row.switch_on),
+        ),
+      );
     } else {
       nextErrors.push(rowsResult.error);
     }
     setPollErrors(nextErrors);
   };
 
-  /**
-   * Serializes status/row refreshes so a slow subprocess call cannot overlap with the 2 s timer.
-   * Passing `again = true` (after toggling a switch) waits for any in-flight poll and runs one
-   * fresh pass immediately afterward so the UI reflects the newly persisted switch.
-   */
+  /** Serializes status/row refreshes so a slow subprocess call cannot overlap with the timer. */
   const refresh = async (again = false) => {
     if (polling.current) {
       await polling.current;
@@ -129,13 +137,27 @@ export function Content(): JSX.Element {
   useEffect(() => {
     mounted.current = true;
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 2000);
+    const timer = window.setInterval(() => void refresh(), 1500);
     syncSteam();
     return () => {
       mounted.current = false;
       window.clearInterval(timer);
     };
   }, []);
+
+  /** Switches connected Xreal glasses between 2D and Full-SBS 3D over USB. */
+  const toggleGlassesMode = async (target: "2d" | "3d") => {
+    setSwitchingGlasses(true);
+    const result = await setGlassesMode(target);
+    if (!mounted.current) return;
+    setSwitchingGlasses(false);
+    if (result.ok) {
+      setGlassesStatus(result.data);
+    } else {
+      setErrors((current) => [...current, result.error]);
+    }
+    await refresh(true);
+  };
 
   /** Persists a per-game 3D toggle (`switch set <appid> on|off`), reloads rows, and syncs Steam. */
   const runSwitch = async (row: GameRow, on: boolean) => {
@@ -149,7 +171,7 @@ export function Content(): JSX.Element {
     await refresh(true);
   };
 
-  /** Persists live depth / 3D / SBS controls (`control set <appid> ...`) and reloads rows. */
+  /** Persists live depth / 3D controls (`control set <appid> ...`) and reloads rows. */
   const runControl = async (
     row: GameRow,
     depth?: number,
@@ -205,15 +227,38 @@ export function Content(): JSX.Element {
     await runControl(row, recommendedDepth);
   };
 
+  const runningAppId = currentRunningAppId();
+
   return (
     <PanelSection>
       {glassesStatus ? (
-        <Field
-          label={GLASSES_LABELS[glassesStatus.glasses]}
-          description={glassesStatus.message}
-        />
+        <>
+          <Field
+            label={GLASSES_LABELS[glassesStatus.glasses]}
+            description={glassesStatus.message}
+          />
+          {glassesStatus.glasses !== "not-connected" && (
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={switchingGlasses}
+                onClick={() =>
+                  void toggleGlassesMode(
+                    glassesStatus.glasses === "3d" ? "2d" : "3d",
+                  )
+                }
+              >
+                {switchingGlasses
+                  ? "Switching Glasses…"
+                  : glassesStatus.glasses === "3d"
+                    ? "Switch Glasses to 2D"
+                    : "Switch Glasses to 3D"}
+              </ButtonItem>
+            </PanelSectionRow>
+          )}
+        </>
       ) : (
-        <Field label="Flat to 3D" description="Loading…" />
+        <Field label="Dimensions" description="Loading…" />
       )}
       {[...pollErrors, ...errors].map((error, i) => (
         <Field
@@ -233,6 +278,9 @@ export function Content(): JSX.Element {
           const report = xrayState?.report ?? null;
           const verdictMeta = report ? VERDICT_META[report.verdict] : null;
           const recommendedDepth = report?.recommended_depth ?? null;
+          const isRunning = runningAppId === row.appid;
+          const unifiedChecked =
+            isRunning && row.switch_on ? row.stereo_3d : row.switch_on;
 
           return (
             <div key={row.appid}>
@@ -240,8 +288,12 @@ export function Content(): JSX.Element {
                 <ToggleField
                   label={row.name}
                   description={row.flat_reason ?? row.status_label}
-                  checked={row.switch_on}
-                  onChange={(on) => void runSwitch(row, on)}
+                  checked={unifiedChecked}
+                  onChange={(on) =>
+                    void (isRunning && row.switch_on
+                      ? runControl(row, undefined, on, true)
+                      : runSwitch(row, on))
+                  }
                 />
               </PanelSectionRow>
               <PanelSectionRow>
@@ -254,20 +306,6 @@ export function Content(): JSX.Element {
                   step={1}
                   showValue
                   onChange={(depth) => void runControl(row, depth)}
-                />
-              </PanelSectionRow>
-              <PanelSectionRow>
-                <ToggleField
-                  label="3D"
-                  checked={row.stereo_3d}
-                  onChange={(on) => void runControl(row, undefined, on)}
-                />
-              </PanelSectionRow>
-              <PanelSectionRow>
-                <ToggleField
-                  label="SBS"
-                  checked={row.sbs}
-                  onChange={(on) => void runControl(row, undefined, undefined, on)}
                 />
               </PanelSectionRow>
               {row.switch_on && (

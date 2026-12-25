@@ -61,6 +61,7 @@ fn recipes() -> BTreeMap<StoreKey, Recipe> {
 fn settings(off: &[u32]) -> Settings {
     Settings {
         off: BTreeSet::from_iter(off.iter().copied()),
+        ..Default::default()
     }
 }
 

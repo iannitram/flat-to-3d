@@ -25,7 +25,7 @@ pub fn status_label(s: &str) -> &'static str {
     match s {
         "works-now" => "Works now",
         "likely" => "Likely",
-        "build" => "Needs a build",
+        "build" => "In-progress",
         "not-safe" => "Not safe",
         "wont-work" => "Won't work",
         "untested" => "Untested",

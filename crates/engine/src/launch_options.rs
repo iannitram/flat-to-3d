@@ -137,18 +137,22 @@ fn words(options: &str) -> Vec<&str> {
 fn quote_split(options: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = None;
-    let mut quoted = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (i, c) in options.char_indices() {
-        // Inside double quotes a backslash escapes the next character, so `\"` does not close the quote.
+        // Inside double quotes a backslash escapes the next character; inside single quotes
+        // backslashes and double quotes are literal.
         if escaped {
             escaped = false;
-        } else if c == '\\' && quoted {
+        } else if c == '\\' && in_double {
             escaped = true;
-        } else if c == '"' {
-            quoted = !quoted;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+        } else if c == '\'' && !in_double {
+            in_single = !in_single;
         }
-        if c.is_whitespace() && !quoted {
+        if c.is_whitespace() && !in_double && !in_single {
             if let Some(from) = start.take() {
                 out.push(&options[from..i]);
             }
@@ -156,7 +160,7 @@ fn quote_split(options: &str) -> Vec<&str> {
             start = Some(i);
         }
     }
-    if quoted {
+    if in_double || in_single {
         // An unclosed quote is broken input: split it as before rather than let it hide the command.
         return options.split_whitespace().collect();
     }
@@ -164,6 +168,30 @@ fn quote_split(options: &str) -> Vec<&str> {
         out.push(&options[from..]);
     }
     out
+}
+
+/// Finds the insertion index for `flat3d-run` ahead of `%command%` (at `command`), starting after
+/// the last unquoted command separator (`;`, `&&`, `||`, `|`) and skipping leading `KEY=VALUE`
+/// (and `env KEY=VALUE`) tokens of `%command%`'s simple command.
+fn wrapper_insert_index(words: &[&str], command: usize) -> usize {
+    let seg_start = words[..command]
+        .iter()
+        .rposition(|w| matches!(*w, ";" | "&&" | "||" | "|") || w.ends_with(';'))
+        .map_or(0, |idx| idx + 1);
+    let mut pos = seg_start;
+    while pos < command {
+        if is_env_word(words[pos]) {
+            pos += 1;
+        } else if words[pos] == "env" && pos + 1 < command && is_env_word(words[pos + 1]) {
+            pos += 1;
+            while pos < command && is_env_word(words[pos]) {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
 }
 
 /// Returns `true` if `word` is either bare `"flat3d-run"` or a slash-delimited path ending in
@@ -222,10 +250,7 @@ pub fn add_wrapper(options: &str) -> String {
         out.append(&mut words);
         return out.join(" ");
     };
-    let at = words[..command]
-        .iter()
-        .position(|w| !is_env_word(w))
-        .unwrap_or(command);
+    let at = wrapper_insert_index(&words, command);
     words.insert(at, WRAPPER);
     words.join(" ")
 }
@@ -301,10 +326,7 @@ pub fn add_wrapper_at(options: &str, wrapper_abs: &str) -> String {
         out.append(&mut words);
         return out.join(" ");
     };
-    let at = words[..command]
-        .iter()
-        .position(|w| !is_env_word(w))
-        .unwrap_or(command);
+    let at = wrapper_insert_index(&words, command);
     words.insert(at, wrapper_abs);
     words.join(" ")
 }

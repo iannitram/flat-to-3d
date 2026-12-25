@@ -28,7 +28,7 @@ fn the_six_labels() {
         vec![
             "Works now",
             "Likely",
-            "Needs a build",
+            "In-progress",
             "Not safe",
             "Won't work",
             "Untested"

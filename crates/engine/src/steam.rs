@@ -11,6 +11,7 @@
 //! - [`SteamStore`]: [`crate::store::Store`] implementation bridging Steam discovery and
 //!   `localconfig.vdf` launch-wrapper management into the store-neutral [`crate::store`] seam.
 
+pub mod cef;
 pub mod library;
 pub mod localconfig;
 pub mod screenshots;

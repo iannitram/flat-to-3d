@@ -69,8 +69,18 @@ public:
     [[nodiscard]] DebugViewMode Mode() const noexcept { return mode_; }
     void SetMode(DebugViewMode mode) noexcept { mode_ = mode; }
 
-    /// `VK_F8`: cycles `-0.5 * IPD` -> `0` (flat center) -> `+0.5 * IPD` for `D2` (`#445`).
-    DebugViewMode CycleF8DebugShift() noexcept {
+    /// `VK_F8`: toggles between `StereoSbs` (`2`) and `FlatCenter` (`0`) (`#553`, ruling 80).
+    DebugViewMode ToggleF8StereoSbs() noexcept {
+        if (mode_ == DebugViewMode::StereoSbs) {
+            mode_ = DebugViewMode::FlatCenter;
+        } else {
+            mode_ = DebugViewMode::StereoSbs;
+        }
+        return mode_;
+    }
+
+    /// `VK_F9`: cycles `-0.5 * IPD` -> `0` (flat center) -> `+0.5 * IPD` for `D2` (`#445`).
+    DebugViewMode CycleF9DebugShift() noexcept {
         switch (mode_) {
             case DebugViewMode::LeftShiftOnly:
                 mode_ = DebugViewMode::FlatCenter;
@@ -82,16 +92,6 @@ public:
             case DebugViewMode::StereoSbs:
                 mode_ = DebugViewMode::LeftShiftOnly;
                 break;
-        }
-        return mode_;
-    }
-
-    /// `VK_F9`: toggles between `StereoSbs` (`2`) and `FlatCenter` (`0`).
-    DebugViewMode ToggleF9StereoSbs() noexcept {
-        if (mode_ == DebugViewMode::StereoSbs) {
-            mode_ = DebugViewMode::FlatCenter;
-        } else {
-            mode_ = DebugViewMode::StereoSbs;
         }
         return mode_;
     }

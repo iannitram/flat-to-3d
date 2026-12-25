@@ -8,6 +8,7 @@ fn write_then_read_round_trips_and_missing_file_defaults() {
     assert_eq!(read_settings(&path).unwrap(), Settings::default());
     let settings = Settings {
         off: BTreeSet::from([5, 9]),
+        ..Default::default()
     };
     write_settings(&path, &settings).unwrap();
     assert_eq!(read_settings(&path).unwrap(), settings);

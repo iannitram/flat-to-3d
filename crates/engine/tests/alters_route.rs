@@ -25,14 +25,14 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn alters_recipe_loads_as_works_now_with_alters_route() {
+fn alters_recipe_loads_as_build_with_alters_route() {
     let repo_recipes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
     let loaded = load_recipes_keyed(&repo_recipes).unwrap();
     let rec = loaded
         .get(&StoreKey::Steam(1601570))
         .expect("The Alters recipe must exist");
     assert_eq!(rec.name, "The Alters");
-    assert_eq!(rec.status, "works-now");
+    assert_eq!(rec.status, "build");
     assert_eq!(rec.route_id.as_deref(), Some("alters"));
     assert_eq!(rec.engine, "unreal");
     assert_eq!(rec.api, "dx12");

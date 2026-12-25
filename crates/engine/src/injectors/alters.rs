@@ -47,10 +47,10 @@ pub const MAX_CONVERGENCE_M: f32 = 100.0;
 /// cross-compiled Windows x64 `dxgi.dll` proxy.
 pub const PLUGIN_REL_PATH: &str = "bin/alters/dxgi.dll";
 
-const PLUGIN_FILENAME: &str = "dxgi.dll";
-const CONFIG_FILENAME: &str = "flat3d-alters.ini";
-const MARKER_FILENAME: &str = ".flat3d-alters";
-const BACKUP_SUFFIX: &str = ".flat3d-backup";
+pub const PLUGIN_FILENAME: &str = "dxgi.dll";
+pub const CONFIG_FILENAME: &str = "flat3d-alters.ini";
+pub const MARKER_FILENAME: &str = ".flat3d-alters";
+pub const BACKUP_SUFFIX: &str = ".flat3d-backup";
 
 /// Validated stereo tuning parameters resolved from a *The Alters* recipe's [`RouteSettings`].
 #[derive(Debug, Clone, PartialEq)]
@@ -233,12 +233,9 @@ pub fn apply_files(
 
     let target_dir = game_dir.join(&settings.exe_dir);
     let marker = target_dir.join(MARKER_FILENAME);
-    if marker.exists() {
-        return Ok(Journal::new(key));
-    }
-
     let dll_dest = target_dir.join(PLUGIN_FILENAME);
     let ini_dest = target_dir.join(CONFIG_FILENAME);
+    let _ = super::clean_prior_flat3d_stage(&marker, &dll_dest, &ini_dest, BACKUP_SUFFIX)?;
     for target in [&dll_dest, &ini_dest] {
         let backup = backup_path(target);
         if backup.exists() {
