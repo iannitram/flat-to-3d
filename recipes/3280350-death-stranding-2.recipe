@@ -49,8 +49,11 @@ stereo-api: dx12
 stereo-mod: none
 stereo-free: yes
 stereo-safe: yes
-stereo-checked: 2026-12-22
+stereo-checked: 2026-12-23
+decima-ipd-mm: 84.0
+decima-convergence-m: 3.5
+decima-stereo-mode: dual
 # Live depth slider (3DS style; 0 is flat) for the per-game control record (M41, ruling 79)
 depth-min: 0
 depth-max: 100
-depth-default: 50
+depth-default: 65

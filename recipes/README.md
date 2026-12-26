@@ -50,8 +50,8 @@ A recipe's other keys are its route's settings, checked by `check_route_settings
 | geo11 | `geo11-remove-first` | relative paths separated by `;` (no `..`, no leading `/`) |
 | sm2vr-sbs | `sm2-ipd-mm` | a number from 40.0 to 85.0 (optional, default 64.0) |
 | sm2vr-sbs | `sm2-convergence-m` | a number from 0.5 to 20.0 (optional, default 2.5) |
-| decima | `decima-ipd-mm` | a number from `40.0` to `85.0` (optional, default `64.0`) |
-| decima | `decima-convergence-m` | a number from `0.5` to `25.0` (optional, default `3.0`) |
+| decima | `decima-ipd-mm` | a number from `40.0` to `85.0` (optional, default `84.0`) |
+| decima | `decima-convergence-m` | a number from `0.5` to `25.0` (optional, default `3.5`) |
 | decima | `decima-stereo-mode` | `dual` (optional, default `dual`; `aer` is retired by ruling 78) |
 | glacier | `glacier-exe-dir` | a relative subfolder without `..` or leading `/` (optional, default `Retail`) |
 | glacier | `glacier-ipd-mm` | a number from `40.0` to `85.0` (optional, default `64.0`) |

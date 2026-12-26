@@ -219,6 +219,13 @@ int main() {
     const double lc = 0.5 * (le.left + le.right) * zc / le.near_plane;
     const double rc = 0.5 * (re.left + re.right) * zc / re.near_plane;
     if (!near_eq(lx - lc, 0.0) || !near_eq(rx - rc, 0.0)) return 11;
+
+    float sh_uv[4]{};
+    if (!two_views::StencilHighlightAtlasUv(two_views::ViewRect{0, 0, 1152, 648}, 1920, 1080, sh_uv)) return 12;
+    if (!near_eq(sh_uv[0], 0.0) || !near_eq(sh_uv[1], 0.0) || !near_eq(sh_uv[2], 0.6) || !near_eq(sh_uv[3], 0.6)) return 13;
+    if (!two_views::StencilHighlightAtlasUv(two_views::ViewRect{576, 0, 1152, 648}, 1920, 1080, sh_uv)) return 14;
+    if (!near_eq(sh_uv[0], 0.3) || !near_eq(sh_uv[1], 0.0) || !near_eq(sh_uv[2], 0.6) || !near_eq(sh_uv[3], 0.6)) return 15;
+    if (two_views::StencilHighlightAtlasUv(two_views::ViewRect{576, 0, 576, 648}, 1920, 1080, sh_uv)) return 16;
     std::puts("ok");
     return 0;
 }
@@ -448,22 +455,27 @@ class Ds2DecimaTests(unittest.TestCase):
 
     def test_two_view_site_table_is_well_formed(self):
         sites = two_view_sites()
-        self.assertEqual(len(sites), 80)
+        self.assertEqual(len(sites), 86)
         names = [s[0] for s in sites]
         self.assertEqual(len(names), len(set(names)))
         kinds = {s[0]: s[1] for s in sites}
         self.assertEqual(kinds["SourceSetConsumer"], "Hook")
+        self.assertEqual(kinds["CreateOrResizeTargets"], "Hook")
         self.assertEqual(kinds["UiComposite"], "Hook")
         self.assertEqual(kinds["FinalTonemap"], "Hook")
         self.assertEqual(kinds["AutoExposure"], "Hook")
+        self.assertEqual(kinds["ScreenSpaceShadows"], "Hook")
         self.assertEqual(kinds["ScreenSpaceShadowPartition"], "Hook")
+        self.assertEqual(kinds["ScreenSpaceShadowCamMatrix"], "Hook")
+        self.assertEqual(kinds["StencilHighlightRender"], "Hook")
+        self.assertEqual(kinds["StencilHighlightBlit"], "Hook")
         self.assertEqual(kinds["VolumetricCloudsCompute"], "Function")
         self.assertEqual(kinds["CameraStateSetFromFrustum"], "Function")
         self.assertEqual(kinds["RecordFromCamera"], "Function")
         self.assertEqual(kinds["ViewModeArrayRead"], "RipRead")
         self.assertEqual(kinds["PostProcMaskRead"], "RipRead")
         self.assertEqual(kinds["MainViewIndexRead"], "RipRead")
-        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 60)
+        self.assertEqual(sum(1 for s in sites if s[1] == "Patch"), 61)
         self.assertFalse(any(n.startswith("Aa") for n in names), "AA is a runtime data write now")
         doc = HOOKS_DOC.read_text(encoding="utf-8")
         for name, kind, pattern, offset, old, new in sites:

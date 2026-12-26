@@ -7,7 +7,7 @@
 //
 // Every code site below is found by a masked byte pattern that must match exactly once in `.text`
 // (ruling 52). If one does not, the DLL changes nothing and the game runs flat. All sites are
-// written at process start (static load, before any game thread exists). The 64 patches are
+// written at process start (static load, before any game thread exists). The 61 patches are
 // neutral with one view: each either changes what happens when a view's index differs from the
 // main view index, fixes a swapped x0/y0 clip add where x0 == y0 == 0, or removes a `sub reg, x0`
 // where `x0 == 0` for the single view. The table and the
@@ -47,6 +47,12 @@ inline constexpr Site kSites[] = {
     {"SourceSetConsumer", SiteKind::Hook,
      "48 8B C4 56 41 56 48 81 EC 48 01 00 00 48 83 B9 A8 00 00 00 00", 0,
      "48 8B C4 56 41 56 48 81 EC 48 01 00 00 48 83 B9 A8 00 00 00 00", ""},
+    // #548: RenderSystem target-pool allocator/resizer (rs, cfg); applies AA-off before and after
+    // pool creation while stereo is active so startup FSR/upscaler settings do not allocate the
+    // internal post-processor target pool at reduced upscaler dimensions (1-view neutral).
+    {"CreateOrResizeTargets", SiteKind::Hook,
+     "48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC B8 00 00 00 65 48 8B 04 25 58 00 00 00", 0,
+     "48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57", ""},
     // UI per eye: RenderSystem UI composite pass (rs, ctx, scene, ui, mode, scaled, aa, flag).
     {"UiComposite", SiteKind::Hook,
      "4C 89 44 24 18 55 56 57 41 54 41 56 41 57 48 81 EC 88 00 00 00", 0,
@@ -99,12 +105,23 @@ inline constexpr Site kSites[] = {
     {"AmdSpdSceneColor", SiteKind::Hook,
      "48 89 5C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 B0 FE FF FF", 0,
      "48 89 5C 24 08 55 56 57 41 54 41 55 41 56 41 57", ""},
-    // #530 / #539: Screen-space far-sun-shadow 64x64 4-quadrant tile partitioner. Computes
-    // viewport-local sun_x without adding rect.x0, then subtracts sun_x from atlas rect.x0/x1;
-    // normalized in stereo so View 1 partitions [0..w) while caller CB supplies ViewportOrigin.
+    // #548: ScreenSpaceShadows producer; stashes full-view rect origin (ox, oy) in TLS so
+    // ScreenSpaceShadowPartition and ScreenSpaceShadowCamMatrix translate L.xy and c4 into View 1's
+    // atlas sub-rect [ox..x1) (1-view neutral when ox == oy == 0).
+    {"ScreenSpaceShadows", SiteKind::Hook,
+     "40 57 41 55 41 56 41 57 48 81 EC 28 05 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 70 04 00 00", 0,
+     "40 57 41 55 41 56 41 57 48 81 EC 28 05 00 00", ""},
+    // #530 / #539 / #548: Screen-space far-sun-shadow 64x64 4-quadrant tile partitioner. Subtracts
+    // full-view (ox, oy) from the clipped rect for local wavefront partitioning, then adds (ox, oy)
+    // only to L.xy (out_srt[0..1]) while keeping WaveOffset relative (1-view neutral).
     {"ScreenSpaceShadowPartition", SiteKind::Hook,
      "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B D8", 0,
      "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57", ""},
+    // #548: Camera-matrix helper called right after ScreenSpaceShadows stores local SamplingBounds
+    // c4 = {0.5, 0.5, W-0.5, H-0.5} at out_mat + 0xC0; translates c4 by (ox, oy, ox, oy) on View 1.
+    {"ScreenSpaceShadowCamMatrix", SiteKind::Hook,
+     "40 53 48 81 EC 70 01 00 00 48 8B C2 48 8B D9 48 8B C8 48 8D 94 24 A0 00 00 00", 0,
+     "40 53 48 81 EC 70 01 00 00 48 8B C2 48 8B D9", ""},
     // #540: Per-view CB builder. Refractive materials (camera-lens water droplets) read C3[51].z
     // (CB+0x338) as the mirror-fold bound D.x = C3[50].x * texSize.x * C3[51].z while sky/cloud
     // shaders require C3[51].x (CB+0x330) = 1/view_w. Overwriting only CB+0x338 = float(rect.x1)
@@ -112,6 +129,17 @@ inline constexpr Site kSites[] = {
     {"BuildPerViewCb", SiteKind::Hook,
      "48 8B C4 53 56 57 41 56 41 57 48 81 EC 40 05 00 00 C5 FC 10 82 30 04 00 00", 0,
      "48 8B C4 53 56 57 41 56 41 57 48 81 EC 40 05 00 00", ""},
+    // #548: StencilHighlight::Render (self, ctx, view_rec) copies the highlighted scene sub-rect
+    // into an origin-zero scratch target using {0, 0, w/Wa, h/Ha} instead of
+    // {x0/Wa, y0/Ha, x1/Wa, y1/Ha}, causing View-1 cargo/enemy stencil highlights to sample View 0.
+    // Stash View 1's normalized atlas UV endpoints in TLS and apply them in StencilHighlightBlit
+    // on Draw 1 (1-view neutral when x0 == y0 == 0).
+    {"StencilHighlightRender", SiteKind::Hook,
+     "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 4C 89 60 20 41 55 41 56 41 57 48 81 EC 40 01 00 00 4D 8B A0 08 02 00 00", 0,
+     "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18", ""},
+    {"StencilHighlightBlit", SiteKind::Hook,
+     "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 60 FE FF FF 48 81 EC A0 02 00 00", 0,
+     "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57", ""},
     // #530: Compute volumetric clouds & sky pass called by VolumetricCloudsJob(view_list).
     {"VolumetricCloudsCompute", SiteKind::Function,
      "40 53 55 41 57 48 83 EC 70 48 8B 05 ?? ?? ?? ?? 4C 8B F9 48 8B 98 20 09 00 00", 0,
@@ -243,6 +271,9 @@ inline constexpr Site kSites[] = {
     {"SsaoTemporalFullWidth", SiteKind::Patch,
      "C5 E8 57 D2 C5 EA 2A D0 41 8B 86 08 02 00 00 41 2B 86 00 02 00 00 C5 FA 2A C8 41 8B 86 1C 02 00 00", 15,
      "41 2B 86 00 02 00 00", "90 90 90 90 90 90 90"},
+    {"SsaoTemporalPrevFullWidth", SiteKind::Patch,
+     "C5 D8 57 E4 C5 DA 2A E0 41 8B 86 18 02 00 00 41 2B 86 10 02 00 00 C5 F2 2A C8", 15,
+     "41 2B 86 10 02 00 00", "90 90 90 90 90 90 90"},
     {"SsaoUpsampleFullWidth", SiteKind::Patch,
      "0F 95 C1 66 89 84 24 98 0B 00 00 41 2B 9E 00 02 00 00 41 2B BE 04 02 00 00 D3 EB D3 EF", 11,
      "41 2B 9E 00 02 00 00", "90 90 90 90 90 90 90"},
@@ -336,9 +367,14 @@ inline constexpr std::size_t kRenderSystemAaMode = 0x90;    // int32; 0 = no ant
 inline constexpr std::size_t kRenderSystemDrsOn = 0x9C8;    // uint8; 0 = dynamic resolution off
 inline constexpr std::size_t kRenderSystemDrsScale = 0x5D4;  // float; 1.0 = full resolution
 inline constexpr std::size_t kRenderSystemDrsActiveScale = 0xA14;  // float; active DRS scale
+inline constexpr std::size_t kRenderSystemTargetsDirty = 0xA78;    // uint8; 1 = rebuild target pool
 inline constexpr std::size_t kVolCloudsHistoryOffset = 0x1750;     // VolCloudsMgr temporal history
 inline constexpr std::size_t kVolCloudsHistorySize = 0xB0;
 inline constexpr std::size_t kSsrDescWidthOffset = 0x240;          // float width in AMDSSRConstantDesc
+inline constexpr std::size_t kScreenSpaceShadowViewCamOffset = 0x470;
+inline constexpr std::size_t kScreenSpaceShadowC4FromMatOffset = 0xC0;
+inline constexpr std::size_t kStencilHighlightAtlasWidthOffset = 0x20;
+inline constexpr std::size_t kStencilHighlightAtlasHeightOffset = 0x24;
 // PostProcessor feature bits cleared while two views are active (restored when flat):
 // - 0x00006: temporal AA / sharpen sub-passes
 // - 0x00008: full-screen lens-dirt / glare overlay (evaluates uv_norm.x in [1..2] on View 1)
@@ -381,6 +417,24 @@ static_assert(sizeof(ViewRect) == 16);
     }
     left = ViewRect{full.x0, full.y0, full.x0 + half, full.y1};
     right = ViewRect{full.x0 + half, full.y0, full.x1, full.y1};
+    return true;
+}
+
+/// Computes normalized `{u0, v0, u1, v1}` source endpoints for `StencilHighlight::Render` Draw 1
+/// from `vr` (`{x0, y0, x1, y1}`) and the bound source atlas dimensions `(atlas_w, atlas_h)`.
+/// Neutral with one view (`x0 == y0 == 0` yields `{0, 0, w/atlas_w, h/atlas_h}`).
+[[nodiscard]] constexpr bool StencilHighlightAtlasUv(const ViewRect& vr, std::int32_t atlas_w,
+                                                     std::int32_t atlas_h,
+                                                     float out_uv[4]) noexcept {
+    if (atlas_w <= 0 || atlas_h <= 0 || vr.x1 <= vr.x0 || vr.y1 <= vr.y0) {
+        return false;
+    }
+    const float inv_w = 1.0f / static_cast<float>(atlas_w);
+    const float inv_h = 1.0f / static_cast<float>(atlas_h);
+    out_uv[0] = static_cast<float>(vr.x0) * inv_w;
+    out_uv[1] = static_cast<float>(vr.y0) * inv_h;
+    out_uv[2] = static_cast<float>(vr.x1) * inv_w;
+    out_uv[3] = static_cast<float>(vr.y1) * inv_h;
     return true;
 }
 

@@ -77,14 +77,14 @@ cmake --build "$HOME/.cache/flat-to-3d/build-ds2"
 ## `flat3d-decima.ini` Configuration & `D2` Hotkeys
 
 `crates/engine/src/injectors/decima.rs` writes `flat3d-decima.ini` beside `DS2.exe` from the
-recipe's optional `decima-ipd-mm` (`40.0..=85.0`, default `64.0`), `decima-convergence-m`
-(`0.5..=25.0`, default `3.0`), and `decima-stereo-mode` (`dual`; the old `aer` value is retired by ruling 78 and must not be used; rulings
+recipe's optional `decima-ipd-mm` (`40.0..=85.0`, default `84.0`), `decima-convergence-m`
+(`0.5..=25.0`, default `3.5`), and `decima-stereo-mode` (`dual`; the old `aer` value is retired by ruling 78 and must not be used; rulings
 44 & 71) settings:
 
 ```ini
 [decima]
-ipd_mm=64.0
-convergence_m=3.0
+ipd_mm=84.0
+convergence_m=3.5
 stereo_mode=dual
 ds2_aa_off=1
 sbs_width=3840
